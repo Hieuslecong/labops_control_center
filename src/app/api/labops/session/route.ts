@@ -12,6 +12,7 @@ export interface UserSessionData {
   email: string;
   imageUrl: string;
   role: 'ADMIN' | 'RESEARCHER' | null;
+  memberCategory?: 'ADMIN' | 'STUDENT' | 'LECTURER' | null;
   permissions: string[];
   isDemo: boolean;
 }
@@ -20,17 +21,54 @@ export async function GET(request: Request) {
   try {
     const localSession = await getLocalSession();
     if (localSession) {
+      let fullName = localSession.role === 'ADMIN' ? 'Quản trị viên LabOps' : localSession.username;
+      let email = '';
+      let memberCategory: UserSessionData['memberCategory'] =
+        localSession.role === 'ADMIN' ? 'ADMIN' : null;
+      if (localSession.rawToken) {
+        const rawBackend = (process.env.LABOPS_BACKEND_URL || 'http://127.0.0.1:8000').replace(
+          /\/$/,
+          ''
+        );
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 2000);
+          const meRes = await fetch(`${rawBackend}/api/v1/auth/me`, {
+            headers: { Authorization: `Bearer ${localSession.rawToken}` },
+            cache: 'no-store',
+            signal: controller.signal
+          }).finally(() => clearTimeout(timer));
+          if (meRes.ok) {
+            const me = (await meRes.json()) as {
+              full_name?: string;
+              email?: string;
+              member_category?: string;
+            };
+            if (localSession.role !== 'ADMIN' && me.full_name) {
+              fullName = me.full_name;
+            }
+            if (me.email) {
+              email = me.email;
+            }
+            if (localSession.role !== 'ADMIN') {
+              if (me.member_category === 'LECTURER' || me.member_category === 'STUDENT') {
+                memberCategory = me.member_category;
+              }
+            }
+          }
+        } catch {
+          // Graceful fallback if backend is temporarily unreachable
+        }
+      }
       return NextResponse.json<UserSessionData>({
         authenticated: true,
         userId: localSession.username,
         username: localSession.username,
-        fullName:
-          localSession.role === 'ADMIN'
-            ? 'Quản trị viên LabOps'
-            : `Thành viên @${localSession.username}`,
-        email: '',
+        fullName,
+        email,
         imageUrl: '',
         role: localSession.role,
+        memberCategory,
         permissions:
           localSession.role === 'ADMIN' ? ['all'] : ['researcher:read', 'researcher:write'],
         isDemo: false
@@ -53,6 +91,7 @@ export async function GET(request: Request) {
         email: role === 'ADMIN' ? 'admin@labops.local' : 'researcher@labops.local',
         imageUrl: '',
         role,
+        memberCategory: role === 'ADMIN' ? 'ADMIN' : 'LECTURER',
         permissions: role === 'ADMIN' ? ['all'] : ['researcher:read', 'researcher:write'],
         isDemo: true
       });
@@ -122,6 +161,7 @@ export async function GET(request: Request) {
       email,
       imageUrl,
       role,
+      memberCategory: role === 'ADMIN' ? 'ADMIN' : null,
       permissions: role === 'ADMIN' ? ['all'] : ['researcher:read', 'researcher:write'],
       isDemo: false
     });

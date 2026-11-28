@@ -1,0 +1,53 @@
+{
+  "schema_version": "v5.eval.1",
+  "executed_at": "2026-11-27T23:22:29.827750+00:00",
+  "git_head_sha": "1f3228d9de4de6c9ee1de32e4be1158a904bb539",
+  "base_url": "http://127.0.0.1:20128/v1",
+  "paid_fallback": false,
+  "dataset_path": "/home/aiot-ws1/projects/labops_control_center/docs/agentic-rag-v5/evaluation/seed_cases.jsonl",
+  "samples_total": 102,
+  "development_count": 67,
+  "holdout_count": 35,
+  "probe": {
+    "reachable": true,
+    "status_code": 200,
+    "models": [
+      "model_free",
+      "nous/meituan/longcat-2.0:free",
+      "nous/meituan/longcat-2.5-preview:free",
+      "nous/stepfun/step-5-preview:free",
+      "nous/upstage/solar-mini4:free",
+      "nous/stepfun/step-3.7-flash:free",
+      "nous/poolside/laguna-s-2.1:free",
+      "nous/poolside/laguna-xs-2.1:free",
+      "nous/stealth/missingno",
+      "nous/tencent/hy4-flash:free",
+      "nous/meituan/longcat-2.5:free",
+      "mmf/mimo-auto",
+      "oc/big-pickle",
+      "oc/mimo-v2.6-flash-free",
+      "oc/deepseek-v4.1-flash-free",
+      "oc/iceman-free",
+      "oc/beam-free",
+      "oc/flint-40b-free",
+      "oc/nemotron-3.5-super-vl-free",
+      "oc/jev-1.13-free",
+      "oc/nemotron-3.5-lightning-free",
+      "oc/hy4-flash-free",
+      "oc/seaglass-alpha-free",
+      "oc/glm-5.3-flash-free",
+      "oc/inkling-2-small-free"
+    ],
+    "error": null
+  },
+  "status": "BLOCKED",
+  "evaluated_count": 0,
+  "hard_gate_violations": 0,
+  "metrics": null,
+  "case_results": [],
+  "chosen_model": "model_free",
+  "tool_capability_probe": {
+    "supported": false
+  },
+  "block_reason": "Model 'model_free' failed synthetic tool_calls capability probe: {'supported': False}"
+}

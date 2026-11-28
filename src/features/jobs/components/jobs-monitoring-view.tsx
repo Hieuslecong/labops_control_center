@@ -14,6 +14,7 @@ import { StopProcessDialog } from '@/features/jobs/components/stop-process-dialo
 import { ForceKillDialog } from '@/features/jobs/components/force-kill-dialog';
 import { ProcessTreeDialog } from '@/features/jobs/components/process-tree-dialog';
 import { WorkloadIntelligenceV31View } from '@/features/jobs/components/workload-intelligence-v31';
+import { formatWorkloadMemberLabel } from '@/features/jobs/api/service';
 import { ComputeJob } from '@/types/labops';
 
 export function LegacyJobsMonitoringView() {
@@ -76,11 +77,12 @@ export function LegacyJobsMonitoringView() {
   const userCounts = useMemo(() => {
     const map: Record<string, { count: number; fullName?: string }> = {};
     displayList.forEach((j) => {
-      if (j.username && j.username !== 'unknown') {
-        if (!map[j.username]) {
-          map[j.username] = { count: 0, fullName: j.fullName };
+      const clean = formatWorkloadMemberLabel(j.username);
+      if (clean) {
+        if (!map[clean]) {
+          map[clean] = { count: 0, fullName: j.fullName };
         }
-        map[j.username].count += 1;
+        map[clean].count += 1;
       }
     });
     return Object.entries(map).toSorted((a, b) => b[1].count - a[1].count);
@@ -130,7 +132,8 @@ export function LegacyJobsMonitoringView() {
       }
 
       // 3. User Filter
-      if (userFilter !== 'all' && j.username !== userFilter) return false;
+      if (userFilter !== 'all' && formatWorkloadMemberLabel(j.username) !== userFilter)
+        return false;
 
       // 4. Server Filter
       if (serverFilter !== 'all' && j.serverId !== serverFilter) return false;
@@ -493,7 +496,9 @@ export function LegacyJobsMonitoringView() {
                         <td className='py-3 px-3'>
                           <div className='font-bold text-foreground'>{item.fullName}</div>
                           <div className='text-xs text-muted-foreground font-mono'>
-                            @{item.username}
+                            {formatWorkloadMemberLabel(item.username)
+                              ? `@${formatWorkloadMemberLabel(item.username)}`
+                              : 'Chưa ánh xạ'}
                           </div>
                         </td>
 

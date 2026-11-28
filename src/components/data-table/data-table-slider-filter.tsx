@@ -108,12 +108,18 @@ function DataTableSliderFilterContent<TData extends RowData>({
     return { min: minValue, max: maxValue, step };
   }, [column, defaultRange]);
 
-  // An open-ended bound, like `estimatedHours=,8`, shows as the column limit.
-  const bounds = parseRangeBounds(columnFilterValueProp);
-  const columnFilterValue: RangeValue | undefined = bounds
-    ? [bounds[0] ?? min, bounds[1] ?? max]
-    : undefined;
-  const range: RangeValue = columnFilterValue ?? [min, max];
+  const { columnFilterValue, range } = React.useMemo<{
+    columnFilterValue: RangeValue | undefined;
+    range: RangeValue;
+  }>(() => {
+    // An open-ended bound, like `estimatedHours=,8`, shows as the column limit.
+    const bounds = parseRangeBounds(columnFilterValueProp);
+    const cfv: RangeValue | undefined = bounds ? [bounds[0] ?? min, bounds[1] ?? max] : undefined;
+    return {
+      columnFilterValue: cfv,
+      range: cfv ?? [min, max]
+    };
+  }, [columnFilterValueProp, min, max]);
 
   const formatValue = React.useCallback((value: number) => {
     return value.toLocaleString(undefined, { maximumFractionDigits: 2 });

@@ -484,9 +484,7 @@ export function SafeMemberDeleteDialog({
                   className='h-8 text-xs'
                   disabled={!canDelete || actionBusy !== null}
                 />
-                <p className='text-xs text-muted-foreground'>
-                  Mật khẩu quản trị LabOps (LABOPS_ADMIN_PASSWORD)
-                </p>
+                <p className='text-xs text-muted-foreground'>Mật khẩu quản trị LabOps hiện hành</p>
               </div>
             </div>
 

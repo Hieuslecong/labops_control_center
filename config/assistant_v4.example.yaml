@@ -11,8 +11,25 @@ assistant_v4:
   agent_runtime: native          # native | pydantic_ai (requires capability gate + package install)
   proactive_investigation: false
   write_actions: false           # NEVER enable until explicit review & R2/R3 approval tests pass
+  v5_enabled: false              # V5 unified LLM-first runtime (default OFF)
+  v5_1_enabled: false            # V5.1 operations-only persona, deterministic briefing & plan gate (default OFF)
+  v5_strict_read_gate: false     # V5 ADM-01 operational read bundle approval gate
+  v5_natural_confirmation: false # V5 ADM-04 LLM natural-language Admin confirmation
+  v5_workflow_dag: false         # V5 governed DAG workflows
+  v5_ever_activated: false       # Latches true after cutover; prevents rollback to permissive legacy bypass
+  execution_ownership: LEGACY_ACTIVE
+  zeroclaw_enabled: false        # LABOPS_ZEROCLAW_ENABLED (default OFF)
+  zeroclaw_mode: shadow          # off | shadow | read_only | proposal_only | active_approved
+  agent_write_enabled: false     # LABOPS_AGENT_WRITE_ENABLED (default OFF)
+  agent_admin_only: true         # LABOPS_AGENT_ADMIN_ONLY (default ON for first release)
+  zeroclaw_transport: stdio      # stdio | ws (loopback only)
   ingress_mode: polling          # polling | webhook (strictly one active ingress mode per bot)
   timezone: Asia/Ho_Chi_Minh
+
+  consent_budget:
+    timeout_s: 15
+    max_tokens: 256
+    temperature: 0.0
 
   model:
     alias: model_free

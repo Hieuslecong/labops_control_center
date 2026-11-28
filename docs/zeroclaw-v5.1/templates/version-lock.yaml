@@ -1,0 +1,29 @@
+# Template, not a verified deployment lock.
+status: NOT_VERIFIED
+zeroclaw:
+  candidate_tag: v0.9.0
+  full_commit_sha: null
+  release_asset: null
+  sha256: null
+  provenance: null
+  features: []
+  advisory_review: null
+  cli_help_evidence: null
+  config_schema_evidence: null
+mcp_sdk:
+  version: null
+  dependency_lock_digest: null
+  protocol_revision: null
+transport:
+  selected: null
+  contract_test_report: null
+provider:
+  alias: model_free
+  served_model: null
+  wire_api: null
+  free_only_verified: false
+labops:
+  branch: null
+  full_commit_sha: null
+  schema_revision: null
+  capability_manifest_sha256: null

@@ -21,18 +21,27 @@ export function AuditLogsView() {
   const [searchTerm, setSearchTerm] = useState('');
   const [resultFilter, setResultFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
+  const [currentPage, setCurrentPage] = useState(1);
+  const pageSize = 25;
 
   const filteredLogs = auditLogs.filter((log) => {
+    const q = searchTerm.trim().toLowerCase();
     const matchesSearch =
-      log.actor.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      log.action.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      log.targetId.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      log.details.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      log.correlationId.toLowerCase().includes(searchTerm.toLowerCase());
+      !q ||
+      log.actor.toLowerCase().includes(q) ||
+      log.action.toLowerCase().includes(q) ||
+      log.targetId.toLowerCase().includes(q) ||
+      log.details.toLowerCase().includes(q) ||
+      log.correlationId.toLowerCase().includes(q);
     const matchesResult = resultFilter === 'all' || log.result === resultFilter;
     const matchesType = typeFilter === 'all' || log.targetType === typeFilter;
     return matchesSearch && matchesResult && matchesType;
   });
+
+  const totalPages = Math.max(1, Math.ceil(filteredLogs.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const pageStart = (safePage - 1) * pageSize;
+  const paginatedLogs = filteredLogs.slice(pageStart, pageStart + pageSize);
 
   const handleExportCsv = () => {
     const csvContent =
@@ -84,9 +93,9 @@ export function AuditLogsView() {
         </Card>
 
         <Card className='p-3.5 bg-card'>
-          <span className='text-xs text-muted-foreground font-medium'>Thao tác thất bại</span>
+          <span className='text-xs text-muted-foreground font-medium'>Thất bại / Bị từ chối</span>
           <div className='text-xl font-bold mt-0.5 text-rose-600 dark:text-rose-400'>
-            {auditLogs.filter((l) => l.result === 'FAILED').length}
+            {auditLogs.filter((l) => l.result === 'FAILED' || l.result === 'DENIED').length}
           </div>
           <span className='text-xs text-muted-foreground'>Bị từ chối bởi chính sách</span>
         </Card>
@@ -101,8 +110,11 @@ export function AuditLogsView() {
             name='auditSearch'
             aria-label='Tìm kiếm nhật ký kiểm toán'
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder='Tìm kiếm thao tác, người dùng, ID đối tượng, Correlation ID...'
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setCurrentPage(1);
+            }}
+            placeholder='Tìm thao tác, người dùng, Tx ID...'
             className='pl-8 h-9 text-xs'
           />
         </div>
@@ -113,12 +125,16 @@ export function AuditLogsView() {
             name='resultFilter'
             aria-label='Lọc theo kết quả'
             value={resultFilter}
-            onChange={(e) => setResultFilter(e.target.value)}
+            onChange={(e) => {
+              setResultFilter(e.target.value);
+              setCurrentPage(1);
+            }}
             className='h-9 rounded-md border border-input bg-background px-2.5 text-xs font-medium'
           >
             <option value='all'>Tất cả kết quả</option>
             <option value='SUCCESS'>Thành công (SUCCESS)</option>
             <option value='WARNING'>Cảnh báo (WARNING)</option>
+            <option value='DENIED'>Từ chối (DENIED)</option>
             <option value='FAILED'>Thất bại (FAILED)</option>
           </select>
 
@@ -127,10 +143,19 @@ export function AuditLogsView() {
             name='typeFilter'
             aria-label='Lọc theo loại đối tượng'
             value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value)}
+            onChange={(e) => {
+              setTypeFilter(e.target.value);
+              setCurrentPage(1);
+            }}
             className='h-9 rounded-md border border-input bg-background px-2.5 text-xs font-medium'
           >
             <option value='all'>Tất cả loại đối tượng</option>
+            <option value='V5_ACTION_UNIT'>Phê duyệt AI V5</option>
+            <option value='AI_ASSISTANT'>AI Assistant</option>
+            <option value='AI_TASK'>Tác vụ AI</option>
+            <option value='AI_WATCH'>Watch Rule AI</option>
+            <option value='KNOWLEDGE_BASE'>Knowledge Base</option>
+            <option value='SESSION'>Phiên đăng nhập</option>
             <option value='GPU'>GPU Allocation</option>
             <option value='WORKSPACE'>Incus Workspace</option>
             <option value='MEMBER'>Tài khoản Thành viên</option>
@@ -159,81 +184,142 @@ export function AuditLogsView() {
         </CardHeader>
         <CardContent className='p-0'>
           <div className='overflow-x-auto'>
-            <table className='w-full text-left text-xs'>
+            <table className='w-full table-fixed text-left text-xs'>
               <thead>
                 <tr className='border-b text-muted-foreground font-semibold bg-muted/20'>
-                  <th className='py-2.5 px-3'>Thời gian (UTC+7)</th>
-                  <th className='py-2.5 px-3'>Người thực hiện</th>
-                  <th className='py-2.5 px-3'>Hành động</th>
-                  <th className='py-2.5 px-3'>Đối tượng tác động</th>
-                  <th className='py-2.5 px-3'>Mã giao dịch (Tx ID)</th>
-                  <th className='py-2.5 px-3'>Chi tiết thao tác</th>
-                  <th className='py-2.5 px-3 text-right'>Kết quả</th>
+                  <th className='w-[13%] py-2.5 px-2'>Thời gian (UTC+7)</th>
+                  <th className='w-[10%] py-2.5 px-2'>Người thực hiện</th>
+                  <th className='w-[16%] py-2.5 px-2'>Hành động</th>
+                  <th className='w-[17%] py-2.5 px-2'>Đối tượng</th>
+                  <th className='w-[10%] py-2.5 px-2'>Tx ID</th>
+                  <th className='w-[23%] py-2.5 px-2'>Chi tiết thao tác</th>
+                  <th className='w-[11%] py-2.5 px-2 text-right whitespace-nowrap'>Kết quả</th>
                 </tr>
               </thead>
               <tbody className='divide-y divide-border/60'>
-                {filteredLogs.map((log) => (
-                  <tr key={log.id} className='hover:bg-muted/30 transition-colors'>
-                    <td
-                      className='py-3 px-3 font-mono text-xs text-muted-foreground whitespace-nowrap'
-                      title={log.timestamp}
-                    >
-                      {formatIctTime(log.timestamp)}
-                    </td>
-
-                    <td className='py-3 px-3 font-semibold text-foreground whitespace-nowrap'>
-                      {log.actor}
-                    </td>
-
-                    <td className='py-3 px-3'>
-                      <span className='font-medium text-foreground'>{log.action}</span>
-                    </td>
-
-                    <td className='py-3 px-3'>
-                      <Badge variant='outline' className='font-mono text-xs'>
-                        {log.targetType}: {log.targetId}
-                      </Badge>
-                    </td>
-
-                    <td className='py-3 px-3 font-mono text-xs text-muted-foreground'>
-                      {log.correlationId}
-                    </td>
-
-                    <td className='py-3 px-3 max-w-sm'>
-                      <p className='text-xs text-muted-foreground line-clamp-2'>{log.details}</p>
-                    </td>
-
-                    <td className='py-3 px-3 text-right'>
-                      {log.result === 'SUCCESS' && (
-                        <Badge
-                          variant='outline'
-                          className='bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 text-xs font-mono'
-                        >
-                          SUCCESS
-                        </Badge>
-                      )}
-                      {log.result === 'WARNING' && (
-                        <Badge
-                          variant='outline'
-                          className='bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30 text-xs font-mono'
-                        >
-                          WARNING
-                        </Badge>
-                      )}
-                      {log.result === 'FAILED' && (
-                        <Badge
-                          variant='outline'
-                          className='bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30 text-xs font-mono'
-                        >
-                          FAILED
-                        </Badge>
-                      )}
+                {paginatedLogs.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className='py-8 text-center text-muted-foreground'>
+                      Không tìm thấy bản ghi kiểm toán phù hợp.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  paginatedLogs.map((log) => (
+                    <tr key={log.id} className='hover:bg-muted/30 transition-colors'>
+                      <td
+                        className='py-2.5 px-2 font-mono text-xs text-muted-foreground truncate'
+                        title={log.timestamp}
+                      >
+                        {formatIctTime(log.timestamp)}
+                      </td>
+
+                      <td
+                        className='py-2.5 px-2 font-semibold text-foreground truncate'
+                        title={log.actor}
+                      >
+                        {log.actor}
+                      </td>
+
+                      <td className='py-2.5 px-2 truncate' title={log.action}>
+                        <span className='font-medium text-foreground'>{log.action}</span>
+                      </td>
+
+                      <td className='py-2.5 px-2 min-w-0' aria-label='Đối tượng'>
+                        <Badge
+                          variant='outline'
+                          className='font-mono text-xs max-w-full justify-start'
+                          title={`${log.targetType}: ${log.targetId}`}
+                        >
+                          <span className='truncate'>
+                            {log.targetType}: {log.targetId}
+                          </span>
+                        </Badge>
+                      </td>
+
+                      <td
+                        className='py-2.5 px-2 font-mono text-xs text-muted-foreground truncate'
+                        title={log.correlationId}
+                      >
+                        {log.correlationId}
+                      </td>
+
+                      <td className='py-2.5 px-2 min-w-0' title={log.details}>
+                        <p className='text-xs text-muted-foreground line-clamp-2 break-words'>
+                          {log.details}
+                        </p>
+                      </td>
+
+                      <td className='py-2.5 px-2 text-right whitespace-nowrap'>
+                        {log.result === 'SUCCESS' && (
+                          <Badge
+                            variant='outline'
+                            className='bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 text-xs font-mono'
+                          >
+                            SUCCESS
+                          </Badge>
+                        )}
+                        {log.result === 'WARNING' && (
+                          <Badge
+                            variant='outline'
+                            className='bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30 text-xs font-mono'
+                          >
+                            WARNING
+                          </Badge>
+                        )}
+                        {log.result === 'DENIED' && (
+                          <Badge
+                            variant='outline'
+                            className='bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30 text-xs font-mono'
+                          >
+                            DENIED
+                          </Badge>
+                        )}
+                        {log.result === 'FAILED' && (
+                          <Badge
+                            variant='outline'
+                            className='bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30 text-xs font-mono'
+                          >
+                            FAILED
+                          </Badge>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
+          {filteredLogs.length > 0 && (
+            <div className='flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2.5 text-xs text-muted-foreground'>
+              <span>
+                Trang {safePage} / {totalPages} • Hiển thị {pageStart + 1}–
+                {Math.min(pageStart + pageSize, filteredLogs.length)} / {filteredLogs.length} bản
+                ghi
+              </span>
+              <div className='flex items-center gap-2'>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  className='h-7 text-xs'
+                  disabled={safePage <= 1}
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                >
+                  Trang trước
+                </Button>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  className='h-7 text-xs'
+                  disabled={safePage >= totalPages}
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                >
+                  Trang sau
+                </Button>
+              </div>
+            </div>
+          )}
         </CardContent>
       </Card>
     </div>

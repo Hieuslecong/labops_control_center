@@ -18,6 +18,7 @@ from app.adapters.process_monitor_adapter import (
     PROTECTED_CMD_KEYWORDS,
     PROTECTED_SYSTEM_NAMES,
     classify_workload_kind,
+    is_numeric_or_raw_id,
 )
 from app.core.config import settings
 from app.db.models import AuditEventRecord, IdempotencyRecord, TelemetryHistorySampleRecord
@@ -651,6 +652,147 @@ class WorkloadIntelligenceService:
                 by_username[uname] = m
         return by_username, by_id
 
+    def _member_and_workspace_indexes(self) -> Dict[str, Any]:
+        """Build multi-key member & workspace lookup tables (username, id, uid, container_id, workspace_name)."""
+        by_username, by_id = self._member_indexes()
+        by_username_lower = {k.lower(): v for k, v in by_username.items()}
+        by_id_lower = {k.lower(): v for k, v in by_id.items()}
+        by_uid: Dict[int, str] = {}
+        by_container: Dict[str, str] = {}
+        by_ws_name: Dict[str, str] = {}
+
+        for m in by_username.values():
+            uname = str(m.get("username") or "").strip()
+            if not uname:
+                continue
+            raw_uid = m.get("uid")
+            if raw_uid is None and isinstance(m.get("payload_json"), dict):
+                raw_uid = m["payload_json"].get("uid")
+            if raw_uid is not None:
+                try:
+                    by_uid[int(raw_uid)] = uname
+                except (TypeError, ValueError):
+                    pass
+            ws_name = str(m.get("workspace_name") or "").strip().lower()
+            if ws_name:
+                by_ws_name[ws_name] = uname
+            cid_m = str(m.get("container_id") or "").strip().lower()
+            if cid_m:
+                by_container[cid_m] = uname
+                by_container[cid_m[:12]] = uname
+
+        ws_ctrl = getattr(self._core, "workspace_controller", None)
+        if ws_ctrl is not None and hasattr(ws_ctrl, "list_workspaces"):
+            try:
+                for w in ws_ctrl.list_workspaces():
+                    owner = str(w.get("owner") or "").strip()
+                    if not owner:
+                        continue
+                    canon = (by_username.get(owner) or by_username_lower.get(owner.lower()) or {}).get("username") or owner
+                    if is_numeric_or_raw_id(canon):
+                        continue
+                    w_uid = w.get("uid")
+                    if w_uid is not None:
+                        try:
+                            by_uid.setdefault(int(w_uid), canon)
+                        except (TypeError, ValueError):
+                            pass
+                    w_cid = str(w.get("container_id") or "").strip().lower()
+                    if w_cid:
+                        by_container.setdefault(w_cid, canon)
+                        by_container.setdefault(w_cid[:12], canon)
+                    w_name = str(w.get("name") or "").strip().lower()
+                    if w_name:
+                        by_ws_name.setdefault(w_name, canon)
+            except Exception:
+                pass
+
+        return {
+            "by_username": by_username,
+            "by_username_lower": by_username_lower,
+            "by_id_lower": by_id_lower,
+            "by_uid": by_uid,
+            "by_container": by_container,
+            "by_ws_name": by_ws_name,
+        }
+
+    @staticmethod
+    def _resolve_workload_identity(
+        idx: Dict[str, Any],
+        *,
+        raw_username: Optional[str],
+        uid: Any = None,
+        container_id: Optional[str] = None,
+        workspace: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Resolve canonical username & member record; suppress numeric Linux UIDs and raw internal IDs."""
+        by_u = idx["by_username"]
+        by_u_low = idx["by_username_lower"]
+        by_id_low = idx["by_id_lower"]
+        by_uid = idx["by_uid"]
+        by_cid = idx["by_container"]
+        by_ws = idx["by_ws_name"]
+
+        resolved_name: Optional[str] = None
+        m_rec: Optional[Dict[str, Any]] = None
+
+        cid = str(container_id or "").strip().lower()
+        if cid:
+            resolved_name = by_cid.get(cid) or by_cid.get(cid[:12])
+
+        if not resolved_name and workspace:
+            ws_low = str(workspace or "").strip().lower()
+            resolved_name = by_ws.get(ws_low)
+            if not resolved_name and ws_low.startswith("docker-"):
+                dcid = ws_low[len("docker-"):].strip()
+                resolved_name = by_cid.get(dcid) or by_cid.get(dcid[:12])
+            if not resolved_name and ws_low.startswith("ws-"):
+                cand = ws_low[len("ws-"):].strip()
+                if cand in by_u_low:
+                    resolved_name = str(by_u_low[cand]["username"])
+
+        raw_u = str(raw_username or "").strip()
+        uid_int: Optional[int] = None
+        if uid is not None:
+            try:
+                uid_int = int(uid)
+            except (TypeError, ValueError):
+                uid_int = None
+        elif raw_u.isdigit():
+            try:
+                uid_int = int(raw_u)
+            except (TypeError, ValueError):
+                uid_int = None
+
+        if not resolved_name and uid_int is not None and uid_int in by_uid:
+            resolved_name = by_uid[uid_int]
+
+        if not resolved_name and raw_u:
+            if raw_u.lower() in by_id_low:
+                m_rec = by_id_low[raw_u.lower()]
+                resolved_name = str(m_rec.get("username") or "").strip() or None
+            elif raw_u in by_u:
+                m_rec = by_u[raw_u]
+                resolved_name = raw_u
+            elif raw_u.lower() in by_u_low:
+                m_rec = by_u_low[raw_u.lower()]
+                resolved_name = str(m_rec.get("username") or "").strip() or None
+            elif not is_numeric_or_raw_id(raw_u) and raw_u.lower() not in {"unknown", "unattributed", "chưa xác định"}:
+                resolved_name = raw_u
+
+        if resolved_name and m_rec is None:
+            m_rec = by_u.get(resolved_name) or by_u_low.get(resolved_name.lower())
+
+        if m_rec and m_rec.get("username") and not is_numeric_or_raw_id(str(m_rec["username"])):
+            resolved_name = str(m_rec["username"]).strip()
+        elif resolved_name and (
+            is_numeric_or_raw_id(resolved_name)
+            or resolved_name.lower() in {"unknown", "unattributed", "chưa xác định"}
+        ):
+            resolved_name = None
+
+        return resolved_name, m_rec
+
     @staticmethod
     def _normalize_group_id(member: Optional[Dict[str, Any]]) -> Optional[str]:
         if not member:
@@ -725,7 +867,7 @@ class WorkloadIntelligenceService:
         now = now_dt or datetime.now(timezone.utc)
         received_iso = utc_rfc3339(now)
         actions_flag = self.is_actions_enabled()
-        members_by_user, members_by_id = self._member_indexes()
+        identity_idx = self._member_and_workspace_indexes()
 
         target_nodes = [scope.node_id] if scope.node_id else list(CLUSTER_NODE_INVENTORY.keys())
         raw_servers = servers_override if servers_override is not None else list(self._core.servers or [])
@@ -830,12 +972,12 @@ class WorkloadIntelligenceService:
             else:
                 expected_gpu_count += max(node_expected, len(node_raw_gpus))
 
-            seen_gpu_uuids: set[str] = set()
+            seen_gpu_uuids: set[str] = {g.gpu_uuid.lower() for g in gpus_out}
             for g in node_raw_gpus:
                 guuid = str(g.get("uuid") or g.get("id") or "").strip()
-                if not guuid or guuid in seen_gpu_uuids:
+                if not guuid or guuid.lower() in seen_gpu_uuids:
                     continue
-                seen_gpu_uuids.add(guuid)
+                seen_gpu_uuids.add(guuid.lower())
                 gpu_alias_to_uuid[guuid] = guuid
                 if g.get("id"):
                     gpu_alias_to_uuid[str(g["id"])] = guuid
@@ -900,7 +1042,13 @@ class WorkloadIntelligenceService:
                     continue
                 seen_wl_ids.add(wl_id)
 
-                m_rec = members_by_user.get(uname or "")
+                uname, m_rec = self._resolve_workload_identity(
+                    identity_idx,
+                    raw_username=p.get("username"),
+                    uid=p.get("uid"),
+                    container_id=container_id,
+                    workspace=p.get("workspace"),
+                )
                 mapped_member_id = str(m_rec["id"]) if (m_rec and m_rec.get("id")) else None
                 mapped_group_id = self._normalize_group_id(m_rec)
 
@@ -1525,7 +1673,17 @@ class WorkloadIntelligenceService:
             "device_occupancy_hours": 6,
             "device_compute_equivalent_hours": 7,
         }
-        ordered_keys = sorted(buckets.keys(), key=lambda k: (priority.get(k[0], 99), k[1]))[:20]
+        ordered_keys_raw = sorted(buckets.keys(), key=lambda k: (priority.get(k[0], 99), k[1]))
+        seen_metric_entity: set[Tuple[str, str]] = set()
+        ordered_keys = []
+        for k in ordered_keys_raw:
+            dedup_k = (k[0], k[1].lower())
+            if dedup_k in seen_metric_entity:
+                continue
+            seen_metric_entity.add(dedup_k)
+            ordered_keys.append(k)
+            if len(ordered_keys) >= 20:
+                break
 
         for k in ordered_keys:
             metric, entity_id, unit, agg = k
@@ -1623,7 +1781,7 @@ class WorkloadIntelligenceService:
                 capability="NO_DATA",
             )
 
-        members_by_user, _ = self._member_indexes()
+        identity_idx = self._member_and_workspace_indexes()
         with self._core.db.session_scope() as session:
             q = session.query(TelemetryHistorySampleRecord).filter(
                 TelemetryHistorySampleRecord.collected_at >= from_dt,
@@ -1663,16 +1821,22 @@ class WorkloadIntelligenceService:
             if str(row.freshness_status or "").upper() in ("ONLINE", "FRESH"):
                 latest_online_ts_by_host[hid] = max(latest_online_ts_by_host.get(hid, ts), ts)
             for j in list(row.jobs_json or []):
-                owner = str(j.get("owner") or j.get("username") or "").strip()
+                raw_owner = str(j.get("owner") or j.get("username") or "").strip()
                 jid = str(j.get("id") or j.get("name") or "").strip()
                 if not jid:
                     continue
-                key_raw = f"{hid}:{jid}:{owner}"
-                obs_id = "hist-" + hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:18]
-                m_rec = members_by_user.get(owner)
+                uname, m_rec = self._resolve_workload_identity(
+                    identity_idx,
+                    raw_username=raw_owner,
+                    uid=j.get("uid"),
+                    container_id=j.get("container_id"),
+                    workspace=j.get("workspace"),
+                )
                 mapped_mid = str(m_rec["id"]) if (m_rec and m_rec.get("id")) else None
                 mapped_gid = self._normalize_group_id(m_rec)
-                if scope.member_id and mapped_mid != scope.member_id and owner != scope.member_id:
+                key_raw = f"{hid}:{jid}:{uname or raw_owner}"
+                obs_id = "hist-" + hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:18]
+                if scope.member_id and mapped_mid != scope.member_id and (uname or raw_owner) != scope.member_id:
                     continue
                 if scope.group_id and mapped_gid != scope.group_id:
                     continue
@@ -1685,6 +1849,7 @@ class WorkloadIntelligenceService:
                         "id": obs_id,
                         "node_id": hid,
                         "member_id": mapped_mid,
+                        "username": uname,
                         "group_id": None,  # Legacy JSON lacks observation-time group_id
                         "first_seen": ts,
                         "last_seen": ts,
@@ -1709,6 +1874,7 @@ class WorkloadIntelligenceService:
                     id=entry["id"],
                     node_id=hid,
                     member_id=entry["member_id"],
+                    username=entry.get("username"),
                     group_id=entry["group_id"],
                     first_seen_at=utc_rfc3339(first_dt),
                     last_seen_at=utc_rfc3339(last_dt),

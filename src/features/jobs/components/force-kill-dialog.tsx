@@ -15,6 +15,7 @@ import { Badge } from '@/components/ui/badge';
 import { Icons } from '@/components/icons';
 import { ComputeJob } from '@/types/labops';
 import { useLabOpsStore } from '@/features/labops/store';
+import { formatWorkloadMemberAtLabel } from '@/features/jobs/api/service';
 import { toast } from 'sonner';
 
 interface ForceKillDialogProps {
@@ -87,7 +88,8 @@ export function ForceKillDialog({ job, open, onOpenChange, onSuccess }: ForceKil
             </div>
             <p>
               Mọi dữ liệu tính toán trong bộ nhớ RAM, gradients hoặc checkpoint chưa kịp flush xuống
-              đĩa của thành viên <strong>@{job.username}</strong> sẽ bị xóa sạch ngay lập tức.
+              đĩa của thành viên <strong>{formatWorkloadMemberAtLabel(job.username)}</strong> sẽ bị
+              xóa sạch ngay lập tức.
             </p>
           </div>
 
@@ -103,7 +105,9 @@ export function ForceKillDialog({ job, open, onOpenChange, onSuccess }: ForceKil
             </div>
             <div className='flex items-center justify-between'>
               <span className='font-sans text-muted-foreground'>Người sở hữu:</span>
-              <span className='font-sans font-bold text-foreground'>@{job.username}</span>
+              <span className='font-sans font-bold text-foreground'>
+                {formatWorkloadMemberAtLabel(job.username)}
+              </span>
             </div>
           </div>
 

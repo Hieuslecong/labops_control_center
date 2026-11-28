@@ -15,7 +15,13 @@ import { WebAccountsPanel } from '@/features/mram/components/web-accounts-panel'
 import { LecturerOption, SupervisorGroup, WebPortalAccountItem } from '@/features/mram/types';
 import { labopsCall } from '@/features/labops/api';
 import { LabMember, WireGuardDevice, WireGuardVpnOverview } from '@/types/labops';
+import {
+  getMemberWireGuardStatus,
+  mergeMemberWireGuardDevices
+} from '@/features/users/utils/wireguard-devices';
 import { toast } from 'sonner';
+
+export { mergeMemberWireGuardDevices };
 
 const DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE === 'true';
 
@@ -80,25 +86,6 @@ function parseUdpPort(endpoint?: string): string {
   return last && /^\d+$/.test(last) ? last : '2204';
 }
 
-function getMemberWireGuardStatus(member: LabMember, devices: WireGuardDevice[]): string {
-  if (
-    devices.some(
-      (d) => d.status === 'ACTIVE' && d.enabled && !d.deviceId.startsWith('dev-pending-')
-    )
-  ) {
-    return 'ACTIVE';
-  }
-  if (
-    devices.some(
-      (d) => d.status === 'PENDING_PROVISIONING' || d.deviceId.startsWith('dev-pending-')
-    ) ||
-    member.wireguard?.status === 'PENDING_PROVISIONING'
-  ) {
-    return 'PENDING_PROVISIONING';
-  }
-  return devices[0]?.status || member.wireguard?.status || 'NOT_CONFIGURED';
-}
-
 function statusBadge(status?: string) {
   const value = status || 'NOT_VERIFIED';
   const isSuccess =
@@ -128,8 +115,8 @@ function statusBadge(status?: string) {
       ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
       : 'bg-amber-500/10 text-amber-800 dark:text-amber-200';
   return (
-    <Badge variant='outline' className={style}>
-      {value}
+    <Badge variant='outline' className={`${style} max-w-full justify-start`} title={value}>
+      <span className='truncate'>{value}</span>
     </Badge>
   );
 }
@@ -233,63 +220,61 @@ export function MemberManagementView() {
       setVpnOverview(null);
     }
     const rows = useLabOpsStore.getState().members;
-    const results = await Promise.all(
-      rows.map(async (member) => {
-        try {
-          const v2Res = await fetch(
-            `/api/labops/v2/members/${encodeURIComponent(member.id)}/devices`,
-            {
-              cache: 'no-store'
-            }
+    let batchRawDevices: Record<string, unknown>[] = [];
+    try {
+      const batchRes = await fetch('/api/labops/v2/vpn/devices', { cache: 'no-store' });
+      if (batchRes.ok) {
+        const parsed = await batchRes.json();
+        if (Array.isArray(parsed)) {
+          batchRawDevices = parsed.filter((item): item is Record<string, unknown> =>
+            Boolean(item && typeof item === 'object')
           );
-          if (v2Res.ok) {
-            const rawDevices = await v2Res.json();
-            if (Array.isArray(rawDevices) && rawDevices.length > 0) {
-              const normalized: WireGuardDevice[] = rawDevices.map((item: unknown) => {
-                const d = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-                const enabled = d.enabled !== false;
-                return {
-                  deviceId: String(d.device_id || d.deviceId || d.id || ''),
-                  id: String(d.id || d.device_id || ''),
-                  name: String(d.name || 'Thiết bị VPN'),
-                  clientIp: String(d.address || d.clientIp || d.vpn_ip || ''),
-                  publicKey: String(d.public_key || d.publicKey || ''),
-                  allowedSubnets: String(d.allowed_subnets || d.allowedSubnets || ''),
-                  status: String(
-                    d.status || (enabled ? 'ACTIVE' : 'DISABLED')
-                  ) as WireGuardDevice['status'],
-                  enabled,
-                  lastHandshake: (d.last_handshake || d.lastHandshake || null) as
-                    | string
-                    | number
-                    | null,
-                  transferRx: Number(d.transfer_rx || d.transferRx || 0),
-                  transferTx: Number(d.transfer_tx || d.transferTx || 0)
-                };
-              });
-              return [member.id, normalized] as const;
-            }
-          }
-        } catch {
-          // fallback to legacy
         }
-        try {
-          const response = await fetch(
-            `/api/access/users/${encodeURIComponent(member.id)}/wireguard/devices`,
-            {
-              cache: 'no-store'
-            }
-          );
-          if (!response.ok) return [member.id, []] as const;
-          const devices = await response.json();
-          return [member.id, Array.isArray(devices) ? devices : []] as const;
-        } catch {
-          return [member.id, []] as const;
-        }
-      })
-    );
-    setDevicesByUser(Object.fromEntries(results));
+      }
+    } catch {
+      // Fallback to member.wireguard.devices embedded inside /api/v1/members
+    }
+
+    const nextDevicesByUser: Record<string, WireGuardDevice[]> = {};
+    for (const member of rows) {
+      const unameLower = member.username.trim().toLowerCase();
+      const matchedFromBatch = batchRawDevices.filter((d) => {
+        const owner = String(d.owner || d.username || '')
+          .trim()
+          .toLowerCase();
+        const devName = String(d.name || '')
+          .trim()
+          .toLowerCase();
+        return (
+          owner === unameLower || (unameLower.length > 0 && devName.startsWith(`${unameLower}-`))
+        );
+      });
+      const embedded = Array.isArray(member.wireguard?.devices) ? member.wireguard.devices : [];
+      nextDevicesByUser[member.id] = mergeMemberWireGuardDevices(
+        [...matchedFromBatch, ...embedded],
+        member
+      );
+    }
+    setDevicesByUser(nextDevicesByUser);
   }, [fetchAccessMembers]);
+
+  const refreshSingleMemberDevices = useCallback(async (member: LabMember) => {
+    if (DEMO_MODE) return;
+    try {
+      const v2Res = await fetch(`/api/labops/v2/members/${encodeURIComponent(member.id)}/devices`, {
+        cache: 'no-store'
+      });
+      if (v2Res.ok) {
+        const rawDevices = await v2Res.json();
+        if (Array.isArray(rawDevices)) {
+          const merged = mergeMemberWireGuardDevices(rawDevices, member);
+          setDevicesByUser((prev) => ({ ...prev, [member.id]: merged }));
+        }
+      }
+    } catch {
+      // Keep batch/cached devices if per-member live sync is unavailable
+    }
+  }, []);
 
   /* oxlint-disable react/set-state-in-effect */
   useEffect(() => {
@@ -1061,77 +1046,115 @@ export function MemberManagementView() {
                 </div>
                 <Input
                   aria-label='Tìm tài khoản'
-                  placeholder='Tìm username, tên, email hoặc workspace'
+                  placeholder='Tìm username, họ tên, workspace...'
                   className='max-w-xs'
                   value={filter}
                   onChange={(event) => setFilter(event.target.value)}
                 />
               </div>
               <div className='overflow-x-auto'>
-                <table className='w-full min-w-[900px] text-left text-sm'>
+                <table className='w-full table-fixed text-left text-xs'>
                   <thead>
-                    <tr className='border-b text-xs text-muted-foreground'>
-                      <th className='p-3'>Tài khoản</th>
-                      <th className='p-3'>Role</th>
-                      <th className='p-3'>Server / Workspace</th>
-                      <th className='p-3'>OpenSSH & Cổng</th>
-                      <th className='p-3'>WireGuard</th>
-                      <th className='p-3'>Trạng thái</th>
-                      <th className='p-3'>Thao tác</th>
+                    <tr className='border-b text-xs text-muted-foreground bg-muted/20'>
+                      <th className='w-[22%] py-2.5 px-2'>Tài khoản</th>
+                      <th className='w-[16%] py-2.5 px-2'>Server / Workspace</th>
+                      <th className='w-[21%] py-2.5 px-2'>OpenSSH &amp; Cổng</th>
+                      <th className='w-[14%] py-2.5 px-2'>WireGuard</th>
+                      <th className='w-[12%] py-2.5 px-2'>Trạng thái</th>
+                      <th className='w-[15%] py-2.5 px-2 text-right'>Thao tác</th>
                     </tr>
                   </thead>
                   <tbody>
                     {visibleMembers.map((member) => {
-                      const devices = devicesByUser[member.id] || member.wireguard?.devices || [];
+                      const devices =
+                        devicesByUser[member.id] ||
+                        mergeMemberWireGuardDevices(member.wireguard?.devices || [], member);
                       const expanded = managedUser === member.id;
                       const resolvedHostIp = resolveMemberHostIp(member);
                       const resolvedSshUser = resolveMemberSshUser(member);
                       const wgStatus = getMemberWireGuardStatus(member, devices);
-                      const wgIp = member.wireguard?.clientIp || devices[0]?.clientIp;
+                      const realDevicesCount = devices.filter(
+                        (d) =>
+                          !d.deviceId.startsWith('dev-pending-') &&
+                          d.status !== 'PENDING_PROVISIONING'
+                      ).length;
+                      const wgIp = devices[0]?.clientIp || member.wireguard?.clientIp;
                       const linkedWeb = linkedWebByMemberId[member.id];
                       const linkedWebUser = member.linkedWebUsername || linkedWeb?.username;
                       return (
                         <Fragment key={member.id}>
                           <tr className='border-b align-top'>
-                            <td className='p-3'>
-                              <div className='font-medium'>@{member.username}</div>
-                              <div className='text-xs text-muted-foreground'>
+                            <td className='py-2.5 px-2 min-w-0'>
+                              <div className='flex flex-wrap items-center gap-1.5 min-w-0'>
+                                <span
+                                  className='font-medium truncate'
+                                  title={`@${member.username}`}
+                                >
+                                  @{member.username}
+                                </span>
+                                <Badge
+                                  variant='outline'
+                                  className='text-xs font-medium px-1.5 py-0'
+                                >
+                                  {formatMemberRoleLabel(member.role)}
+                                </Badge>
+                              </div>
+                              <div
+                                className='text-xs text-muted-foreground truncate mt-0.5'
+                                title={`${member.fullName} · ${member.email}`}
+                              >
                                 {member.fullName} · {member.email}
                               </div>
                               {linkedWebUser && (
-                                <div className='mt-1'>
+                                <div className='mt-1 min-w-0'>
                                   <Badge
                                     variant='outline'
-                                    className='bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30 text-xs'
+                                    className='bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30 text-xs max-w-full justify-start'
+                                    title={`Web: @${linkedWebUser}${linkedWeb?.member_code ? ` (${linkedWeb.member_code})` : ''}`}
                                   >
-                                    Liên kết TK Web: @{linkedWebUser}
-                                    {linkedWeb?.member_code ? ` (${linkedWeb.member_code})` : ''}
+                                    <span className='truncate'>
+                                      Web: @{linkedWebUser}
+                                      {linkedWeb?.member_code ? ` (${linkedWeb.member_code})` : ''}
+                                    </span>
                                   </Badge>
                                 </div>
                               )}
                             </td>
-                            <td className='p-3'>
-                              <Badge variant='outline' className='text-xs font-medium'>
-                                {formatMemberRoleLabel(member.role)}
-                              </Badge>
-                            </td>
-                            <td className='p-3'>
-                              <div className='font-mono uppercase text-xs font-semibold'>
+                            <td className='py-2.5 px-2 min-w-0'>
+                              <div
+                                className='font-mono uppercase text-xs font-semibold truncate'
+                                title={`${member.assignedServer} · ${resolvedHostIp}`}
+                              >
                                 {member.assignedServer} · {resolvedHostIp}
                               </div>
-                              <div className='text-xs text-muted-foreground'>
+                              <div
+                                className='text-xs text-muted-foreground truncate'
+                                title={member.workspaceName}
+                              >
                                 {member.workspaceName}
                               </div>
                             </td>
-                            <td className='p-3'>
+                            <td className='py-2.5 px-2 min-w-0'>
                               {statusBadge(member.sshKeyStatus || 'NOT_CONFIGURED')}
                               <div className='text-xs font-mono text-muted-foreground mt-1 space-y-0.5'>
                                 {member.sshPort ? (
                                   <>
-                                    <div className='text-foreground font-semibold'>
-                                      ssh labops-{member.username}
+                                    <div className='text-foreground font-semibold flex flex-wrap items-center gap-1'>
+                                      <span className='truncate'>ssh labops-{member.username}</span>
+                                      {member.sshPort === 22 && (
+                                        <Badge
+                                          variant='outline'
+                                          className='text-xs px-1 py-0 bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                                          title='Tài khoản Linux truyền thống dùng cổng Host SSH 22'
+                                        >
+                                          Legacy :22
+                                        </Badge>
+                                      )}
                                     </div>
-                                    <div>
+                                    <div
+                                      className='truncate'
+                                      title={`-p ${member.sshPort} ${resolvedSshUser}@${resolvedHostIp}`}
+                                    >
                                       -p {member.sshPort} {resolvedSshUser}@{resolvedHostIp}
                                     </div>
                                   </>
@@ -1140,30 +1163,54 @@ export function MemberManagementView() {
                                 )}
                               </div>
                             </td>
-                            <td className='p-3'>
-                              {statusBadge(wgStatus)}
-                              <div className='text-xs text-muted-foreground font-mono mt-0.5'>
-                                {devices.length} thiết bị{wgIp ? ` · ${wgIp}` : ''}
+                            <td className='py-2.5 px-2 min-w-0'>
+                              {wgStatus === 'PENDING_PROVISIONING' ? (
+                                <Badge
+                                  variant='outline'
+                                  className='bg-amber-500/10 text-amber-800 dark:text-amber-200 border-amber-500/30 max-w-full justify-start'
+                                >
+                                  <span className='truncate'>Chờ cấp VPN</span>
+                                </Badge>
+                              ) : (
+                                statusBadge(wgStatus)
+                              )}
+                              <div className='text-xs text-muted-foreground font-mono mt-0.5 truncate'>
+                                {realDevicesCount} thiết bị
+                                {wgIp && realDevicesCount > 0 ? ` · ${wgIp}` : ''}
                               </div>
                             </td>
-                            <td className='p-3'>
+                            <td className='py-2.5 px-2 min-w-0'>
                               {statusBadge(member.status)}
-                              <div className='text-xs text-muted-foreground'>
-                                {member.provisioningState || '—'}
+                              <div className='text-xs text-muted-foreground mt-0.5 break-words'>
+                                {member.provisioningState === 'READY' &&
+                                wgStatus === 'PENDING_PROVISIONING'
+                                  ? 'SSH READY • VPN chờ cấp'
+                                  : member.provisioningState || '—'}
                               </div>
                             </td>
-                            <td className='p-3' aria-label='Thao tác'>
-                              <div className='flex flex-wrap gap-2'>
+                            <td className='py-2.5 px-2 text-right' aria-label='Thao tác'>
+                              <div className='flex flex-wrap justify-end gap-1'>
                                 <Button
                                   size='sm'
                                   variant={expanded ? 'default' : 'outline'}
-                                  onClick={() => setManagedUser(expanded ? null : member.id)}
+                                  className='h-7 text-xs px-2'
+                                  title='Cấp / Quản lý SSH & VPN'
+                                  onClick={() => {
+                                    if (!expanded) {
+                                      setManagedUser(member.id);
+                                      void refreshSingleMemberDevices(member);
+                                    } else {
+                                      setManagedUser(null);
+                                    }
+                                  }}
                                 >
-                                  {expanded ? 'Đóng' : 'Cấp / Quản lý SSH'}
+                                  {expanded ? 'Đóng' : 'Quản lý'}
                                 </Button>
                                 <Button
                                   size='sm'
                                   variant='destructive'
+                                  className='h-7 text-xs px-2'
+                                  title='Thu hồi SSH'
                                   disabled={
                                     busy || DEMO_MODE || member.sshKeyStatus === 'VERIFIED_REVOKED'
                                   }
@@ -1174,18 +1221,19 @@ export function MemberManagementView() {
                                 <Button
                                   size='sm'
                                   variant='outline'
-                                  className='border-rose-500/50 text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400'
+                                  className='h-7 text-xs px-2 border-rose-500/50 text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400'
+                                  title='Xóa tài khoản'
                                   disabled={busy || DEMO_MODE}
                                   onClick={() => void deleteMemberAction(member)}
                                 >
-                                  Xóa tài khoản
+                                  Xóa
                                 </Button>
                               </div>
                             </td>
                           </tr>
                           {expanded && (
                             <tr key={`${member.id}-details`} className='border-b bg-muted/20'>
-                              <td colSpan={7} className='p-4' aria-label='Chi tiết tài khoản'>
+                              <td colSpan={6} className='p-4' aria-label='Chi tiết tài khoản'>
                                 <Tabs defaultValue='access' className='w-full'>
                                   <TabsList className='grid grid-cols-2 sm:grid-cols-5 w-full h-auto p-1 bg-muted/60'>
                                     <TabsTrigger value='overview' className='text-xs py-1.5'>
@@ -2167,7 +2215,7 @@ export function MemberManagementView() {
                     })}
                     {!visibleMembers.length && (
                       <tr>
-                        <td colSpan={7} className='p-8 text-center text-sm text-muted-foreground'>
+                        <td colSpan={6} className='p-8 text-center text-sm text-muted-foreground'>
                           {memberSyncError
                             ? 'Không thể tải danh sách từ backend.'
                             : 'Chưa có thành viên nào.'}

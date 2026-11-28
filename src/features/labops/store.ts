@@ -1,6 +1,7 @@
 /* oxlint-disable typescript/no-explicit-any */
 import { create } from 'zustand';
 import { labopsCall, toastVerification } from '@/features/labops/api';
+import { formatMemberFullNameLabel, formatWorkloadMemberLabel } from '@/features/jobs/api/service';
 import {
   PhysicalServer,
   PhysicalGpu,
@@ -1694,18 +1695,23 @@ function mapRawJob(raw: Record<string, unknown>): ComputeJob {
     Number(j.vramUsedMb ?? j.vram_mb ?? 0) > 0
   );
 
+  const cleanUser = formatWorkloadMemberLabel(j.username ? String(j.username) : '');
+
   return {
     id: String(j.id || `proc-${j.pid}`),
     ref: j.ref ? String(j.ref) : undefined,
-    username: String(j.username || 'unknown'),
-    fullName: String(j.fullName || j.full_name || `@${j.username || 'unknown'}`),
+    username: cleanUser ?? 'unknown',
+    fullName: formatMemberFullNameLabel(
+      j.fullName ? String(j.fullName) : j.full_name ? String(j.full_name) : null,
+      cleanUser
+    ),
     serverId: (j.serverId || j.server_id || 'workstation') as ServerId,
     serverName: String(
       j.serverName ||
         j.server_name ||
         (j.serverId === 'track' ? 'Server 01 — Track' : 'Server 02 — Workstation')
     ),
-    workspace: String(j.workspace || `ws-${j.username || 'user'}`),
+    workspace: String(j.workspace || (cleanUser ? `ws-${cleanUser}` : 'Trực tiếp trên Host')),
     pid: Number(j.pid || 0),
     ppid: j.ppid ? Number(j.ppid) : undefined,
     script: String(j.script || j.script_display || j.name || 'python'),
@@ -1736,16 +1742,17 @@ function mapRawJob(raw: Record<string, unknown>): ComputeJob {
 
 function mapRawSshSession(raw: Record<string, unknown>): RealSshSession {
   const s = raw as Record<string, any>;
+  const cleanUser = formatWorkloadMemberLabel(s.username ? String(s.username) : '');
   return {
-    id: String(s.id || `ssh-sess-${s.username}-${s.terminal || 'pts'}`),
-    username: String(s.username || 'unknown'),
+    id: String(s.id || `ssh-sess-${cleanUser || 'unknown'}-${s.terminal || 'pts'}`),
+    username: cleanUser ?? 'unknown',
     terminal: String(s.terminal || 'pts/?'),
     sourceIp: String(s.source_ip || s.sourceIp || '127.0.0.1'),
     startedAt: String(s.started_at || s.startedAt || 'Vừa xong'),
     sessionDuration: String(s.session_duration || s.sessionDuration || '00m 00s'),
     serverId: (s.server_id || s.serverId || 'workstation') as ServerId,
     serverName: String(s.server_name || s.serverName || 'Server 02 — Workstation'),
-    workspace: String(s.workspace || `ws-${s.username || 'user'}`),
+    workspace: String(s.workspace || (cleanUser ? `ws-${cleanUser}` : 'Trực tiếp trên Host')),
     status: String(s.status || 'ACTIVE')
   };
 }

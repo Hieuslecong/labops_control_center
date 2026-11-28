@@ -9,6 +9,11 @@ import { useLabOpsStore } from '@/features/labops/store';
 import { GpuAllocationDialog } from '@/features/overview/components/gpu-allocation-dialog';
 import { GpuAccountAllocationMatrix } from './gpu-account-allocation-matrix';
 import { labopsCall, toastVerification } from '@/features/labops/api';
+import {
+  formatMemberFullNameLabel,
+  formatWorkloadMemberAtLabel,
+  formatWorkloadMemberLabel
+} from '@/features/jobs/api/service';
 
 export function ResourcesManagementView() {
   const gpus = useLabOpsStore((state) => state.gpus);
@@ -252,7 +257,7 @@ export function ResourcesManagementView() {
                         return (
                           <div
                             key={p.pid}
-                            title={`${p.username}: ${(p.vramMb / 1024).toFixed(1)}GB`}
+                            title={`${formatWorkloadMemberLabel(p.username) ?? 'Chưa ánh xạ'}: ${(p.vramMb / 1024).toFixed(1)}GB`}
                             className={`${colors[idx % colors.length]} h-full transition-all`}
                             style={{ width: `${sliceWidth}%` }}
                           />
@@ -296,7 +301,9 @@ export function ResourcesManagementView() {
                           className='p-2 rounded border bg-background flex items-center justify-between text-xs'
                         >
                           <div>
-                            <span className='font-bold text-foreground'>@{proc.username}</span>
+                            <span className='font-bold text-foreground'>
+                              {formatWorkloadMemberAtLabel(proc.username)}
+                            </span>
                             <span className='text-muted-foreground ml-1 font-mono text-xs'>
                               ({proc.workspace})
                             </span>
@@ -507,9 +514,11 @@ export function ResourcesManagementView() {
                     .map((j) => (
                       <tr key={j.id} className='hover:bg-muted/30 transition-colors'>
                         <td className='py-2.5 px-3'>
-                          <div className='font-bold text-foreground'>{j.fullName}</div>
+                          <div className='font-bold text-foreground'>
+                            {formatMemberFullNameLabel(j.fullName, j.username)}
+                          </div>
                           <div className='text-xs text-muted-foreground font-mono'>
-                            @{j.username}
+                            {formatWorkloadMemberAtLabel(j.username)}
                           </div>
                         </td>
                         <td className='py-2.5 px-3'>

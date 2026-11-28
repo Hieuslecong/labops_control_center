@@ -1,0 +1,2 @@
+capability_id,ui_action,endpoint,service_handler,canonical_target,role,operation_type,risk,preconditions,postconditions,compensation,mode,status,source_ref,test_ids,blocker
+EXAMPLE_QUOTA,Increase quota,VERIFY,VERIFY,workspace_id,admin,write,VERIFY,capacity and current quota,enforced quota verified,VERIFY,disabled,NOT_VERIFIED,VERIFY,VERIFY,example only

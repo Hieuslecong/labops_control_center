@@ -25,14 +25,36 @@ async def list_gpus(p: Principal = Depends(require_user)):
 
 @router.get("/allocations/by-gpu", response_model=List[Dict[str, Any]])
 async def list_gpu_allocations_by_device(p: Principal = Depends(require_user)):
-    """Thống kê danh sách tài khoản được cấp quyền nhóm theo từng thiết bị GPU vật lý."""
-    return service.get_gpu_allocations_by_device()
+    """Thống kê danh sách tài khoản được cấp quyền nhóm theo từng thiết bị GPU vật lý (scoped cho non-admin)."""
+    groups = service.get_gpu_allocations_by_device()
+    if p.is_admin:
+        return groups
+    uname_low = p.username.strip().lower()
+    scoped_groups: List[Dict[str, Any]] = []
+    for grp in groups:
+        g_copy = dict(grp)
+        own_accounts = [
+            dict(acc)
+            for acc in (grp.get("accounts") or [])
+            if str(acc.get("username") or "").strip().lower() == uname_low
+        ]
+        g_copy["accounts"] = own_accounts
+        scoped_groups.append(g_copy)
+    return scoped_groups
 
 
 @router.get("/allocations", response_model=List[Dict[str, Any]])
 async def list_gpu_allocations(p: Principal = Depends(require_user)):
-    """Danh sách thống kê tài khoản nào đang được cấp quyền cho GPU nào."""
-    return service.get_gpu_account_allocations()
+    """Danh sách phân bổ quyền GPU. Non-admin chỉ thấy thông tin tài khoản của chính mình."""
+    items = service.get_gpu_account_allocations()
+    if p.is_admin:
+        return items
+    uname_low = p.username.strip().lower()
+    return [
+        item
+        for item in items
+        if str(item.get("username") or "").strip().lower() == uname_low
+    ]
 
 
 @router.get("/reservations/me")

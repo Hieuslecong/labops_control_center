@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import select
 
+from app.adapters.process_monitor_adapter import is_numeric_or_raw_id
 from app.db.models import TelemetryHistorySampleRecord
 from app.db.session import DatabaseManager
 from app.services.host_registry import HEARTBEAT_OFFLINE_SECONDS, HEARTBEAT_STALE_SECONDS
@@ -217,11 +218,17 @@ class UnifiedTelemetryCollector:
 
             host_info = host_status_map.get(hid, {})
             host_online = host_info.get("status") in {"ONLINE", "DEGRADED"}
-            v_used = float(g.get("vram_used_mb") or 0)
-            v_tot = float(g.get("vram_total_mb") or 0)
-            util = float(g.get("gpu_util_percent") or g.get("utilization_gpu") or 0)
-            temp = float(g.get("temp_celsius") or 0)
-            power = float(g.get("power_watts") or 0)
+            raw_v_used = g.get("vram_used_mb")
+            raw_v_tot = g.get("vram_total_mb")
+            raw_util = g.get("gpu_util_percent") if g.get("gpu_util_percent") is not None else g.get("utilization_gpu")
+            raw_temp = g.get("temp_celsius")
+            raw_power = g.get("power_watts")
+
+            v_used = float(raw_v_used) if raw_v_used is not None else None
+            v_tot = float(raw_v_tot) if raw_v_tot is not None else None
+            util = float(raw_util) if raw_util is not None else None
+            temp = float(raw_temp) if raw_temp is not None else None
+            power = float(raw_power) if raw_power is not None else None
 
             owners = allocations_by_gpu.get(uuid_str, []) or allocations_by_gpu.get(str(g.get("id") or ""), [])
             normalized_gpus.append(
@@ -235,8 +242,12 @@ class UnifiedTelemetryCollector:
                     "host_online": host_online,
                     "utilization_gpu": util if host_online else None,
                     "vram_used_mb": v_used if host_online else None,
-                    "vram_total_mb": v_tot if v_tot > 0 else None,
-                    "vram_percent": round((v_used / v_tot) * 100.0, 1) if (host_online and v_tot > 0) else None,
+                    "vram_total_mb": v_tot if (v_tot is not None and v_tot > 0) else None,
+                    "vram_percent": (
+                        round((v_used / v_tot) * 100.0, 1)
+                        if (host_online and v_used is not None and v_tot is not None and v_tot > 0)
+                        else None
+                    ),
                     "temp_celsius": temp if host_online else None,
                     "power_watts": power if host_online else None,
                     "xid_errors": int(g.get("xid_errors") or 0),
@@ -299,11 +310,36 @@ class UnifiedTelemetryCollector:
             except Exception:
                 pass
         normalized_jobs: List[Dict[str, Any]] = []
+        resolver_fn = getattr(svc, "resolve_process_owner", None)
         for j in raw_jobs:
+            raw_owner = str(j.get("owner") or j.get("user") or j.get("username") or "").strip()
+            resolved_owner: Optional[str] = None
+            if callable(resolver_fn):
+                try:
+                    cand = resolver_fn(
+                        uid=j.get("uid"),
+                        fallback_user=raw_owner or None,
+                        container_id=j.get("container_id"),
+                        workspace=j.get("workspace"),
+                    )
+                    if cand and not is_numeric_or_raw_id(cand):
+                        resolved_owner = str(cand).strip()
+                except Exception:
+                    resolved_owner = None
+            if resolved_owner:
+                clean_owner = resolved_owner
+            elif (
+                raw_owner
+                and not is_numeric_or_raw_id(raw_owner)
+                and raw_owner.lower() not in {"unknown", "unattributed", "chưa xác định", "chưa ánh xạ"}
+            ):
+                clean_owner = raw_owner
+            else:
+                clean_owner = "unknown"
             normalized_jobs.append(
                 {
                     "id": j.get("id") or j.get("job_id") or str(j.get("pid") or ""),
-                    "owner": j.get("owner") or j.get("user") or j.get("username") or "unknown",
+                    "owner": clean_owner,
                     "name": j.get("name") or j.get("script") or "compute-job",
                     "status": str(j.get("status") or "UNKNOWN").upper(),
                     "host_id": j.get("server_id") or j.get("host_id") or "workstation",

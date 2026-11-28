@@ -16,8 +16,20 @@ import urllib.request
 import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import psutil
+
+_RAW_ID_PATTERN = re.compile(r"^(?:mem-[a-z0-9_-]+|user-\d+)$", re.IGNORECASE)
+
+
+def is_numeric_or_raw_id(value: Optional[str]) -> bool:
+    """Return True if value is empty, pure numeric Linux UID, or internal mem-/user- ID."""
+    s = str(value or "").strip()
+    if not s:
+        return True
+    if s.isdigit():
+        return True
+    return bool(_RAW_ID_PATTERN.match(s))
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +159,10 @@ class ProcessMonitorAdapter:
         os.makedirs(self.data_dir, exist_ok=True)
         self.history_file = os.path.join(self.data_dir, "process_history.json")
         self._process_cache: Dict[tuple, tuple[float, Dict[str, Any]]] = {}
+        self._identity_resolver: Optional[Callable[..., Optional[str]]] = None
+
+    def set_identity_resolver(self, resolver: Optional[Callable[..., Optional[str]]]) -> None:
+        self._identity_resolver = resolver
 
     @property
     def server_name(self) -> str:
@@ -159,8 +175,21 @@ class ProcessMonitorAdapter:
         uid: Optional[int],
         fallback_user: Optional[str],
         container_id: Optional[str] = None,
+        workspace: Optional[str] = None,
     ) -> str:
-        """Resolve canonical OS username on local host to prevent stale UID cache drift."""
+        """Resolve canonical LabOps member or OS username; never expose raw numeric UID/member ID."""
+        if self._identity_resolver is not None:
+            try:
+                resolved = self._identity_resolver(
+                    uid=uid,
+                    fallback_user=fallback_user,
+                    container_id=container_id,
+                    workspace=workspace,
+                )
+                if resolved and not is_numeric_or_raw_id(resolved):
+                    return str(resolved).strip()
+            except Exception:
+                pass
         if (
             pwd is not None
             and self.server_id == settings.LOCAL_HOST_ID
@@ -168,10 +197,15 @@ class ProcessMonitorAdapter:
             and uid is not None
         ):
             try:
-                return pwd.getpwuid(int(uid)).pw_name
+                os_name = pwd.getpwuid(int(uid)).pw_name
+                if os_name and not is_numeric_or_raw_id(os_name):
+                    return os_name
             except (KeyError, ValueError, TypeError):
                 pass
-        return fallback_user or (str(uid) if uid is not None else "unknown")
+        clean_fb = str(fallback_user or "").strip()
+        if clean_fb and not is_numeric_or_raw_id(clean_fb):
+            return clean_fb
+        return "unknown"
 
     def _query_go_agent(self, path: str, method: str = "GET", payload: Optional[Dict[str, Any]] = None, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
         """Gọi nội bộ sang Go Agent khi LABOPS_AGENT_SECRET được cấu hình."""
@@ -322,7 +356,7 @@ class ProcessMonitorAdapter:
                 cmdline = p.get("command_line", "")
                 container_id = p.get("container_id")
                 uid = p.get("uid")
-                username = self._resolve_host_username(uid, p.get("user"), container_id)
+                username = self._resolve_host_username(uid, p.get("user"), container_id, p.get("workspace"))
 
                 is_protected_override = (
                     proc_name.lower() in PROTECTED_SYSTEM_NAMES
@@ -456,6 +490,7 @@ class ProcessMonitorAdapter:
 
                 container = self._get_container_for_pid(pid)
                 workspace = f"docker-{container}" if container else None
+                username = self._resolve_host_username(uid, username, container, workspace)
 
                 # SAFE CLASSIFICATION
                 cmd_lower = cmd_str.lower()
@@ -672,15 +707,26 @@ class ProcessMonitorAdapter:
             if not p.get("is_root_workload", True):
                 continue
 
-            uname = p["username"]
+            uname = self._resolve_host_username(
+                p.get("uid"),
+                p.get("username"),
+                p.get("container_id"),
+                p.get("workspace"),
+            )
             # 2. Loại bỏ các process hệ thống (root, service host account aiot-ws1, systemd, daemon) không phải container workload
             if uname in ("root", "aiot-ws1", "systemd", "daemon") and not p.get("container_id"):
                 continue
 
-            # 3. Lấy thông tin thành viên
-            m_info = member_lookup.get(uname, {})
-            full_name = m_info.get("full_name") or f"Người dùng @{uname}"
-            member_id = m_info.get("id") or f"user-{uname}"
+            # 3. Lấy thông tin thành viên (không sinh tên hoặc user-<uid> từ UID số)
+            if uname == "unknown" or is_numeric_or_raw_id(uname):
+                uname = "unknown"
+                m_info = {}
+                full_name = "Chưa ánh xạ"
+                member_id = None
+            else:
+                m_info = member_lookup.get(uname, {})
+                full_name = m_info.get("full_name") or f"Người dùng @{uname}"
+                member_id = m_info.get("id") or f"user-{uname}"
 
             job_id = f"proc-{p['pid']}"
             gpu_id = p.get("gpu_id")
@@ -705,7 +751,7 @@ class ProcessMonitorAdapter:
                 "full_name": full_name,
                 "script": p["script_display"],
                 "cmdline": p["cmdline"],
-                "workspace": p.get("workspace") or f"ws-{uname}",
+                "workspace": p.get("workspace") or (f"ws-{uname}" if uname != "unknown" else "Trực tiếp trên Host"),
                 "serverId": self.server_id,
                 "server_id": self.server_id,
                 "serverName": p["server_name"],

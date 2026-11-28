@@ -236,6 +236,7 @@ class ScopedSessionMemory:
         principal_id: str,
         channel: str,
         chat_id: str,
+        exclude_tool_history: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Load bounded conversation history for AI inference:
@@ -292,6 +293,8 @@ class ScopedSessionMemory:
             flat: List[Dict[str, Any]] = []
             for turn in kept_turns:
                 for m in turn:
+                    if exclude_tool_history and m.role in {"tool_call", "tool_result"}:
+                        continue
                     entry: Dict[str, Any] = {
                         "role": "assistant" if m.role == "tool_call" else ("tool" if m.role == "tool_result" else m.role),
                         "content": m.content_redacted,

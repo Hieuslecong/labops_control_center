@@ -63,7 +63,11 @@ function RenderTreeNode({ node, level = 0 }: { node: ProcessTreeNode; level?: nu
         </div>
 
         <div className='flex items-center gap-2 shrink-0 text-xs'>
-          <span className='text-muted-foreground'>@{node.user}</span>
+          <span className='text-muted-foreground'>
+            {!node.user || node.user === 'Chưa ánh xạ'
+              ? node.user || 'Chưa ánh xạ'
+              : `@${node.user.replace(/^@+/, '')}`}
+          </span>
           <span className='text-blue-600 font-semibold'>{node.cpu_percent}% CPU</span>
           <span className='text-zinc-600 dark:text-zinc-400'>{node.memory_rss_mb} MB RAM</span>
           {isGpu && (

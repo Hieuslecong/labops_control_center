@@ -144,7 +144,7 @@ export function buildWorkloadsCsv(
       [
         r.id,
         r.node_id,
-        r.username ?? '',
+        formatWorkloadMemberLabel(r.username) ?? '',
         r.member_id ?? '',
         r.group_id ?? '',
         r.workspace ?? '',
@@ -403,6 +403,42 @@ export function formatGroupAttributionMode(mode?: string | null): string {
     default:
       return String(mode);
   }
+}
+
+export function formatWorkloadMemberLabel(raw?: string | null): string | null {
+  const clean = String(raw ?? '').trim();
+  if (!clean) return null;
+  const low = clean.toLowerCase();
+  if (
+    low === 'unknown' ||
+    low === 'unattributed' ||
+    low === 'chưa xác định' ||
+    low === 'chưa ánh xạ'
+  ) {
+    return null;
+  }
+  if (/^\d+$/.test(clean) || /^(?:mem-[a-z0-9_-]+|user-\d+)$/i.test(clean)) {
+    return null;
+  }
+  return clean;
+}
+
+export function formatWorkloadMemberAtLabel(raw?: string | null, fallback = 'Chưa ánh xạ'): string {
+  const clean = formatWorkloadMemberLabel(raw);
+  return clean ? `@${clean}` : fallback;
+}
+
+export function formatMemberFullNameLabel(
+  rawFullName?: string | null,
+  rawUsername?: string | null,
+  fallback = 'Chưa ánh xạ'
+): string {
+  const full = String(rawFullName ?? '').trim();
+  if (full && formatWorkloadMemberLabel(full.replace(/^@/, ''))) {
+    return full;
+  }
+  const cleanUser = formatWorkloadMemberLabel(rawUsername);
+  return cleanUser ? `@${cleanUser}` : fallback;
 }
 
 export function formatWorkloadKindLabel(kind?: string | null): string {

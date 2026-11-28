@@ -486,8 +486,15 @@ export function AdminSshRequestReview({ requestId, inviteToken }: AdminSshReques
             {reqItem.recommendation?.rationale?.balancing_strategy ===
               'FAIR_FREE_SPACE_AND_MEMBER_COUNT' && (
               <div className='rounded border border-blue-500/30 bg-blue-500/5 p-3 text-xs text-blue-900 dark:text-blue-200'>
-                <strong>Tự động cân bằng tải ổ cứng trên {hostId || 'workstation'}:</strong> Đề xuất
-                chọn pool <span className='font-mono'>{poolId || 'N/A'}</span> (đang có{' '}
+                <strong>
+                  Đề xuất tự động trên{' '}
+                  {reqItem.recommendation.recommended_host_id || hostId || 'workstation'}:
+                </strong>{' '}
+                Pool khuyến nghị{' '}
+                <span className='font-mono'>
+                  {reqItem.recommendation.recommended_pool_id || 'N/A'}
+                </span>{' '}
+                (đang có{' '}
                 <strong>
                   {String(reqItem.recommendation.rationale.chosen_pool_assigned_members ?? 0)}
                 </strong>{' '}
@@ -500,6 +507,41 @@ export function AdminSshRequestReview({ requestId, inviteToken }: AdminSshReques
                   'Định mức Sinh viên: mặc định 50 GiB ổ cứng và tối đa 16 GiB RAM.'}
               </div>
             )}
+
+            {(() => {
+              const selectedPoolObj = hostPools.find(
+                (p) => String(p.storage_id || p.id || '') === poolId
+              );
+              if (!selectedPoolObj) return null;
+              const selMount = String(selectedPoolObj.mount_point || '');
+              const selDev = selectedPoolObj.device ? selectedPoolObj.device.split('/').pop() : '';
+              const isFallback =
+                selectedPoolObj.priority_tier === 'FALLBACK_RESTRICTED' ||
+                selMount === '/mnt/HDD3' ||
+                selDev === 'sdc';
+              const recPoolId = String(reqItem.recommendation?.recommended_pool_id || '');
+              if (isFallback) {
+                return (
+                  <div className='rounded border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200'>
+                    ⚠️ <strong>Cảnh báo Pool Hạn chế / Dự phòng (FALLBACK_RESTRICTED):</strong> Bạn
+                    đang chọn <span className='font-mono'>{selMount || poolId}</span>
+                    {selDev ? ` [${selDev}]` : ''} (còn trống{' '}
+                    <strong>{selectedPoolObj.allocatable_gib ?? 0} GiB</strong>). Hệ thống ưu tiên
+                    các ổ PREFERRED trước khi cấp phát vào ổ dự phòng.
+                  </div>
+                );
+              }
+              if (recPoolId && poolId && poolId !== recPoolId) {
+                return (
+                  <div className='rounded border border-slate-300 dark:border-zinc-700 bg-muted/40 p-2.5 text-xs text-foreground'>
+                    Đã chuyển sang pool <span className='font-mono'>{selMount || poolId}</span> (còn
+                    trống <strong>{selectedPoolObj.allocatable_gib ?? 0} GiB</strong>) thay cho pool
+                    đề xuất.
+                  </div>
+                );
+              }
+              return null;
+            })()}
 
             <div className='grid grid-cols-1 sm:grid-cols-2 gap-3'>
               <div className='space-y-1'>
@@ -743,7 +785,7 @@ export function AdminSshRequestReview({ requestId, inviteToken }: AdminSshReques
                       autoComplete='current-password'
                       value={adminPassword}
                       onChange={(e) => setAdminPassword(e.target.value)}
-                      placeholder='Nhập LABOPS_ADMIN_PASSWORD để xác thực'
+                      placeholder='Nhập mật khẩu quản trị LabOps để xác thực'
                     />
                   </div>
                 )}

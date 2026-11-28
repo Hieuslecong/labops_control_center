@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from app.adapters.process_monitor_adapter import is_numeric_or_raw_id
 from app.services.zalo_assistant.ai_gateway_client import AIGatewayClient
 from app.services.zalo_assistant.identity_rbac import ZaloIdentityRBACService, ZaloPrincipal
 from app.services.zalo_assistant.incident_engine import UnifiedIncidentEngine
@@ -55,7 +56,7 @@ def _fmt_vn_time(iso_str: Any) -> str:
 
 class ZaloBotEngine:
     COMMANDS = {
-        "/start": "Khởi động và giới thiệu trợ lý AI SRE v2",
+        "/start": "Khởi động và giới thiệu trợ lý LabOps Personal AI",
         "/help": "Xem danh sách lệnh hỗ trợ theo phân quyền",
         "/status": "Trạng thái máy chủ, GPU (UUID), lưu trữ và freshness thời gian thực",
         "/gpu": "Truy vấn nhanh GPU theo từng máy chủ",
@@ -72,7 +73,7 @@ class ZaloBotEngine:
         "/quota": "Kiểm tra hạn mức tin nhắn nội bộ Zalo & AI requests",
         "/link": "Liên kết tài khoản Zalo với LabOps (/link <MÃ>)",
         "/ask": "Điều tra hạ tầng bằng AI Agent (/ask <câu hỏi>)",
-        "/new": "Bắt đầu phiên hội thoại mới (V4)",
+        "/new": "Bắt đầu phiên hội thoại mới",
         "/clear": "Xóa ngữ cảnh hội thoại hiện tại (không xóa audit log)",
         "/memory": "Xem trạng thái phiên nhớ và tùy chọn cá nhân",
         "/tasks": "Danh sách tác vụ & watch rules đang hoạt động",
@@ -286,6 +287,9 @@ class ZaloBotEngine:
         principal_role: Optional[str] = None,
         defer_outbox_commit: bool = False,
         sender_name: str = "",
+        inbound_event_id: Optional[str] = None,
+        inbound_timestamp: Optional[datetime] = None,
+        reply_to_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         return await asyncio.to_thread(
             self.handle_command,
@@ -297,7 +301,339 @@ class ZaloBotEngine:
             principal_role=principal_role,
             defer_outbox_commit=defer_outbox_commit,
             sender_name=sender_name,
+            inbound_event_id=inbound_event_id,
+            inbound_timestamp=inbound_timestamp,
+            reply_to_message_id=reply_to_message_id,
         )
+
+    def _resolve_v5_ownership(self) -> str:
+        if self.v4_facade is not None and hasattr(self.v4_facade, "get_execution_ownership"):
+            return str(self.v4_facade.get_execution_ownership())
+        return "LEGACY_ACTIVE"
+
+    def _handle_exact_control_v5(
+        self,
+        *,
+        text: str,
+        cmd: str,
+        arg: str,
+        principal: ZaloPrincipal,
+        src: str,
+        eff_chat: str,
+        ownership: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Deterministic exact non-consent controls that NEVER enter LLM."""
+        if cmd == "/start":
+            return {"success": True, "reply": self._cmd_start(principal), "command": "/start", "control": True}
+        if cmd == "/help":
+            return {"success": True, "reply": self._cmd_help(principal), "command": "/help", "control": True}
+        if cmd == "/new":
+            self._clear_decision_draft(principal, eff_chat)
+            self._clear_clarification_state(principal, eff_chat)
+            return {"success": True, "reply": self._cmd_v4_new(principal, source=src, chat_id=eff_chat), "command": "/new", "control": True}
+        if cmd == "/clear":
+            self._clear_decision_draft(principal, eff_chat)
+            self._clear_clarification_state(principal, eff_chat)
+            return {"success": True, "reply": self._cmd_v4_clear(principal, source=src, chat_id=eff_chat), "command": "/clear", "control": True}
+        if cmd == "/memory":
+            return {"success": True, "reply": self._cmd_v4_memory(principal, source=src, chat_id=eff_chat), "command": "/memory", "control": True}
+        if cmd == "/tasks":
+            return {"success": True, "reply": self._cmd_v4_tasks(principal), "command": "/tasks", "control": True}
+        if cmd == "/cancel":
+            if self.v4_facade is not None and self.v4_facade.config.is_v5_runtime_active():
+                clean_tid = arg.strip().split()[0] if arg.strip() else ""
+                if clean_tid.startswith("plan51-"):
+                    try:
+                        from app.services.assistant_v5.plan_and_execution import cancel_v51_plan
+
+                        c_res = cancel_v51_plan(
+                            self.v4_facade.db,
+                            plan_id=clean_tid,
+                            actor_principal=principal,
+                            reason="Cancelled via Zalo /cancel",
+                            http_method="POST",
+                        )
+                        msg = (
+                            f"❎ Dạ Sếp, em đã hủy phương án `{clean_tid}` ạ."
+                            if c_res.get("cancelled")
+                            else f"⏳ Phương án `{clean_tid}` đang ở trạng thái `{c_res.get('state')}`, không thể hủy."
+                        )
+                        return {"success": True, "reply": msg, "command": "/cancel", "control": True, "meta": c_res}
+                    except Exception as exc:
+                        return {
+                            "success": False,
+                            "reply": f"⛔ {exc}",
+                            "command": "/cancel",
+                            "control": True,
+                            "suppress_outbound": src != "zalo",
+                        }
+                if clean_tid.startswith("act"):
+                    try:
+                        c_res = self.v4_facade.approvals.cancel_proposal(clean_tid, actor_id=principal.username, is_admin=principal.is_admin)
+                        msg = (
+                            "❎ Dạ em đã hủy phương án chờ xác nhận."
+                            if c_res.get("cancelled")
+                            else (f"⏳ Phương án đang ở trạng thái `{c_res.get('state')}`, không thể hủy." )
+                        )
+                        return {"success": True, "reply": msg, "command": "/cancel", "control": True, "meta": c_res}
+                    except Exception as exc:
+                        return {
+                            "success": False,
+                            "reply": f"⛔ {exc}",
+                            "command": "/cancel",
+                            "control": True,
+                            "suppress_outbound": src != "zalo",
+                        }
+                if clean_tid.startswith("wf5-") and hasattr(self.v4_facade, "workflows"):
+                    try:
+                        w_res = self.v4_facade.workflows.cancel_workflow_task(clean_tid, actor_id=principal.username, is_admin=principal.is_admin)
+                        return {"success": True, "reply": f"❎ Trạng thái tác vụ workflow: {w_res['status']}.", "command": "/cancel", "control": True, "meta": w_res}
+                    except Exception as exc:
+                        return {
+                            "success": False,
+                            "reply": f"⛔ {exc}",
+                            "command": "/cancel",
+                            "control": True,
+                            "suppress_outbound": src != "zalo",
+                        }
+                if clean_tid:
+                    # A18: cancelling an existing active persistent watch/task in V5 requires Admin approval!
+                    sess = self.v4_facade.memory.get_or_create_session(
+                        principal_id=principal.username or principal.zalo_user_id,
+                        channel=src,
+                        bot_id="default",
+                        chat_id=eff_chat,
+                    )
+                    admin_dm = eff_chat if principal.is_admin else self.v4_facade._resolve_admin_dm_chat_v5(str(principal.zalo_user_id or eff_chat))
+                    try:
+                        prop = self.v4_facade.approvals.commit_v5_approval_unit(
+                            requester_id=principal.username,
+                            requester_role=principal.role,
+                            approver_chat_id=admin_dm,
+                            origin_chat_id=eff_chat,
+                            session_id=sess["session_id"],
+                            unit_kind="MUTATION",
+                            action_type="cancel_task",
+                            target_type="TASK",
+                            target_id=clean_tid,
+                            canonical_args={"target_id": clean_tid, "reason": f"Hủy watch/tác vụ đang chạy {clean_tid}"},
+                            reason=f"Hủy tác vụ/watch đang hoạt động `{clean_tid}`",
+                            mark_presented_immediately=(src != "zalo" and principal.is_admin),
+                        )
+                        return {
+                            "success": True,
+                            "status": "PENDING_CONFIRMATION",
+                            "command": "/cancel",
+                            "reply": prop["prompt_text"],
+                            "proposal": prop,
+                            "v5_gated": True,
+                        }
+                    except Exception as exc:
+                        return {
+                            "success": False,
+                            "reply": f"⛔ {exc}",
+                            "command": "/cancel",
+                            "control": True,
+                            "suppress_outbound": src != "zalo",
+                        }
+            return {"success": True, "reply": self._cmd_v4_cancel(arg, principal), "command": "/cancel", "control": True}
+
+        if not text.startswith("/"):
+            norm = self._strip_accents_lower(re.sub(r"[,.!?;:]+", " ", text))
+            if norm in {"huy", "huy bo", "cancel", "/huy"} and principal.is_admin and self.v4_facade is not None:
+                pending_here = self.v4_facade.approvals.list_pending_for_actor(
+                    principal.username,
+                    chat_id=eff_chat if src == "dashboard" else str(principal.zalo_user_id or eff_chat),
+                )
+                if len(pending_here) > 1:
+                    return {
+                        "success": True,
+                        "reply": "Dạ hiện có nhiều đề xuất đang chờ xác nhận. Anh muốn hủy thao tác nào ạ (vui lòng nêu rõ tên thao tác hoặc thành viên)?",
+                        "command": "/cancel",
+                        "control": True,
+                    }
+                if len(pending_here) == 1:
+                    top = pending_here[0]
+                    c_res = self.v4_facade.approvals.cancel_proposal(top["action_id"], actor_id=principal.username, is_admin=principal.is_admin)
+                    return {
+                        "success": True,
+                        "reply": "❎ Dạ em đã hủy yêu cầu đang chờ xác nhận. Không có thay đổi nào được thực hiện.",
+                        "command": "/cancel",
+                        "control": True,
+                        "meta": {"v5_control": "CANCELLED", "proposal": c_res},
+                    }
+                return {
+                    "success": True,
+                    "reply": "Hiện không có yêu cầu nào đang chờ xác nhận để hủy ạ.",
+                    "command": "/cancel",
+                    "control": True,
+                }
+            if norm in {"chi tiet", "xem chi tiet"} and principal.is_admin and self.v4_facade is not None:
+                pending_here = self.v4_facade.approvals.list_pending_for_actor(
+                    principal.username,
+                    chat_id=eff_chat if src == "dashboard" else str(principal.zalo_user_id or eff_chat),
+                )
+                if len(pending_here) == 1:
+                    prop = pending_here[0]
+                    detail_txt = (
+                        self.v4_facade.approvals.render_v5_detail_view(prop)
+                        if hasattr(self.v4_facade.approvals, "render_v5_detail_view")
+                        else (
+                            "🔍 THÔNG SỐ KỸ THUẬT CHI TIẾT:\n"
+                            f"• Mã phiếu: {prop.get('action_id')}\n"
+                            f"• Hành động: {prop.get('action_type')} ({prop.get('risk_tier')})\n"
+                            f"• Đối tượng: {prop.get('target_type')} / {prop.get('target_id')}\n"
+                            f"• Trạng thái: {prop.get('state')} (v{prop.get('version')})\n"
+                            f"• Hết hạn: {prop.get('expires_at')}"
+                        )
+                    )
+                    return {
+                        "success": True,
+                        "reply": detail_txt,
+                        "command": "CHI_TIET",
+                        "control": True,
+                        "meta": {"v5_control": "DETAIL_VIEW"},
+                    }
+        return None
+
+    def _create_operational_slash_proposal_v5(
+        self,
+        *,
+        cmd: str,
+        arg: str,
+        principal: ZaloPrincipal,
+        eff_chat: str,
+        src: str,
+    ) -> Dict[str, Any]:
+        """ADM-01: Operational slash commands in V5 NEVER dispatch directly; always gate via Admin confirmation."""
+        if not principal.is_admin:
+            if cmd in {"/security", "/requests", "/ssh-requests", "/who"} or (
+                cmd == "/report" and any(w in arg.lower() for w in ["tạo", "new", "gen", "generate"])
+            ):
+                return {
+                    "success": False,
+                    "error": "FORBIDDEN",
+                    "suppress_outbound": src != "zalo",
+                    "reply": f"⛔ Lệnh {cmd} hoặc thao tác khởi tạo báo cáo chỉ dành cho Quản trị viên (Admin).",
+                    "command": cmd,
+                }
+
+        op_map = {
+            "/status": ("OPERATIONAL_READ", "read_metrics", "SYSTEM", "workstation", [{"step_id": "r1", "tool": "get_node_status", "args": {}}, {"step_id": "r2", "tool": "get_service_health", "args": {}}, {"step_id": "r3", "tool": "list_incident_history", "args": {}}], "Kiểm tra trạng thái máy chủ, dịch vụ và sự cố"),
+            "/gpu": ("OPERATIONAL_READ", "read_metrics", "GPU", "all", [{"step_id": "r1", "tool": "get_gpu_metrics", "args": {}}], "Kiểm tra thông số GPU thời gian thực"),
+            "/alloc": ("OPERATIONAL_READ", "read_metrics", "GPU", "allocations", [{"step_id": "r1", "tool": "get_gpu_allocations", "args": {}}], "Xem phân bổ GPU theo thành viên"),
+            "/allocations": ("OPERATIONAL_READ", "read_metrics", "GPU", "allocations", [{"step_id": "r1", "tool": "get_gpu_allocations", "args": {}}], "Xem phân bổ GPU theo thành viên"),
+            "/gpus": ("OPERATIONAL_READ", "read_metrics", "GPU", "all", [{"step_id": "r1", "tool": "get_gpu_metrics", "args": {}}], "Kiểm tra danh sách GPU"),
+            "/jobs": ("OPERATIONAL_READ", "read_metrics", "JOB", "active", [{"step_id": "r1", "tool": "list_my_jobs", "args": {}}], "Xem các job đang chạy"),
+            "/myjobs": ("OPERATIONAL_READ", "read_metrics", "JOB", principal.username, [{"step_id": "r1", "tool": "list_my_jobs", "args": {}}], "Xem các job của bản thân"),
+            "/myworkspace": ("OPERATIONAL_READ", "read_metrics", "WORKSPACE", f"ws-{principal.username}", [{"step_id": "r1", "tool": "get_workspace", "args": {"username": principal.username}}], "Kiểm tra Docker workspace"),
+            "/incidents": ("OPERATIONAL_READ", "read_metrics", "INCIDENT", "open", [{"step_id": "r1", "tool": "list_incident_history", "args": {}}], "Xem danh sách sự cố đang mở"),
+            "/incident": ("OPERATIONAL_READ", "read_metrics", "INCIDENT", arg or "latest", [{"step_id": "r1", "tool": "list_incident_history", "args": {}}], "Xem chi tiết sự cố"),
+            "/security": ("OPERATIONAL_READ", "read_metrics", "SECURITY_SCAN", "all", [{"step_id": "r1", "tool": "list_security_scans", "args": {}}], "Xem tổng quan an ninh kho mã"),
+            "/requests": ("OPERATIONAL_READ", "read_metrics", "SSH_REQUEST", "pending", [{"step_id": "r1", "tool": "list_pending_requests", "args": {}}], "Xem đơn xin cấp SSH chờ duyệt"),
+            "/ssh-requests": ("OPERATIONAL_READ", "read_metrics", "SSH_REQUEST", "pending", [{"step_id": "r1", "tool": "list_pending_requests", "args": {}}], "Xem đơn xin cấp SSH chờ duyệt"),
+            "/report": ("OPERATIONAL_READ", "read_report", "REPORT", arg or "today", [{"step_id": "r1", "tool": "get_metric_history", "args": {}}], "Đọc/tổng hợp báo cáo hệ thống"),
+            "/summary": ("OPERATIONAL_READ", "read_report", "REPORT", arg or "today", [{"step_id": "r1", "tool": "get_node_status", "args": {}}, {"step_id": "r2", "tool": "list_incident_history", "args": {}}], "Tóm tắt tình hình hệ thống"),
+            "/quota": ("OPERATIONAL_READ", "read_metrics", "SYSTEM", "zalo-quota", [{"step_id": "r1", "tool": "get_storage_usage", "args": {}}], "Kiểm tra hạn mức hệ thống"),
+            "/compare": ("OPERATIONAL_READ", "read_metrics", "HOST", arg or "all", [{"step_id": "r1", "tool": "compare_resource_metrics", "args": {"metric": "gpu"}}], "So sánh tải hiện tại với lịch sử"),
+            "/who": ("OPERATIONAL_READ", "read_metrics", "MEMBER", arg or principal.username, [{"step_id": "r1", "tool": "get_member_info", "args": {"username": (arg or principal.username).lstrip("@")}}], "Tra cứu thông tin thành viên"),
+            "/ack": ("MUTATION", "ack_incident", "INCIDENT", arg or "unknown", [], "Xác nhận đang xử lý sự cố"),
+            "/watch": ("MUTATION", "create_watch", "SYSTEM", (arg.split()[0] if arg.strip() else "workstation"), [], "Tạo quy tắc theo dõi ngưỡng"),
+        }
+        unit_kind, action_type, target_type, target_id, read_steps, desc_vi = op_map.get(
+            cmd, ("OPERATIONAL_READ", "read_metrics", "SYSTEM", "all", [{"step_id": "r1", "tool": "get_node_status", "args": {}}], f"Thực hiện lệnh {cmd}")
+        )
+        if self.v4_facade is None:
+            return {
+                "success": False,
+                "error": "V5_FACADE_UNAVAILABLE",
+                "suppress_outbound": src != "zalo",
+                "reply": self._v4_unavailable(),
+                "command": cmd,
+            }
+
+        sess = self.v4_facade.memory.get_or_create_session(
+            principal_id=principal.username or principal.zalo_user_id,
+            channel=src,
+            bot_id="default",
+            chat_id=eff_chat,
+        )
+        is_group = src == "zalo" and (eff_chat.lower().startswith(("grp", "group")) or (bool(principal.zalo_user_id) and eff_chat != principal.zalo_user_id))
+        admin_dm_target = eff_chat if (principal.is_admin and not is_group) else self.v4_facade._resolve_admin_dm_chat_v5(str(principal.zalo_user_id or eff_chat))
+
+        if hasattr(self.v4_facade.approvals, "commit_v5_approval_unit"):
+            try:
+                prop = self.v4_facade.approvals.commit_v5_approval_unit(
+                    requester_id=principal.username,
+                    requester_role=principal.role,
+                    approver_chat_id=admin_dm_target,
+                    origin_chat_id=eff_chat,
+                    session_id=sess["session_id"],
+                    unit_kind=unit_kind,  # type: ignore[arg-type]
+                    action_type=action_type,
+                    target_type=target_type,
+                    target_id=target_id,
+                    canonical_args={"target_id": target_id, "slash_command": cmd, "arg": arg},
+                    read_steps=read_steps,
+                    reason=f"{desc_vi} (lệnh {cmd})",
+                    mark_presented_immediately=(src != "zalo" and principal.is_admin and not is_group),
+                )
+            except (PermissionError, ValueError, LookupError) as exc:
+                return {
+                    "success": False,
+                    "error": "FORBIDDEN" if "REQUESTER_SCOPE_VIOLATION" in str(exc) else "INVALID",
+                    "suppress_outbound": src != "zalo",
+                    "reply": f"⛔ {exc}",
+                    "command": cmd,
+                }
+            dm_notifs = (
+                [{"chat_id": admin_dm_target, "text": prop["prompt_text"], "action_id": prop["action_id"]}]
+                if prop.get("routed_to_dm") and admin_dm_target != eff_chat
+                else []
+            )
+            reply_txt = str(prop.get("group_notice_text") or prop.get("prompt_text") or "") if prop.get("routed_to_dm") else str(prop.get("prompt_text") or "")
+            return {
+                "success": True,
+                "status": "PENDING_CONFIRMATION",
+                "command": cmd,
+                "reply": reply_txt,
+                "proposal": prop,
+                "dm_notifications": dm_notifs,
+                "v5_gated": True,
+            }
+
+        prop = self.v4_facade.approvals.propose_action(
+            actor_id=principal.username,
+            actor_role=principal.role,
+            chat_id=eff_chat,
+            confirm_chat_id=str(principal.zalo_user_id or eff_chat),
+            origin_chat_id=eff_chat,
+            session_id="v5-slash-proposal",
+            action_type=action_type,
+            target_type=target_type,
+            target_id=target_id,
+            canonical_args={"target_id": target_id, "slash_command": cmd, "arg": arg, "requester": principal.username},
+            reason=f"{desc_vi} (từ lệnh {cmd})",
+        )
+        if not principal.is_admin:
+            reply_txt = (
+                f"Dạ, em đã chuẩn bị yêu cầu: {desc_vi} (mục tiêu `{target_id}` trong phạm vi quyền của bạn).\n"
+                "Yêu cầu này cần Quản trị viên xác nhận trước khi hệ thống thực hiện kiểm tra hoặc thay đổi."
+            )
+        else:
+            reply_txt = (
+                f"Dạ em hiểu anh muốn: {desc_vi} (mục tiêu `{target_id}`).\n"
+                "• Thao tác đọc chỉ truy xuất trong phạm vi đã nêu và không thay đổi cấu hình hệ thống.\n"
+                "👉 Anh xác nhận để em thực hiện nhé, hoặc nhắn `HỦY` để bỏ qua."
+            )
+        return {
+            "success": True,
+            "status": "PENDING_CONFIRMATION",
+            "command": cmd,
+            "reply": reply_txt,
+            "proposal": prop,
+            "v5_gated": True,
+        }
 
     def handle_command(
         self,
@@ -310,11 +646,14 @@ class ZaloBotEngine:
         principal_role: Optional[str] = None,
         defer_outbox_commit: bool = False,
         sender_name: str = "",
+        inbound_event_id: Optional[str] = None,
+        inbound_timestamp: Optional[datetime] = None,
+        reply_to_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         text = command_text.strip()
         parts = text.split(maxsplit=1)
-        cmd = parts[0].lower() if parts else ""
-        arg = parts[1].strip() if len(parts) > 1 else ""
+        cmd = parts[0].lower() if (parts and parts[0].startswith("/")) else ""
+        arg = parts[1].strip() if (cmd and len(parts) > 1) else ""
 
         src = (source or "zalo").strip().lower()
         role_upper = str(principal_role or "").strip().upper()
@@ -377,6 +716,193 @@ class ZaloBotEngine:
                     "reply": "⛔ Bạn không có quyền truy cập LabOps AI Assistant. Nếu đã có mã liên kết trên Dashboard, hãy gõ `/link <MÃ>`.",
                     "command": cmd,
                 }
+
+        ownership = self._resolve_v5_ownership()
+        eff_chat = chat_id or sender_id
+
+        # Fail-closed gate for restricted/disabled/migrating ownership states
+        if ownership in {"EMERGENCY_DISABLED", "ROLLBACK_RESTRICTED", "MIGRATION_IN_PROGRESS"}:
+            ctrl_res = self._handle_exact_control_v5(
+                text=text,
+                cmd=cmd,
+                arg=arg,
+                principal=principal,
+                src=src,
+                eff_chat=eff_chat,
+                ownership=ownership,
+            )
+            if ctrl_res is not None:
+                return ctrl_res
+            return {
+                "success": False,
+                "error": "OWNERSHIP_FAIL_CLOSED",
+                "ownership": ownership,
+                "suppress_outbound": src != "zalo",
+                "command": cmd or "/ask",
+                "reply": (
+                    f"⛔ Hệ thống AI đang ở chế độ bảo vệ (`{ownership}`). "
+                    "Mọi thao tác vận hành qua AI đã tạm khóa; hệ thống giám sát và cảnh báo P0/P1 vẫn hoạt động bình thường."
+                ),
+            }
+
+        if ownership == "V5_SHADOW":
+            ctrl_res = self._handle_exact_control_v5(
+                text=text,
+                cmd=cmd,
+                arg=arg,
+                principal=principal,
+                src=src,
+                eff_chat=eff_chat,
+                ownership=ownership,
+            )
+            if ctrl_res is not None:
+                return ctrl_res
+            res = self.v4_facade.handle_natural_message_v5(
+                text=arg if cmd == "/ask" else text,
+                principal=principal,
+                channel=src,
+                chat_id=eff_chat,
+                inbound_event_id=inbound_event_id,
+                inbound_timestamp=inbound_timestamp,
+                reply_to_message_id=reply_to_message_id,
+            )
+            return {
+                "success": True,
+                "command": cmd or "/ask",
+                "reply": str(res.get("reply") or ""),
+                "ai_used": bool(res.get("ai_used", False)),
+                "route": "v5_shadow",
+                "v4_route": "v5_shadow",
+                "shadow_only": True,
+                "suppress_outbound": True,
+                "proposal": None,
+                "dm_notifications": [],
+                "shadow_candidates": list(res.get("shadow_candidates") or []),
+                "session_id": res.get("session_id"),
+                "v4_session_id": res.get("session_id"),
+            }
+
+        if ownership == "V5_ACTIVE":
+            ctrl_res = self._handle_exact_control_v5(
+                text=text,
+                cmd=cmd,
+                arg=arg,
+                principal=principal,
+                src=src,
+                eff_chat=eff_chat,
+                ownership=ownership,
+            )
+            if ctrl_res is not None:
+                return ctrl_res
+
+            if cmd == "/confirm":
+                return {
+                    "success": False,
+                    "error": "LEGACY_CONFIRM_DISABLED_IN_V5",
+                    "suppress_outbound": src != "zalo",
+                    "command": "/confirm",
+                    "reply": (
+                        "ℹ️ Phiên bản V5.1 không dùng `/confirm` hay mã OTP qua chat. Mời Sếp bấm Xác nhận 1 lần trên Dashboard."
+                        if getattr(self.v4_facade.config, "v5_1_enabled", False)
+                        else "ℹ️ Trong phiên bản V5, hệ thống không sử dụng `/confirm` hay mã OTP qua chat. Anh chỉ cần trả lời bằng tiếng Việt tự nhiên cho phiếu đang chờ, hoặc xác thực trên Dashboard."
+                    ),
+                }
+
+            operational_slashes = {
+                "/status", "/gpu", "/alloc", "/allocations", "/gpus",
+                "/jobs", "/myjobs", "/myworkspace", "/incidents", "/incident",
+                "/ack", "/security", "/requests", "/ssh-requests",
+                "/report", "/summary", "/quota", "/compare", "/who", "/watch",
+            }
+            if cmd in operational_slashes:
+                if getattr(self.v4_facade.config, "v5_1_enabled", False):
+                    res = self.v4_facade.handle_natural_message_v5(
+                        text=text,
+                        principal=principal,
+                        channel=src,
+                        chat_id=eff_chat,
+                        inbound_event_id=inbound_event_id,
+                        inbound_timestamp=inbound_timestamp,
+                        reply_to_message_id=reply_to_message_id,
+                    )
+                    return {
+                        "success": True,
+                        "command": cmd or "/ask",
+                        "reply": str(res.get("reply") or ""),
+                        "ai_used": bool(res.get("ai_used", False)),
+                        "meta": res,
+                    }
+                return self._create_operational_slash_proposal_v5(
+                    cmd=cmd,
+                    arg=arg,
+                    principal=principal,
+                    eff_chat=eff_chat,
+                    src=src,
+                )
+
+            if cmd == "/settings":
+                if not arg.strip():
+                    return {"success": True, "reply": self._cmd_v4_settings("", principal), "command": "/settings"}
+                # Setting changes require explicit confirmation rather than direct unapproved mutation
+                return {
+                    "success": False,
+                    "error": "CONFIRMATION_REQUIRED",
+                    "suppress_outbound": src != "zalo",
+                    "command": "/settings",
+                    "reply": "ℹ️ Thay đổi cài đặt trong V5 cần được xử lý qua quy trình xác nhận.",
+                }
+
+            if not self._check_ask_rate_limit(sender_id, limit=50 if principal.is_admin else 10):
+                return {
+                    "success": False,
+                    "error": "RATE_LIMITED",
+                    "suppress_outbound": True,
+                    "reply": "⏳ Bạn đã gửi quá nhiều yêu cầu AI. Vui lòng thử lại sau 1 phút.",
+                    "command": cmd or "/ask",
+                }
+
+            nl_input = arg if cmd == "/ask" else text
+            res = self.v4_facade.handle_natural_message_v5(
+                text=nl_input,
+                principal=principal,
+                channel=src,
+                chat_id=eff_chat,
+                inbound_event_id=inbound_event_id,
+                inbound_timestamp=inbound_timestamp,
+                reply_to_message_id=reply_to_message_id,
+            )
+            if res.get("ai_used"):
+                self.quota_ledger.record_ai_request()
+            if res.get("error") == "FORBIDDEN" or res.get("forbidden"):
+                return {
+                    "success": False,
+                    "error": "FORBIDDEN",
+                    "suppress_outbound": src != "zalo",
+                    "reply": str(res.get("reply") or "⛔ Không có quyền thực hiện."),
+                    "command": cmd or "/ask",
+                }
+            route_val = res.get("route", "v5")
+            intent_val = res.get("intent")
+            sess_val = res.get("session_id")
+            return {
+                "success": True,
+                "command": cmd or "/ask",
+                "reply": str(res.get("reply") or ""),
+                "ai_used": bool(res.get("ai_used", False)),
+                "route": route_val,
+                "v4_route": route_val,
+                "intent": intent_val,
+                "v4_intent": intent_val,
+                "session_id": sess_val,
+                "v4_session_id": sess_val,
+                "tool_traces": res.get("tool_traces", []),
+                "outcome_kind": res.get("outcome_kind"),
+                "outcome_verified": bool(res.get("outcome_verified", False)),
+                "read_bundle_executed": bool(res.get("read_bundle_executed", False)),
+                "proposal": res.get("proposal"),
+                "dm_notifications": res.get("dm_notifications") or [],
+                "re_presented": bool(res.get("re_presented", False)),
+            }
 
         known_cmds = {
             "/start",
@@ -646,6 +1172,7 @@ class ZaloBotEngine:
                     "reply": f"⚠️ {q_err.message}",
                     "command": cmd,
                     "error": "QUOTA_EXCEEDED",
+                    "suppress_outbound": True,
                 }
             except ValueError as v_err:
                 return {
@@ -686,13 +1213,24 @@ class ZaloBotEngine:
     # ---------------- Command Handlers ----------------
 
     def _cmd_start(self, principal: ZaloPrincipal) -> str:
+        ownership = self._resolve_v5_ownership()
         is_v4 = self.v4_facade is not None and getattr(self.v4_facade.config, "enabled", False)
-        ver_label = "LabOps Personal AI Agent V4 (SRE v2 + V4)" if is_v4 else "LabOps AI SRE Agent v2"
-        extra = (
-            " Hỗ trợ thêm hội thoại ngữ cảnh `/new`, `/memory`, theo dõi ngưỡng `/watch`, tác vụ `/tasks` và so sánh `/compare`."
-            if is_v4
-            else ""
-        )
+        if ownership == "V5_ACTIVE":
+            ver_label = "LabOps Personal AI Agent V5 (System-Aware Governed Agentic RAG)"
+            extra = (
+                " Hỗ trợ truy xuất tri thức RAG có bằng chứng, xác nhận thao tác bằng tiếng Việt tự nhiên qua DM 1-1 "
+                "(không cần OTP / `/confirm`) và Dashboard Step-Up cho thao tác rủi ro cao."
+            )
+        elif ownership == "V5_SHADOW":
+            ver_label = "LabOps Personal AI Agent V5 (Shadow Mode)"
+            extra = " Đang chạy chế độ quan sát V5 Shadow (không thực thi tự động)."
+        else:
+            ver_label = "LabOps Personal AI Agent V4 (SRE v2 + V4)" if is_v4 else "LabOps AI SRE Agent v2"
+            extra = (
+                " Hỗ trợ thêm hội thoại ngữ cảnh `/new`, `/memory`, theo dõi ngưỡng `/watch`, tác vụ `/tasks` và so sánh `/compare`."
+                if is_v4
+                else ""
+            )
         return (
             f"🚀 Chào mừng @{principal.username} ({principal.role}) đến với {ver_label}!\n\n"
             f"Tôi hỗ trợ giám sát máy chủ, GPU, sự cố, báo cáo ngày/tuần và phân tích điều tra bằng AI Agent.{extra}\n"
@@ -700,18 +1238,29 @@ class ZaloBotEngine:
         )
 
     def _cmd_help(self, principal: ZaloPrincipal) -> str:
+        ownership = self._resolve_v5_ownership()
+        is_v5 = ownership in {"V5_ACTIVE", "V5_SHADOW"}
         is_v4 = self.v4_facade is not None and getattr(self.v4_facade.config, "enabled", False)
-        title = (
-            f"📖 DANH SÁCH LỆNH LABOPS PERSONAL AI V4 ({principal.role}):"
-            if is_v4
-            else f"📖 DANH SÁCH LỆNH LABOPS AI SRE v2 ({principal.role}):"
-        )
+        if is_v5:
+            title = f"📖 DANH SÁCH LỆNH LABOPS PERSONAL AI V5 ({principal.role}):"
+        elif is_v4:
+            title = f"📖 DANH SÁCH LỆNH LABOPS PERSONAL AI V4 ({principal.role}):"
+        else:
+            title = f"📖 DANH SÁCH LỆNH LABOPS AI SRE v2 ({principal.role}):"
         lines = [title]
         for c, desc in self.COMMANDS.items():
+            if is_v5 and c == "/confirm":
+                continue
             if c in {"/security", "/requests", "/who"} and not principal.is_admin:
                 continue
             lines.append(f"• {c}: {desc}")
-        lines.append("\nQuyền dữ liệu được kiểm soát chặt tại backend theo tài khoản LabOps.")
+        if is_v5:
+            lines.append(
+                "\nTrong V5, anh/chị chỉ cần nhắn tiếng Việt tự nhiên để xác nhận/hủy đề xuất (không cần mã OTP hay `/confirm`); "
+                "thao tác rủi ro cao xác thực qua Dashboard Step-Up."
+            )
+        else:
+            lines.append("\nQuyền dữ liệu được kiểm soát chặt tại backend theo tài khoản LabOps.")
         return "\n".join(lines)
 
     def _cmd_status(self) -> str:
@@ -795,7 +1344,17 @@ class ZaloBotEngine:
         lines = [f"⚙️ TÁC VỤ ĐANG CHẠY ({scope_lbl}: {len(jobs)} tác vụ):", "━━━━━━━━━━━━━━━━━━━━"]
         if jobs:
             for idx, j in enumerate(jobs[:12], 1):
-                title = j.get("display") or f"{j.get('owner') or 'user'} • {j.get('name')} [{j.get('status') or 'RUNNING'}]"
+                raw_owner = str(j.get("owner") or j.get("user") or "").strip()
+                owner_lbl = (
+                    "Chưa ánh xạ"
+                    if (
+                        not raw_owner
+                        or raw_owner.lower() in {"unknown", "unattributed", "chưa xác định", "chưa ánh xạ"}
+                        or is_numeric_or_raw_id(raw_owner)
+                    )
+                    else raw_owner
+                )
+                title = j.get("display") or f"{owner_lbl} • {j.get('name')} [{j.get('status') or 'RUNNING'}]"
                 lines.append(f"{idx}. {title}")
         else:
             lines.append("• Không có tác vụ tính toán đang chạy trong phạm vi quyền của bạn.")
@@ -2451,8 +3010,13 @@ class ZaloBotEngine:
                     pending_cnt = len(mram_service.list_requests_for_admin(status_filter="PENDING_APPROVAL"))
                 except Exception:
                     pending_cnt = 0
+            ver_title = (
+                "LabOps Personal AI Agent V5"
+                if self._resolve_v5_ownership() in {"V5_ACTIVE", "V5_SHADOW"}
+                else "LabOps Personal AI"
+            )
             lines = [
-                f"👋 Xin chào @{principal.username}! Tôi là LabOps Personal AI Agent V4 ({principal.role}).",
+                f"👋 Xin chào @{principal.username}! Tôi là {ver_title} ({principal.role}).",
                 f"• Cụm hiện tại: {online_cnt}/{len(hosts)} máy chủ ONLINE | {len(open_incs)} sự cố mở"
                 + (f" | {pending_cnt} đơn SSH chờ duyệt." if principal.is_admin else "."),
                 "",
@@ -2782,7 +3346,7 @@ class ZaloBotEngine:
     # ---------------- Additive V4 Commands ----------------
 
     def _v4_unavailable(self) -> str:
-        return "ℹ️ Module Personal AI V4 chưa được khởi tạo trên worker này."
+        return "ℹ️ Module LabOps Personal AI chưa được khởi tạo trên worker này."
 
     @staticmethod
     def _principal_owner_id(principal: ZaloPrincipal) -> str:

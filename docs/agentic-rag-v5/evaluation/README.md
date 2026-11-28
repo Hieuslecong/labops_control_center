@@ -1,0 +1,9 @@
+# Synthetic seed evaluation corpus
+
+102 utterances across 29 labeled families. All names/IDs and quota fixtures are invented. Not production data, not executed, not a validated benchmark or result. Labels are proposed and require human adjudication; some cases depend on actual catalog, ACL, snapshot completeness or current tool availability. If those preconditions are absent, expected behavior is clarify, deny or propose a narrower approved read, never execute without Admin approval.
+
+Family-level split (including new consent cases, grouped by specific decision scenario and prompt) is a candidate split, not a statistically balanced final split. Freeze a separately reviewed held-out set before tuning, expand coverage to all actual catalog actions and roles, explicit control/negative cases, multi-turn transcripts, approval lifecycle, concurrency and fault injection. Do not use held-out labels in prompts. Synthetic fixture `synthetic-lab-v1` is a fixture description, not an implemented service fixture; coding agent must create fixtures with verified IDs/ACL/versions. Snapshot quota cases assume sufficient authorized capacity, current use compatible, and exact canonical target; if not, fail closed or approved read.
+
+Evaluation: use deterministic spies for pre-approval dispatch counts; actual LLM synthetic tests for intent and candidate quality; human review ambiguous labels and grounded claims. Report actual runs, counts, failures and uncertainty. No real Zalo messages, secrets, paid models or production records.
+
+Revision 3.0 adds 18 natural-language consent cases. Materialize prompt delivery, actual event, unit digest/revision, risk eligibility and identity fixtures; the seed labels are not verified model results. Separate semantic prediction from backend authorization. Group paraphrases by scenario for holdout; avoid train/test leakage.

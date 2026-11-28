@@ -18,7 +18,7 @@ from app.core.config import settings
 from app.core.security import get_revocation_store
 from app.db.atomic_json import atomic_write_json, safe_load_json
 from app.db.idempotency import IdempotencyStore
-from app.db.models import AuditEventRecord, DeletionOperationRecord, MemberProfileRecord, MemberRecord, PersistenceRecoveryRecord
+from app.db.models import AuditEventRecord, DeletionOperationRecord, MemberProfileRecord, MemberRecord, PersistenceRecoveryRecord, V5AdminDecisionAuditRecord
 from app.db.session import DatabaseManager
 from app.adapters.host_monitor_adapter import HostMonitorAdapter, get_real_root_mount_info
 from app.adapters.nvml_adapter import NvmlAdapter
@@ -33,7 +33,7 @@ from app.services.workspace_controller import WorkspaceController
 from app.services.vpn_ssh_service import SshKeyRegistry, compute_ssh_fingerprint
 from app.services.ssh_access_manager import SshAccessManager
 from app.services.ssh_authorization_gate import evaluate_ssh_authorization_gate
-from app.adapters.process_monitor_adapter import ProcessMonitorAdapter
+from app.adapters.process_monitor_adapter import ProcessMonitorAdapter, is_numeric_or_raw_id
 from app.adapters.teleport_adapter import TeleportAdapter
 from app.services.vpn_manager import VPNManager
 from app.services.storage_inventory_service import storage_service
@@ -241,6 +241,8 @@ class LabOpsDataService:
         )
         self.teleport_adapter = TeleportAdapter()
         self._init_data()
+        self.process_monitor.set_identity_resolver(self.resolve_process_owner)
+        self.nvml_adapter.set_identity_resolver(self.resolve_process_owner)
         self.lifecycle = MemberLifecycleManager(self)
         self._normalize_loaded_members()
         self._sync_initial_db_state()
@@ -261,6 +263,120 @@ class LabOpsDataService:
                         member.get("username"),
                         pid_file,
                     )
+
+    def resolve_process_owner(
+        self,
+        *,
+        uid: Optional[int] = None,
+        fallback_user: Optional[str] = None,
+        container_id: Optional[str] = None,
+        workspace: Optional[str] = None,
+    ) -> Optional[str]:
+        """Resolve container_id, workspace, numeric Linux UID (20000-59999), or member_id back to canonical username."""
+        by_user: Dict[str, Dict[str, Any]] = {}
+        by_user_lower: Dict[str, Dict[str, Any]] = {}
+        by_id: Dict[str, Dict[str, Any]] = {}
+        by_uid: Dict[int, str] = {}
+        by_container: Dict[str, str] = {}
+        by_ws_name: Dict[str, str] = {}
+
+        for m in list(getattr(self, "members", []) or []):
+            if str(m.get("status") or "").upper() in ("DELETED", "ARCHIVED"):
+                continue
+            mid = str(m.get("id") or "").strip()
+            uname = str(m.get("username") or "").strip()
+            if not uname:
+                continue
+            by_user[uname] = m
+            by_user_lower[uname.lower()] = m
+            if mid:
+                by_id[mid.lower()] = m
+            raw_uid = m.get("uid")
+            if raw_uid is None and isinstance(m.get("payload_json"), dict):
+                raw_uid = m["payload_json"].get("uid")
+            if raw_uid is not None:
+                try:
+                    by_uid[int(raw_uid)] = uname
+                except (TypeError, ValueError):
+                    pass
+            ws_name = str(m.get("workspace_name") or "").strip()
+            if ws_name:
+                by_ws_name[ws_name.lower()] = uname
+            cid_m = str(m.get("container_id") or "").strip().lower()
+            if cid_m:
+                by_container[cid_m] = uname
+                by_container[cid_m[:12]] = uname
+
+        ws_ctrl = getattr(self, "workspace_controller", None)
+        if ws_ctrl is not None and hasattr(ws_ctrl, "list_workspaces"):
+            try:
+                for w in ws_ctrl.list_workspaces():
+                    owner = str(w.get("owner") or "").strip()
+                    if not owner:
+                        continue
+                    canon = (by_user.get(owner) or by_user_lower.get(owner.lower()) or {}).get("username") or owner
+                    if is_numeric_or_raw_id(canon):
+                        continue
+                    w_uid = w.get("uid")
+                    if w_uid is not None:
+                        try:
+                            by_uid.setdefault(int(w_uid), canon)
+                        except (TypeError, ValueError):
+                            pass
+                    w_cid = str(w.get("container_id") or "").strip().lower()
+                    if w_cid:
+                        by_container.setdefault(w_cid, canon)
+                        by_container.setdefault(w_cid[:12], canon)
+                    w_name = str(w.get("name") or "").strip().lower()
+                    if w_name:
+                        by_ws_name.setdefault(w_name, canon)
+            except Exception:
+                pass
+
+        cid = str(container_id or "").strip().lower()
+        if cid:
+            hit = by_container.get(cid) or by_container.get(cid[:12])
+            if hit:
+                return hit
+
+        ws_raw = str(workspace or "").strip().lower()
+        if ws_raw:
+            hit = by_ws_name.get(ws_raw)
+            if not hit and ws_raw.startswith("docker-"):
+                dcid = ws_raw[len("docker-"):].strip()
+                hit = by_container.get(dcid) or by_container.get(dcid[:12])
+            if not hit and ws_raw.startswith("ws-"):
+                candidate = ws_raw[len("ws-"):].strip()
+                m_cand = by_user_lower.get(candidate)
+                if m_cand:
+                    hit = str(m_cand["username"])
+            if hit:
+                return hit
+
+        fb = str(fallback_user or "").strip()
+        uid_int: Optional[int] = None
+        if uid is not None:
+            try:
+                uid_int = int(uid)
+            except (TypeError, ValueError):
+                uid_int = None
+        elif fb.isdigit():
+            try:
+                uid_int = int(fb)
+            except (TypeError, ValueError):
+                uid_int = None
+
+        if uid_int is not None and uid_int in by_uid:
+            return by_uid[uid_int]
+
+        if fb:
+            m_by_id = by_id.get(fb.lower())
+            if m_by_id:
+                return str(m_by_id["username"])
+            m_by_u = by_user.get(fb) or by_user_lower.get(fb.lower())
+            if m_by_u:
+                return str(m_by_u["username"])
+        return None
 
     def _normalize_loaded_members(self) -> None:
         """Strip legacy inline WireGuard secrets and demote unverified legacy ACTIVE records."""
@@ -1951,6 +2067,59 @@ class LabOpsDataService:
             "is_active": status in ("IN_USE", "RESERVED"),
         }
 
+    def _build_reverse_gpu_uuid_map(
+        self,
+        live_gpus: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, str]:
+        """Ánh xạ ngược NVIDIA UUID (cả hoa/thường) về ID GPU chuẩn (VD: workstation-gpu-01)."""
+        uuid_to_gpu_id: Dict[str, str] = {
+            "GPU-1f6ba03b-45e9-8d99-1d7d-7c76412f3cfc": "workstation-gpu-01",
+            "gpu-1f6ba03b-45e9-8d99-1d7d-7c76412f3cfc": "workstation-gpu-01",
+        }
+        for g_src in (getattr(self, "gpus", None) or [], live_gpus or []):
+            for g in g_src:
+                canon_id = canonicalize_gpu_id(g.get("id"))
+                raw_uuid = str(g.get("uuid") or "").strip()
+                if canon_id and raw_uuid:
+                    uuid_to_gpu_id[raw_uuid] = canon_id
+                    uuid_to_gpu_id[raw_uuid.lower()] = canon_id
+
+        candidate_servers = {settings.LOCAL_HOST_ID}
+        for m in list(getattr(self, "members", None) or []):
+            srv = str(m.get("assigned_server") or "").strip()
+            if srv:
+                candidate_servers.add(srv)
+        for srv_id in candidate_servers:
+            try:
+                srv_map = self._build_gpu_uuid_map(srv_id)
+                for key, uuid_val in srv_map.items():
+                    k_str = str(key or "").strip()
+                    v_str = str(uuid_val or "").strip()
+                    if not v_str or k_str.lower().startswith(("gpu-", "mig-")):
+                        continue
+                    c_id = canonicalize_gpu_id(k_str)
+                    if c_id:
+                        uuid_to_gpu_id.setdefault(v_str, c_id)
+                        uuid_to_gpu_id.setdefault(v_str.lower(), c_id)
+            except Exception:
+                pass
+        return uuid_to_gpu_id
+
+    @staticmethod
+    def _canonicalize_gpu_ref(
+        raw_gpu_id: Optional[str],
+        reverse_uuid_map: Optional[Dict[str, str]] = None,
+    ) -> str:
+        """Chuẩn hóa cả alias GPU (ws-gpu-01) và NVML UUID (GPU-...) thành ID GPU chuẩn."""
+        raw_str = str(raw_gpu_id or "").strip()
+        if not raw_str:
+            return ""
+        if reverse_uuid_map:
+            mapped = reverse_uuid_map.get(raw_str) or reverse_uuid_map.get(raw_str.lower())
+            if mapped:
+                return mapped
+        return canonicalize_gpu_id(raw_str)
+
     def get_gpu_account_allocations(self) -> List[Dict[str, Any]]:
         """
         Thống kê chi tiết tài khoản nào đang được cấp quyền cho GPU nào:
@@ -1960,20 +2129,25 @@ class LabOpsDataService:
         allocations: List[Dict[str, Any]] = []
         gpus = self.gpus
         gpu_map: Dict[str, Dict[str, Any]] = {}
-        uuid_to_gpu_id: Dict[str, str] = {}
         for g in gpus:
             canon_id = canonicalize_gpu_id(g.get("id"))
             if canon_id:
                 gpu_map[canon_id] = g
-                if g.get("uuid"):
-                    uuid_to_gpu_id[g["uuid"]] = canon_id
+        uuid_to_gpu_id = self._build_reverse_gpu_uuid_map(gpus)
 
         # Danh sách người dùng hệ thống đang chiếm VRAM thực tế
         active_gpu_workloads: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for g in gpus:
             g_id = canonicalize_gpu_id(g.get("id"))
             for proc in g.get("active_processes", []):
-                u = proc.get("username", "unknown")
+                raw_u = str(proc.get("username") or "").strip()
+                resolved_u = self.resolve_process_owner(
+                    uid=proc.get("uid"),
+                    fallback_user=raw_u or None,
+                    container_id=proc.get("container_id"),
+                    workspace=proc.get("workspace"),
+                )
+                u = resolved_u or (raw_u if raw_u and not is_numeric_or_raw_id(raw_u) else "unknown")
                 key = (u, g_id)
                 if key not in active_gpu_workloads:
                     active_gpu_workloads[key] = {
@@ -2005,7 +2179,10 @@ class LabOpsDataService:
         try:
             for r in self.gpu_scheduler.list_reservations():
                 if r.get("state") in ("RESERVED", "STARTING", "RUNNING", "STOP_REQUESTED"):
-                    r_gpu_id = canonicalize_gpu_id(r.get("gpu_id") or uuid_to_gpu_id.get(r.get("gpu_uuid", ""), ""))
+                    r_gpu_id = self._canonicalize_gpu_ref(
+                        r.get("gpu_id") or r.get("gpu_uuid"),
+                        uuid_to_gpu_id,
+                    )
                     owner = r.get("owner") or ""
                     if owner and r_gpu_id:
                         active_reservations_by_key[(owner, r_gpu_id)] = r
@@ -2027,7 +2204,7 @@ class LabOpsDataService:
             mode = m.get("gpu_allocation_mode") or "SHARED"
 
             for raw_gpu_id in perms:
-                gpu_id = canonicalize_gpu_id(raw_gpu_id)
+                gpu_id = self._canonicalize_gpu_ref(raw_gpu_id, uuid_to_gpu_id)
                 if not gpu_id or (username, gpu_id) in allocated_keys:
                     continue
                 allocated_keys.add((username, gpu_id))
@@ -2155,14 +2332,23 @@ class LabOpsDataService:
                 if cat_gid not in groups_by_id:
                     _ensure_group(self._resolve_gpu_metadata(cat_gid, None))
 
+        uuid_to_gpu_id = self._build_reverse_gpu_uuid_map()
         for alloc in flat_allocs:
-            gid = canonicalize_gpu_id(alloc.get("gpu_id"))
+            gid = self._canonicalize_gpu_ref(alloc.get("gpu_id"), uuid_to_gpu_id)
             if not gid:
                 continue
             if gid not in groups_by_id:
                 meta = self._resolve_gpu_metadata(gid, None, fallback_server=alloc.get("server_id", "workstation"))
                 _ensure_group(meta)
-            groups_by_id[gid]["accounts"].append(alloc)
+            uname_key = str(alloc.get("username") or "").strip().lower()
+            src_key = str(alloc.get("source") or "").strip()
+            existing = groups_by_id[gid]["accounts"]
+            if not any(
+                str(a.get("username") or "").strip().lower() == uname_key
+                and str(a.get("source") or "").strip() == src_key
+                for a in existing
+            ):
+                existing.append({**alloc, "gpu_id": gid})
 
         status_rank = {"IN_USE": 0, "RESERVED": 1, "IDLE": 2, "OFFLINE_HOST": 3}
         result: List[Dict[str, Any]] = []
@@ -2208,12 +2394,20 @@ class LabOpsDataService:
 
         items = []
         for p in obs:
-            u = p.get("username", "")
-            m = member_lookup.get(u, {})
+            raw_u = str(p.get("username") or "").strip()
+            resolved_u = self.resolve_process_owner(
+                uid=p.get("uid"),
+                fallback_user=raw_u or None,
+                container_id=p.get("container_id"),
+                workspace=p.get("workspace"),
+            )
+            u = resolved_u or (raw_u if raw_u and not is_numeric_or_raw_id(raw_u) else "")
+            m = member_lookup.get(u, {}) if u else {}
             p_copy = dict(p)
-            p_copy["member_id"] = m.get("id") or (f"user-{u}" if u else None)
-            p_copy["full_name"] = m.get("full_name") or (f"Người dùng @{u}" if u else "Hệ thống")
-            p_copy["avatar"] = m.get("avatar") or f"https://api.dicebear.com/7.x/avataaars/svg?seed={u}"
+            p_copy["username"] = u or "unknown"
+            p_copy["member_id"] = m.get("id") or (f"user-{u}" if u and not is_numeric_or_raw_id(u) and u != "unknown" else None)
+            p_copy["full_name"] = m.get("full_name") or (f"Người dùng @{u}" if u and u != "unknown" else "Chưa ánh xạ")
+            p_copy["avatar"] = m.get("avatar") or f"https://api.dicebear.com/7.x/avataaars/svg?seed={u or 'unknown'}"
             items.append(p_copy)
 
         if server_id and server_id != "all":
@@ -2237,9 +2431,209 @@ class LabOpsDataService:
 
         return items
 
+    def _normalize_process_tree_node(self, node: Any) -> Any:
+        """Chuẩn hóa user & username trên từng node cây tiến trình, ẩn UID/ID thô chưa ánh xạ."""
+        if not isinstance(node, dict):
+            return node
+        raw_user = str(node.get("user") or node.get("username") or "").strip()
+        resolved = self.resolve_process_owner(
+            uid=node.get("uid"),
+            fallback_user=raw_user or None,
+            container_id=node.get("container_id"),
+            workspace=node.get("workspace"),
+        )
+        if resolved and not is_numeric_or_raw_id(resolved):
+            norm_owner = resolved
+        elif not raw_user or is_numeric_or_raw_id(raw_user):
+            norm_owner = "Chưa ánh xạ"
+        else:
+            norm_owner = raw_user
+
+        node["username"] = norm_owner
+        node["user"] = norm_owner
+
+        if not node.get("member_id"):
+            if norm_owner and norm_owner != "Chưa ánh xạ" and not is_numeric_or_raw_id(norm_owner):
+                matched_member = next(
+                    (
+                        item
+                        for item in list(getattr(self, "members", None) or [])
+                        if str(item.get("username") or "").strip().lower() == norm_owner.lower()
+                    ),
+                    None,
+                )
+                if matched_member and matched_member.get("id"):
+                    node["member_id"] = matched_member["id"]
+
+        if isinstance(node.get("children"), list):
+            node["children"] = [
+                self._normalize_process_tree_node(dict(c) if isinstance(c, dict) else c)
+                for c in node["children"]
+            ]
+        return node
+
     def get_process_tree(self, ref: str) -> Dict[str, Any]:
-        """Lấy cây tiến trình đầy đủ."""
-        return self.process_monitor.get_process_tree(ref)
+        """Lấy cây tiến trình đầy đủ và chuẩn hóa chủ sở hữu sang username LabOps."""
+        raw_tree = self.process_monitor.get_process_tree(ref)
+        if not isinstance(raw_tree, dict):
+            return raw_tree
+        tree = dict(raw_tree)
+        if isinstance(tree.get("root"), dict):
+            tree["root"] = self._normalize_process_tree_node(dict(tree["root"]))
+            if isinstance(tree["root"], dict) and tree["root"].get("username"):
+                tree["username"] = tree["root"]["username"]
+                tree["user"] = tree["root"]["user"]
+        else:
+            tree = self._normalize_process_tree_node(tree)
+        if isinstance(tree.get("children"), list):
+            tree["children"] = [
+                self._normalize_process_tree_node(dict(c) if isinstance(c, dict) else c)
+                for c in tree["children"]
+            ]
+        return tree
+
+    def _normalize_audit_actor(self, actor: Any) -> str:
+        """Chuẩn hóa actor cũ (VD: Clerk user_3LfPSg... hoặc raw mem- ID) thành tên hiển thị gọn."""
+        raw = str(actor or "").strip()
+        if not raw:
+            return "system"
+        if raw.startswith("user_") and len(raw) >= 16:
+            for m in list(getattr(self, "members", None) or []):
+                payload = m.get("payload_json") if isinstance(m.get("payload_json"), dict) else {}
+                for key in ("clerk_id", "clerk_user_id", "external_id"):
+                    if str(m.get(key) or payload.get(key) or "").strip() == raw and m.get("username"):
+                        return str(m["username"])
+            return "admin (legacy)"
+        if is_numeric_or_raw_id(raw) and raw.lower().startswith(("mem-", "user-")):
+            resolved = self.resolve_process_owner(fallback_user=raw)
+            if resolved and not is_numeric_or_raw_id(resolved):
+                return resolved
+        return raw
+
+    @staticmethod
+    def _format_audit_timestamp(val: Any) -> str:
+        if isinstance(val, datetime):
+            dt = val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat()
+        return str(val or "")
+
+    @staticmethod
+    def _v5_decision_result_level(semantic_decision: Any, validation_result: Any) -> str:
+        vr = str(validation_result or "").strip().upper()
+        sd = str(semantic_decision or "").strip().upper()
+        if (
+            "DENIED" in vr
+            or sd in {"FORBIDDEN_ATTEMPT", "GROUP_ATTEMPT", "STEP_UP_REQUIRED", "FORGED_QUOTE", "APPROVE_REJECTED_CONFLICT"}
+        ):
+            return "DENIED"
+        if vr in {"APPROVED", "CLAIMED_EXECUTING"}:
+            return "SUCCESS"
+        if vr in {"CLASSIFIER_ERROR", "INVALID_CLASSIFIER_SCHEMA", "LLM_CONSENT_UNAVAILABLE"}:
+            return "FAILED"
+        return "WARNING"
+
+    def _sanitize_audit_details(self, details: Any) -> str:
+        raw = str(details or "")
+        if not raw or "user_" not in raw:
+            return raw
+        def _repl(match: re.Match[str]) -> str:
+            return self._normalize_audit_actor(match.group(0))
+        return re.sub(r"\buser_[A-Za-z0-9]{16,}\b", _repl, raw)
+
+    def list_audit_logs(self, limit: int = 300) -> List[Dict[str, Any]]:
+        """Hợp nhất nhật ký kiểm toán từ SQLite (AuditEvent + V5 Decision) và bộ nhớ cục bộ."""
+        safe_limit = max(1, min(int(limit or 300), 1000))
+        merged: Dict[str, Dict[str, Any]] = {}
+
+        try:
+            with self.db.session_scope() as session:
+                db_rows = (
+                    session.query(AuditEventRecord)
+                    .order_by(AuditEventRecord.timestamp.desc(), AuditEventRecord.id.desc())
+                    .limit(safe_limit)
+                    .all()
+                )
+                for row in db_rows:
+                    eid = str(row.id)
+                    merged[eid] = {
+                        "id": eid,
+                        "actor": self._normalize_audit_actor(row.actor),
+                        "action": str(row.action or ""),
+                        "target_type": str(row.target_type or "SYSTEM"),
+                        "target_id": str(row.target_id or ""),
+                        "timestamp": self._format_audit_timestamp(row.timestamp),
+                        "result": str(row.result or "SUCCESS"),
+                        "correlation_id": str(row.correlation_id or f"corr-{eid}"),
+                        "details": self._sanitize_audit_details(row.details),
+                    }
+
+                v5_rows = (
+                    session.query(V5AdminDecisionAuditRecord)
+                    .order_by(V5AdminDecisionAuditRecord.decision_at.desc(), V5AdminDecisionAuditRecord.id.desc())
+                    .limit(safe_limit)
+                    .all()
+                )
+                for row in v5_rows:
+                    vid = f"v5dec-{row.id}"
+                    sd = str(row.semantic_decision or "EVENT").strip().upper()
+                    vr = str(row.validation_result or "").strip()
+                    quote = str(row.evidence_quote_redacted or "").strip()[:160]
+                    detail_parts = [
+                        f"provider={row.provider}",
+                        f"route={row.model_route}",
+                        f"validation={vr or 'OK'}",
+                    ]
+                    if quote:
+                        detail_parts.append(quote)
+                    merged[vid] = {
+                        "id": vid,
+                        "actor": self._normalize_audit_actor(row.approver_id or row.requester_id or "zalo-v5"),
+                        "action": f"V5_DECISION_{sd}",
+                        "target_type": "V5_ACTION_UNIT",
+                        "target_id": str(row.unit_id or ""),
+                        "timestamp": self._format_audit_timestamp(row.decision_at),
+                        "result": self._v5_decision_result_level(sd, vr),
+                        "correlation_id": f"v5-{row.unit_id}-v{row.unit_version}",
+                        "details": self._sanitize_audit_details(" | ".join(detail_parts)),
+                    }
+        except Exception as exc:
+            logger.debug("Khong the doc audit tu SQLite khi list_audit_logs: %s", exc)
+
+        for idx, entry in enumerate(list(getattr(self, "audit_logs", None) or [])):
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry.get("id") or f"mem-{idx}")
+            if eid in merged:
+                continue
+            merged[eid] = {
+                **entry,
+                "id": eid,
+                "actor": self._normalize_audit_actor(entry.get("actor")),
+                "target_type": str(entry.get("target_type") or entry.get("targetType") or "SYSTEM"),
+                "target_id": str(entry.get("target_id") or entry.get("targetId") or ""),
+                "timestamp": self._format_audit_timestamp(entry.get("timestamp")),
+                "result": str(entry.get("result") or "SUCCESS"),
+                "correlation_id": str(entry.get("correlation_id") or entry.get("correlationId") or f"corr-{eid}"),
+                "details": self._sanitize_audit_details(entry.get("details")),
+            }
+
+        indexed_items = list(enumerate(merged.values()))
+
+        def _sort_key(pair: tuple[int, Dict[str, Any]]) -> tuple[int, float, int]:
+            orig_idx, item = pair
+            ts_str = str(item.get("timestamp") or "").strip()
+            if ts_str:
+                try:
+                    dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return (1, dt.timestamp(), -orig_idx)
+                except ValueError:
+                    pass
+            return (0, 0.0, -orig_idx)
+
+        indexed_items.sort(key=_sort_key, reverse=True)
+        return [item for _, item in indexed_items[:safe_limit]]
 
     def terminate_process(self, ref: str, timeout_seconds: int = 10, terminate_tree: bool = True, actor: str = "admin", is_admin: bool = True) -> Dict[str, Any]:
         """Dừng an toàn tiến trình (SIGTERM) với thời gian ân hạn."""

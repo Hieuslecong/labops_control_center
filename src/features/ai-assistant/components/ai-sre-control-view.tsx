@@ -1,7 +1,7 @@
 /* oxlint-disable react/set-state-in-effect */
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useCallback, useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import {
   IconSparkles,
@@ -25,7 +25,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { AssistantV4Panel } from './assistant-v4-panel';
+import {
+  AssistantV4Panel,
+  extractChatCommandError,
+  formatAssistantRouteLabel
+} from './assistant-v4-panel';
 import { formatIctTime } from '@/features/jobs/api/service';
 
 interface ChatEntry {
@@ -40,19 +44,186 @@ interface ChatEntry {
   v4_session_id?: string;
 }
 
+interface OverviewHostItem {
+  host_id: string;
+  display_name?: string;
+  hostname?: string;
+  source?: string;
+  last_heartbeat_at?: string | null;
+  status?: string;
+  freshness_status?: string;
+}
+
+interface OverviewPayload {
+  system_health?: string;
+  ai_gateway?: { status?: string };
+  zalo_status?: string;
+  open_incidents_count?: number;
+  p0_incidents_count?: number;
+  active_model?: string;
+  linked_identities_count?: number;
+  consumer?: { is_polling?: boolean };
+  quota?: {
+    total_limit?: number;
+    total_sent?: number;
+    percent_used?: number;
+    standard_remaining?: number | string;
+    critical_remaining?: number | string;
+    ai_requests?: number;
+  };
+  hosts?: OverviewHostItem[];
+}
+
+interface ReportItem {
+  id: string;
+  title: string;
+  report_type?: string;
+  author?: string;
+  created_at?: string;
+  summary?: { infrastructure?: string };
+  content?: string;
+}
+
+interface IncidentItem {
+  incident_id: string;
+  source?: string;
+  severity?: string;
+  confidence?: string;
+  status: string;
+  title: string;
+  resource_id?: string;
+  owner_id?: string | null;
+  occurrence_count?: number;
+  recommended_action?: string | null;
+}
+
+interface IdentityLinkItem {
+  id: string;
+  username: string;
+  role: string;
+  zalo_user_id?: string | null;
+  status: string;
+}
+
+interface SubscriptionItem {
+  id: string;
+  username: string;
+  role: string;
+  recipient_zalo_id: string;
+  enabled?: boolean;
+  receive_p0?: boolean;
+  receive_daily_report?: boolean;
+  receive_repo_alerts?: boolean;
+}
+
+interface BotConfigPayload {
+  authorized_users?: string[];
+  ai_model?: string;
+  zalo_token_masked?: string;
+}
+
+interface ConfigUpdatePayload {
+  ai_model: string;
+  authorized_users: string[];
+  bot_token?: string;
+}
+
+interface ToolAuditItem {
+  id: string;
+  actor_username: string;
+  tool_name: string;
+  status: string;
+}
+
+interface ToolsPayload {
+  read_only_tools?: string[];
+  tool_audit?: ToolAuditItem[];
+}
+
+interface OutboxItem {
+  id: string;
+  event_type?: string;
+  status: string;
+  recipient_id: string;
+  message_snippet?: string;
+}
+
+interface HistoryPayload {
+  notification_outbox?: OutboxItem[];
+  outbox?: OutboxItem[];
+}
+
+interface DailyBriefRunItem {
+  id: string;
+  period_key: string;
+  status: string;
+  delivery_state?: {
+    provider_message_id?: string;
+    error?: string;
+  };
+}
+
+interface DailyBriefStatusPayload {
+  config?: {
+    enabled?: boolean;
+    target_display_name?: string;
+    target_role?: string;
+    target_zalo_id?: string;
+    schedule_time?: string;
+    timezone?: string;
+  };
+  verification?: {
+    verified?: boolean;
+    status?: string;
+  };
+  next_scheduled_at?: string | null;
+  last_successful_at?: string | null;
+  last_error?: string | null;
+  latest_run?: {
+    zalo_summary?: string;
+  } | null;
+  runs?: DailyBriefRunItem[];
+}
+
+interface DailyPreviewReportPayload {
+  zalo_summary?: string;
+}
+
+interface GeneratedCodePayload {
+  username: string;
+  role: string;
+  code: string;
+  instruction?: string;
+}
+
+interface V5StatusSummary {
+  ownership?: string;
+  v5_enabled?: boolean;
+  v5_shadow_mode?: boolean;
+  knowledge_index?: {
+    active_chunks?: number;
+    active_documents?: number;
+    total_chunks?: number;
+    active_docs?: number;
+  };
+}
+
 export default function AIAssistantView() {
   const [activeTab, setActiveTab] = useState('overview');
   const [loading, setLoading] = useState(true);
-  const [overview, setOverview] = useState<any>(null);
-  const [reports, setReports] = useState<any[]>([]);
-  const [incidents, setIncidents] = useState<any[]>([]);
-  const [identityLinks, setIdentityLinks] = useState<any[]>([]);
-  const [subscriptions, setSubscriptions] = useState<any[]>([]);
-  const [config, setConfig] = useState<any>(null);
-  const [tools, setTools] = useState<any>(null);
-  const [history, setHistory] = useState<any>(null);
-  const [dailyBriefStatus, setDailyBriefStatus] = useState<any>(null);
-  const [dailyPreviewReport, setDailyPreviewReport] = useState<any>(null);
+  const [overview, setOverview] = useState<OverviewPayload | null>(null);
+  const [v5Status, setV5Status] = useState<V5StatusSummary | null>(null);
+  const [reports, setReports] = useState<ReportItem[]>([]);
+  const [incidents, setIncidents] = useState<IncidentItem[]>([]);
+  const [identityLinks, setIdentityLinks] = useState<IdentityLinkItem[]>([]);
+  const [subscriptions, setSubscriptions] = useState<SubscriptionItem[]>([]);
+  const [config, setConfig] = useState<BotConfigPayload | null>(null);
+  const [tools, setTools] = useState<ToolsPayload | null>(null);
+  const [history, setHistory] = useState<HistoryPayload | null>(null);
+  const [dailyBriefStatus, setDailyBriefStatus] = useState<DailyBriefStatusPayload | null>(null);
+  const [dailyPreviewReport, setDailyPreviewReport] = useState<DailyPreviewReportPayload | null>(
+    null
+  );
   const [dailyActionLoading, setDailyActionLoading] = useState(false);
   const [dailyActionMsg, setDailyActionMsg] = useState<string | null>(null);
 
@@ -60,8 +231,7 @@ export default function AIAssistantView() {
   const [chatLog, setChatLog] = useState<ChatEntry[]>([
     {
       sender: 'assistant',
-      v4_route: 'v4',
-      text: 'Xin chào! Tôi là LabOps Personal AI Agent V4 (SRE v2 + V4). Bạn có thể chạy /status, /incidents, /jobs, /tasks, /memory, /compare, /who admin, /settings, /new, /clear hoặc đặt câu hỏi ngôn ngữ tự nhiên về hạ tầng.'
+      text: 'Xin chào! Tôi là LabOps Personal AI Agent V5 (Governed Agentic RAG). Bạn có thể đặt câu hỏi bằng tiếng Việt tự nhiên hoặc chạy /status, /incidents, /jobs, /tasks, /memory, /compare, /who admin, /settings, /new, /clear.'
     }
   ]);
   const [sending, setSending] = useState(false);
@@ -78,14 +248,15 @@ export default function AIAssistantView() {
 
   const [linkUsername, setLinkUsername] = useState('');
   const [linkRole, setLinkRole] = useState('RESEARCHER');
-  const [generatedCodeInfo, setGeneratedCodeInfo] = useState<any>(null);
+  const [generatedCodeInfo, setGeneratedCodeInfo] = useState<GeneratedCodePayload | null>(null);
 
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     setLoading(true);
     try {
-      const [ovRes, repRes, incRes, linkRes, subRes, cfgRes, toolRes, histRes, dbRes] =
+      const [ovRes, v5Res, repRes, incRes, linkRes, subRes, cfgRes, toolRes, histRes, dbRes] =
         await Promise.all([
           fetch('/api/labops/ai-assistant/overview'),
+          fetch('/api/labops/ai-assistant/v5/status'),
           fetch('/api/labops/ai-assistant/reports'),
           fetch('/api/labops/ai-assistant/incidents?limit=50'),
           fetch('/api/labops/ai-assistant/identity-links'),
@@ -97,6 +268,7 @@ export default function AIAssistantView() {
         ]);
 
       if (ovRes.ok) setOverview(await ovRes.json());
+      if (v5Res.ok) setV5Status(await v5Res.json());
       if (repRes.ok) {
         const rData = await repRes.json();
         setReports(rData.reports || []);
@@ -127,11 +299,11 @@ export default function AIAssistantView() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    void fetchData();
+  }, [fetchData]);
 
   useEffect(() => {
     const container = chatLogContainerRef.current;
@@ -154,22 +326,64 @@ export default function AIAssistantView() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command: text })
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+      } catch {
+        data = rawText ? { detail: rawText } : {};
+      }
+      if (!res.ok) {
+        const errMsg = extractChatCommandError(data, res.status);
+        setChatLog((prev) => [
+          ...prev,
+          {
+            sender: 'assistant',
+            text: `❌ ${errMsg}`
+          }
+        ]);
+        return;
+      }
+      const replyStr =
+        typeof data.reply === 'string' && data.reply.trim()
+          ? data.reply
+          : data.success
+            ? 'Đã thực thi thành công.'
+            : extractChatCommandError(data, res.status);
       setChatLog((prev) => [
         ...prev,
         {
           sender: 'assistant',
-          text: data.reply || (data.success ? 'Đã thực thi thành công.' : 'Lỗi thực thi lệnh.'),
-          tool_traces: data.tool_traces,
-          evidence_timestamps: data.evidence_timestamps,
-          context_scope: data.context_scope,
-          ai_used: data.ai_used,
-          v4_route: data.v4_route,
-          v4_intent: data.v4_intent,
-          v4_session_id: data.v4_session_id
+          text: replyStr,
+          tool_traces: Array.isArray(data.tool_traces)
+            ? (data.tool_traces as ChatEntry['tool_traces'])
+            : undefined,
+          evidence_timestamps: Array.isArray(data.evidence_timestamps)
+            ? (data.evidence_timestamps as string[])
+            : undefined,
+          context_scope: typeof data.context_scope === 'string' ? data.context_scope : undefined,
+          ai_used: typeof data.ai_used === 'boolean' ? data.ai_used : undefined,
+          v4_route:
+            typeof data.route === 'string'
+              ? data.route
+              : typeof data.v4_route === 'string'
+                ? data.v4_route
+                : undefined,
+          v4_intent:
+            typeof data.intent === 'string'
+              ? data.intent
+              : typeof data.v4_intent === 'string'
+                ? data.v4_intent
+                : undefined,
+          v4_session_id:
+            typeof data.session_id === 'string'
+              ? data.session_id
+              : typeof data.v4_session_id === 'string'
+                ? data.v4_session_id
+                : undefined
         }
       ]);
-      fetchData();
+      void fetchData();
     } catch {
       setChatLog((prev) => [
         ...prev,
@@ -361,7 +575,7 @@ export default function AIAssistantView() {
   const handleSaveConfig = async (e: React.SyntheticEvent<HTMLFormElement>) => {
     e.preventDefault();
     setSaveConfigSuccess(false);
-    const payload: any = {
+    const payload: ConfigUpdatePayload = {
       ai_model: editModel,
       authorized_users: editUsers
         .split(',')
@@ -384,6 +598,13 @@ export default function AIAssistantView() {
 
   const repoIncidents = incidents.filter((i) => i.source === 'repository_guard');
   const openIncidentsCount = overview?.open_incidents_count ?? 0;
+  const isV5Active = v5Status?.ownership === 'V5_ACTIVE' || Boolean(v5Status?.v5_enabled);
+  const versionTag =
+    v5Status?.ownership === 'V5_ACTIVE'
+      ? 'V5'
+      : v5Status?.ownership === 'V5_SHADOW'
+        ? 'V5 (Shadow)'
+        : 'V4/V5';
 
   return (
     <div className='space-y-6' data-vendor-ready={Boolean(IconBan)}>
@@ -395,11 +616,11 @@ export default function AIAssistantView() {
           </div>
           <div>
             <h2 className='text-lg font-bold'>
-              LabOps Personal AI Agent V4 &amp; Zalo SRE Operations
+              LabOps Personal AI Agent {versionTag} &amp; Zalo SRE Operations
             </h2>
             <p className='text-xs text-muted-foreground'>
-              Giám sát thời gian thực • Incident Engine • Persistent Memory &amp; Watch Rules • RBAC
-              Danh tính Zalo
+              System-Aware Agentic RAG • Incident Engine • Persistent Memory &amp; Watch Rules •
+              RBAC Danh tính Zalo
             </p>
           </div>
         </div>
@@ -410,12 +631,17 @@ export default function AIAssistantView() {
             onClick={() => setActiveTab('v4')}
           >
             <IconSparkles className='h-4 w-4 mr-1' />
-            V4 Control Plane
+            {isV5Active ? 'V5' : 'V4/V5'} Control Plane
           </Button>
           <Button variant='outline' size='sm' onClick={fetchData} disabled={loading}>
             <IconRefresh className={`h-4 w-4 mr-1 ${loading ? 'animate-spin' : ''}`} />
             Làm mới
           </Button>
+          {v5Status?.ownership && (
+            <Badge variant={isV5Active ? 'default' : 'outline'} className='font-mono text-xs'>
+              Mode: {v5Status.ownership}
+            </Badge>
+          )}
           <Badge variant='outline' className='font-mono text-xs'>
             Health: {overview?.system_health || 'UNKNOWN'}
           </Badge>
@@ -456,7 +682,7 @@ export default function AIAssistantView() {
           </TabsTrigger>
           <TabsTrigger value='v4' className='!h-auto flex-1 min-w-[130px] text-xs py-2'>
             <IconSparkles className='h-3.5 w-3.5 mr-1' />
-            Personal AI v4
+            Personal AI {isV5Active ? 'V5' : 'V4/V5'}
           </TabsTrigger>
         </TabsList>
 
@@ -568,7 +794,7 @@ export default function AIAssistantView() {
                   Chưa nhận được telemetry từ host nào (UNKNOWN).
                 </p>
               ) : (
-                (overview?.hosts || []).map((h: any) => (
+                (overview?.hosts || []).map((h) => (
                   <div
                     key={h.host_id}
                     className='p-2.5 rounded-lg border flex items-center justify-between'
@@ -637,7 +863,7 @@ export default function AIAssistantView() {
                     }
                     disabled={sending}
                   >
-                    Thử chat AI V4
+                    Thử chat AI {isV5Active ? 'V5' : 'V4/V5'}
                   </Button>
                 </div>
               </div>
@@ -654,11 +880,7 @@ export default function AIAssistantView() {
                   >
                     <span className='text-xs text-muted-foreground mb-1 flex flex-wrap items-center gap-1.5'>
                       <span>
-                        {m.sender === 'user'
-                          ? 'Bạn'
-                          : m.v4_route === 'v4'
-                            ? 'LabOps Personal AI V4'
-                            : 'LabOps AI Assistant'}
+                        {m.sender === 'user' ? 'Bạn' : formatAssistantRouteLabel(m.v4_route)}
                         {m.context_scope ? ` (${m.context_scope})` : ''}
                       </span>
                       {m.v4_intent && (
@@ -999,7 +1221,7 @@ export default function AIAssistantView() {
                 <div className='space-y-1.5'>
                   <div className='font-semibold'>Lịch sử Daily Report Runs &amp; Delivery:</div>
                   <div className='space-y-1.5 max-h-56 overflow-y-auto'>
-                    {(dailyBriefStatus.runs as any[]).map((run) => {
+                    {(dailyBriefStatus?.runs || []).map((run) => {
                       const canRetry = [
                         'READY',
                         'FAILED',
@@ -1357,7 +1579,7 @@ export default function AIAssistantView() {
                   ))}
                 </div>
                 <div className='pt-2 space-y-1 max-h-56 overflow-y-auto'>
-                  {(tools?.tool_audit || []).map((a: any) => (
+                  {(tools?.tool_audit || []).map((a) => (
                     <div key={a.id} className='p-1.5 rounded border flex justify-between'>
                       <span>
                         @{a.actor_username} → {a.tool_name}
@@ -1378,7 +1600,7 @@ export default function AIAssistantView() {
                 </CardTitle>
               </CardHeader>
               <CardContent className='space-y-2 text-xs font-mono max-h-72 overflow-y-auto'>
-                {(history?.notification_outbox || history?.outbox || []).map((m: any) => (
+                {(history?.notification_outbox || history?.outbox || []).map((m) => (
                   <div key={m.id} className='p-2 rounded border space-y-0.5'>
                     <div className='flex justify-between'>
                       <span className='font-bold'>{m.event_type || m.id}</span>

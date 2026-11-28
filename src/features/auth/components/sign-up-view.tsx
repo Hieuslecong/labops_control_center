@@ -159,9 +159,9 @@ export default function SignUpViewPage() {
           </div>
           <Link
             href='/auth/sign-in'
-            className='text-xs font-medium text-blue-600 hover:underline flex items-center gap-1'
+            className='text-xs font-medium text-blue-600 hover:underline flex items-center gap-1 whitespace-nowrap shrink-0'
           >
-            <IconArrowLeft className='size-3.5' />
+            <IconArrowLeft className='size-3.5 shrink-0' />
             Đăng nhập
           </Link>
         </div>
@@ -196,6 +196,7 @@ export default function SignUpViewPage() {
               </label>
               <input
                 id='reg-username'
+                autoComplete='username'
                 required
                 value={username}
                 onChange={(e) => handleUsernameChange(e.target.value)}
@@ -236,6 +237,7 @@ export default function SignUpViewPage() {
               </label>
               <input
                 id='reg-fullname'
+                autoComplete='name'
                 required
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
@@ -265,6 +267,7 @@ export default function SignUpViewPage() {
               <input
                 id='reg-email'
                 type='email'
+                autoComplete='email'
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder='nguyenvana@fitdnu.id.vn'
@@ -294,11 +297,12 @@ export default function SignUpViewPage() {
               <input
                 id='reg-password'
                 type='password'
+                autoComplete='new-password'
                 required
                 minLength={12}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder='Nhập mật khẩu tối thiểu 12 ký tự'
+                placeholder='Tối thiểu 12 ký tự'
                 className={`w-full px-3 py-2 text-sm rounded-lg border bg-white dark:bg-zinc-800 focus:outline-none focus:ring-2 ${
                   passwordTooShort
                     ? 'border-red-500 focus:ring-red-500'
@@ -328,6 +332,7 @@ export default function SignUpViewPage() {
               <input
                 id='reg-confirm'
                 type='password'
+                autoComplete='new-password'
                 required
                 minLength={12}
                 value={confirmPassword}

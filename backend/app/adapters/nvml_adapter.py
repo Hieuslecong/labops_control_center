@@ -13,7 +13,9 @@ def settings_local_host_id() -> str:
 
 import shutil
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Callable, Dict, Any, List, Optional
+
+from app.adapters.process_monitor_adapter import is_numeric_or_raw_id
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,44 @@ class NvmlAdapter:
         self.demo_mode = demo_mode
         self.has_nvidia_smi = shutil.which("nvidia-smi") is not None
         self._telemetry_cache: Dict[tuple, tuple[float, List[Dict[str, Any]]]] = {}
+        self._identity_resolver: Optional[Callable[..., Optional[str]]] = None
+
+    def set_identity_resolver(self, resolver: Optional[Callable[..., Optional[str]]]) -> None:
+        self._identity_resolver = resolver
+
+    def _resolve_gpu_proc_username(
+        self,
+        raw_user: Optional[str],
+        *,
+        uid: Optional[int] = None,
+        container_id: Optional[str] = None,
+        workspace: Optional[str] = None,
+        fallback_label: str = "unattributed",
+    ) -> str:
+        clean = str(raw_user or "").strip()
+        uid_val = uid
+        if uid_val is None and clean.isdigit():
+            try:
+                uid_val = int(clean)
+            except Exception:
+                uid_val = None
+        if self._identity_resolver is not None and (
+            is_numeric_or_raw_id(clean) or clean.lower() in {"unknown", "system", "unattributed", "chưa xác định"} or container_id or uid_val is not None
+        ):
+            try:
+                resolved = self._identity_resolver(
+                    uid=uid_val,
+                    fallback_user=clean or None,
+                    container_id=container_id,
+                    workspace=workspace,
+                )
+                if resolved and not is_numeric_or_raw_id(resolved):
+                    return str(resolved).strip()
+            except Exception:
+                pass
+        if clean and not is_numeric_or_raw_id(clean) and clean.lower() not in {"unknown", "system"}:
+            return clean
+        return fallback_label
 
     def _get_live_compute_processes(self) -> List[Dict[str, Any]]:
         """Query real active CUDA compute processes on the physical GPU and resolve host identity."""
@@ -68,9 +108,14 @@ class NvmlAdapter:
                         displayName = pname
 
                         # Resolve real host process if psutil is available
+                        uid_val: Optional[int] = None
                         if psutil and psutil.pid_exists(pid):
                             try:
                                 proc = psutil.Process(pid)
+                                try:
+                                    uid_val = proc.uids().real
+                                except Exception:
+                                    uid_val = None
                                 username = proc.username() or "unknown"
                                 cpu_pct = round(proc.cpu_percent(), 1)
                                 cmdline = proc.cmdline()
@@ -85,6 +130,11 @@ class NvmlAdapter:
                                     displayName = proc.name()
                             except Exception:
                                 pass
+                        username = self._resolve_gpu_proc_username(
+                            username,
+                            uid=uid_val,
+                            fallback_label="Chưa xác định",
+                        )
 
                         if not displayName or displayName == "[Not Found]":
                             displayName = "python (Tác vụ nghiên cứu AI)"
@@ -143,19 +193,37 @@ class NvmlAdapter:
                             gpu_procs = []
                             for p in raw_procs:
                                 pname = p.get("name", "")
-                                user = str(p.get("username", "") or "").strip()
+                                raw_user = str(p.get("username", "") or "").strip()
                                 pid_val = p.get("pid", 0)
+                                cid_val = str(p.get("container_id") or "").strip() or None
+                                ws_val = str(p.get("workspace") or "").strip() or None
+                                uid_val = p.get("uid")
                                 confidence = "VERIFIED_AGENT"
-                                if not user or user in ("unknown", "system"):
+                                user = self._resolve_gpu_proc_username(
+                                    raw_user,
+                                    uid=uid_val,
+                                    container_id=cid_val,
+                                    workspace=ws_val,
+                                    fallback_label="",
+                                )
+                                if not user:
                                     try:
                                         import psutil
                                         if psutil and pid_val and psutil.pid_exists(pid_val):
-                                            user = psutil.Process(pid_val).username()
-                                            confidence = "VERIFIED_HOST_PID"
+                                            host_u = psutil.Process(pid_val).username()
+                                            user = self._resolve_gpu_proc_username(
+                                                host_u,
+                                                uid=uid_val,
+                                                container_id=cid_val,
+                                                workspace=ws_val,
+                                                fallback_label="",
+                                            )
+                                            if user:
+                                                confidence = "VERIFIED_HOST_PID"
                                     except Exception:
                                         user = ""
 
-                                if not user or user in ("unknown", "system"):
+                                if not user or is_numeric_or_raw_id(user):
                                     user = "unattributed"
                                     confidence = "UNATTRIBUTED_EXTERNAL"
                                 vram = p.get("vram_mb") or p.get("used_memory_mb") or p.get("vramMb") or 0
@@ -304,7 +372,13 @@ class NvmlAdapter:
                             "allocation_mode": "FULL_GPU_EXCLUSIVE",
                             "enforcement_state": "MONITOR_ONLY",
                             "active_processes": gpu_procs,
-                            "active_users": list(dict.fromkeys(p["username"] for p in gpu_procs if p.get("username") and p["username"] != "Chưa xác định")) or (["Chưa xác định (Workload ngoại vi)"] if gpu_procs else []),
+                            "active_users": list(dict.fromkeys(
+                                p["username"]
+                                for p in gpu_procs
+                                if p.get("username")
+                                and p["username"] not in {"Chưa xác định", "unattributed", "unknown"}
+                                and not is_numeric_or_raw_id(p["username"])
+                            )) or (["Chưa xác định (Workload ngoại vi)"] if gpu_procs else []),
                             "associated_jobs": [f"proc-{p['pid']}" for p in gpu_procs],
                             "live": True
                         })

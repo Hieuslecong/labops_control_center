@@ -16,7 +16,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
@@ -34,6 +34,7 @@ from app.services.assistant_v4.admin_action_catalog import (
     check_disambiguation,
     get_action_spec,
     redact_sensitive_payload,
+    redact_v5_secret_lane,
 )
 from app.services.assistant_v4.event_store import redact_payload, redact_text
 
@@ -45,6 +46,119 @@ if TYPE_CHECKING:
 
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def compute_evidence_freshness(observed_at: Optional[str], *, ttl_seconds: int = 120) -> str:
+    """Compute backend freshness from source observation timestamp; missing timestamp => UNKNOWN."""
+    if not isinstance(observed_at, str) or not observed_at.strip():
+        return "UNKNOWN"
+    try:
+        dt = datetime.fromisoformat(observed_at.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds()
+        if age < 0:
+            return "FRESH"
+        return "STALE" if age > ttl_seconds else "FRESH"
+    except Exception:
+        return "UNKNOWN"
+
+
+class ExecutionPermitV5(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    permit_id: str = Field(min_length=1, max_length=96)
+    unit_id: str = Field(min_length=1, max_length=96)
+    unit_kind: Literal["OPERATIONAL_READ", "MUTATION"]
+    allowed_tools: Tuple[str, ...] = Field(default_factory=tuple)
+    target_refs: Tuple[str, ...] = Field(default_factory=tuple)
+    canonical_digest: str = Field(min_length=8, max_length=128)
+    policy_revision: str = Field(default="v5.0", min_length=1, max_length=64)
+    requester_id: str = Field(min_length=1, max_length=128)
+    approver_id: str = Field(min_length=1, max_length=128)
+    expires_at: datetime
+    max_calls: int = Field(default=8, ge=1, le=32)
+
+
+class EvidenceDTOV5(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_id: str
+    source_type: Literal["LIVE_PROBE", "RELATIONAL_DB", "LOG", "KNOWLEDGE_BASE", "SYSTEM_EVENT", "PROPOSAL_CANDIDATE"]
+    source_id: str
+    entity_type: str
+    entity_id: str
+    observed_at: Optional[str] = None
+    retrieved_at: str
+    freshness: Literal["FRESH", "STALE", "MISSING", "OFFLINE", "UNKNOWN"] = "UNKNOWN"
+    status: str
+    authority: str = "RUNTIME_OBSERVATION"
+    version: Optional[str] = None
+    data: Dict[str, Any] = Field(default_factory=dict)
+    limitations: List[str] = Field(default_factory=list)
+    truncated: bool = False
+    next_cursor: Optional[str] = None
+
+
+class ModelSafeProposalDTO(BaseModel):
+    """Strict allowlist DTO returned to LLM tool context; forbids any OTP/confirmation_code/secret field (A13/C01)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    proposal_kind: Literal["CANDIDATE", "COMMITTED_PREVIEW"] = "CANDIDATE"
+    action_id: str
+    unit_kind: Literal["OPERATIONAL_READ", "MUTATION"] = "MUTATION"
+    target_type: str
+    target_id: str
+    confirmation_mode: Literal["CONVERSATIONAL", "DASHBOARD_STEP_UP"] = "CONVERSATIONAL"
+    requires_confirmation: bool = True
+    dashboard_required: bool = False
+    summary_vi: str = ""
+    warnings: List[str] = Field(default_factory=list)
+    safe_args_preview: Dict[str, Any] = Field(default_factory=dict)
+
+
+def to_model_safe_proposal_dict(
+    raw_prop: Dict[str, Any],
+    *,
+    proposal_kind: Literal["CANDIDATE", "COMMITTED_PREVIEW"] = "CANDIDATE",
+) -> Dict[str, Any]:
+    """Strip OTP, confirmation_code, action_id/tokens before passing proposal metadata to any LLM."""
+    aid = str(raw_prop.get("action_type") or raw_prop.get("action_id") or "").strip().lower()
+    spec = get_action_spec(aid)
+    args_src = raw_prop.get("canonical_args") or raw_prop.get("args") or {}
+    if isinstance(args_src, dict):
+        clean_args = redact_sensitive_payload({k: v for k, v in args_src.items() if k != "_meta"})
+    else:
+        clean_args = {}
+    cmode = str(raw_prop.get("confirmation_mode") or "").upper()
+    dash_req = bool(raw_prop.get("dashboard_required")) or cmode == "DASHBOARD_STEP_UP"
+    if cmode not in {"CONVERSATIONAL", "DASHBOARD_STEP_UP"}:
+        cmode = "DASHBOARD_STEP_UP" if dash_req else "CONVERSATIONAL"
+    return ModelSafeProposalDTO(
+        proposal_kind=proposal_kind,
+        action_id=aid or "unknown",
+        unit_kind="OPERATIONAL_READ" if str(raw_prop.get("unit_kind") or "").upper() == "OPERATIONAL_READ" else "MUTATION",
+        target_type=str(raw_prop.get("target_type") or (spec.target_type if spec else "SYSTEM")),
+        target_id=str(raw_prop.get("target_id") or "default"),
+        confirmation_mode=cmode,  # type: ignore[arg-type]
+        requires_confirmation=True,
+        dashboard_required=dash_req,
+        summary_vi=redact_v5_secret_lane(str(raw_prop.get("summary_vi") or (spec.title_vi if spec else ""))),
+        warnings=[redact_v5_secret_lane(str(w)) for w in (raw_prop.get("warnings") or []) if w],
+        safe_args_preview=clean_args,
+    ).model_dump()
+
+
+PLANNING_SAFE_TOOLS = frozenset(
+    {
+        "search_runbooks",
+        "get_runbook_version",
+        "search_faq",
+        "list_my_tasks",
+        "clarify_admin_action",
+    }
+)
 
 
 # ---------------- Strict Pydantic Input Models ----------------
@@ -199,6 +313,9 @@ class SecureToolExecutor:
         proposal_service: Optional[Any] = None,
         service_context: Optional[Dict[str, Any]] = None,
         log_paths: Optional[Dict[str, str]] = None,
+        kb_service: Optional[Any] = None,
+        strict_read_gate: bool = False,
+        candidate_only_mode: bool = False,
     ):
         self.data_dir = os.path.abspath(data_dir)
         self.db = db_manager
@@ -215,6 +332,9 @@ class SecureToolExecutor:
         self.identity_reloader = identity_reloader
         self.task_service = task_service
         self.proposal_service = proposal_service
+        self.kb_service = kb_service
+        self.strict_read_gate = bool(strict_read_gate)
+        self.candidate_only_mode = bool(candidate_only_mode)
         self.service_context: Dict[str, Any] = dict(service_context or {})
         self._call_ctx = threading.local()
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
@@ -308,6 +428,55 @@ class SecureToolExecutor:
             )
         return out
 
+    def _get_kb_service(self) -> Any:
+        if self.kb_service is None:
+            from app.services.assistant_v4.skills_and_connectors import KnowledgeBaseService
+
+            self.kb_service = KnowledgeBaseService(self.db)
+        return self.kb_service
+
+    def get_derived_capability_view(self, principal: ZaloPrincipal, *, config: Optional[Any] = None) -> List[Dict[str, Any]]:
+        """Derived capability view generated dynamically from live registry, RBAC, flags & readiness (SYS-01)."""
+        strict_reads = bool(getattr(config, "v5_strict_read_gate", self.strict_read_gate))
+        write_ok = bool(getattr(config, "write_actions", True)) if config is not None else True
+        ownership = (
+            config.enforce_v5_ownership_policy()
+            if config is not None and hasattr(config, "enforce_v5_ownership_policy")
+            else "LEGACY_ACTIVE"
+        )
+        caps: List[Dict[str, Any]] = []
+        for name, spec in self._specs.items():
+            if name in self.FORBIDDEN_CAPABILITIES:
+                continue
+            is_proposal = name.startswith("propose_")
+            is_planning = name in PLANNING_SAFE_TOOLS
+            allowed = principal.is_authorized and (not spec.admin_only or principal.is_admin)
+            if ownership in {"EMERGENCY_DISABLED", "ROLLBACK_RESTRICTED", "MIGRATION_IN_PROGRESS"} and not is_planning:
+                avail = "DISABLED"
+                reason = f"OWNERSHIP_RESTRICTED:{ownership}"
+            elif not allowed:
+                avail = "FORBIDDEN"
+                reason = "ROLE_NOT_ALLOWED"
+            elif is_proposal and name != "propose_watch_rule" and not write_ok:
+                avail = "DISABLED"
+                reason = "WRITE_ACTIONS_OFF"
+            else:
+                avail = "AVAILABLE"
+                reason = "OK"
+            eff_class = "PLANNING" if is_planning else ("CANDIDATE_PROPOSAL" if is_proposal else "OPERATIONAL_READ")
+            caps.append(
+                {
+                    "capability_id": name,
+                    "operation": spec.operation,
+                    "class": eff_class,
+                    "requires_admin_approval": (not is_planning) and (strict_reads or is_proposal),
+                    "availability": avail,
+                    "reason": reason,
+                    "schema_version": "v5.0",
+                }
+            )
+        return caps
+
     def _wrap_evidence(
         self,
         *,
@@ -318,15 +487,41 @@ class SecureToolExecutor:
         data: Any = None,
         error_code: Optional[str] = None,
         evidence_ref: Optional[str] = None,
+        source_type: str = "LIVE_PROBE",
+        entity_type: str = "SYSTEM",
+        entity_id: str = "",
+        authority: str = "RUNTIME_OBSERVATION",
+        version: Optional[str] = None,
+        limitations: Optional[List[str]] = None,
+        truncated: bool = False,
+        require_explicit_timestamp: bool = False,
     ) -> Dict[str, Any]:
+        ev_id = evidence_ref or f"evd-{uuid.uuid4().hex[:8]}"
+        ret_at = _utcnow_iso()
+        if require_explicit_timestamp and not observed_at:
+            eff_freshness = "UNKNOWN"
+            eff_obs = None
+        else:
+            eff_obs = observed_at or ret_at
+            eff_freshness = freshness
         return {
+            "evidence_id": ev_id,
+            "source_type": source_type,
             "status": status,
-            "observed_at": observed_at or _utcnow_iso(),
-            "freshness": freshness,
+            "observed_at": eff_obs,
+            "retrieved_at": ret_at,
+            "freshness": eff_freshness,
             "source_id": source_id,
-            "data": redact_payload(data) if data is not None else {},
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "authority": authority,
+            "version": version,
+            "data": redact_sensitive_payload(redact_payload(data)) if data is not None else {},
+            "limitations": [redact_v5_secret_lane(str(x)) for x in (limitations or [])],
+            "truncated": bool(truncated),
+            "next_cursor": None,
             "error_code": error_code,
-            "evidence_ref": evidence_ref or f"evd-{uuid.uuid4().hex[:8]}",
+            "evidence_ref": ev_id,
         }
 
     def _write_audit(self, *, corr_id: str, principal: ZaloPrincipal, source: str, question: str, tool_name: str, args: Any, allowed: bool, status: str, dur_ms: int, summary: str) -> None:
@@ -355,6 +550,32 @@ class SecureToolExecutor:
         except Exception:
             pass
 
+    @staticmethod
+    def _validate_read_permit(
+        permit: Optional[ExecutionPermitV5],
+        *,
+        tool_name: str,
+        validated_args: BaseModel,
+        principal: ZaloPrincipal,
+    ) -> Optional[str]:
+        if permit is None:
+            return "READ_APPROVAL_REQUIRED"
+        if permit.unit_kind != "OPERATIONAL_READ":
+            return "PERMIT_CLASS_MISMATCH"
+        now = datetime.now(timezone.utc)
+        exp = permit.expires_at if permit.expires_at.tzinfo else permit.expires_at.replace(tzinfo=timezone.utc)
+        if now > exp:
+            return "PERMIT_EXPIRED"
+        if permit.allowed_tools and tool_name not in permit.allowed_tools:
+            return "PERMIT_TOOL_OUT_OF_SCOPE"
+        if permit.target_refs and "*" not in permit.target_refs:
+            arg_d = validated_args.model_dump()
+            for k in ("target_id", "username", "host_id", "container_id"):
+                val = str(arg_d.get(k) or "").strip().lstrip("@")
+                if val and val not in permit.target_refs:
+                    return "PERMIT_TARGET_OUT_OF_SCOPE"
+        return None
+
     def execute_tool(
         self,
         tool_name: str,
@@ -366,9 +587,15 @@ class SecureToolExecutor:
         source: str = "zalo",
         question: str = "",
         chat_id: str = "",
+        execution_permit: Optional[ExecutionPermitV5] = None,
+        deadline_monotonic: Optional[float] = None,
+        candidate_only_mode: Optional[bool] = None,
+        strict_read_gate: Optional[bool] = None,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         corr = correlation_id or f"corr-{uuid.uuid4().hex[:8]}"
+        eff_candidate_only = self.candidate_only_mode if candidate_only_mode is None else bool(candidate_only_mode)
+        eff_strict_reads = self.strict_read_gate if strict_read_gate is None else bool(strict_read_gate)
 
         # Reload verified principal identity (never trust model-supplied identity)
         eff_principal = self.identity_reloader(principal) if self.identity_reloader else principal
@@ -400,14 +627,84 @@ class SecureToolExecutor:
             self._write_audit(corr_id=corr, principal=eff_principal, source=source, question=question, tool_name=tool_name, args=raw_args, allowed=True, status="INVALID_ARGS", dur_ms=0, summary="Schema validation failed")
             return res
 
+        # Pre-approval Retrieval Boundary (ADM-01 / F15 / F18):
+        # Planning tools (KB, own task list, clarify) and pure candidate proposers don't need read permit;
+        # ALL operational reads require verified OPERATIONAL_READ permit when strict_read_gate or explicit permit is checked!
+        is_planning_or_candidate = (tool_name in PLANNING_SAFE_TOOLS) or tool_name.startswith("propose_")
+        if not is_planning_or_candidate and (eff_strict_reads or execution_permit is not None):
+            permit_err = self._validate_read_permit(
+                execution_permit,
+                tool_name=tool_name,
+                validated_args=validated_args,
+                principal=eff_principal,
+            )
+            if permit_err is not None:
+                vargs = redact_sensitive_payload(validated_args.model_dump())
+                res = self._wrap_evidence(
+                    status=("APPROVAL_REQUIRED_CANDIDATE" if (permit_err == "READ_APPROVAL_REQUIRED" and eff_candidate_only) else ("APPROVAL_REQUIRED" if permit_err == "READ_APPROVAL_REQUIRED" else "DENIED")),
+                    source_id="approval_gate",
+                    error_code=permit_err,
+                    data={
+                        "tool": tool_name,
+                        "requires_admin_confirmation": True,
+                        "note": "Công cụ đọc này cần Admin xác nhận trước; không gọi lại trong lượt này.",
+                    },
+                )
+                if permit_err == "READ_APPROVAL_REQUIRED" and eff_candidate_only:
+                    inferred_target = str(
+                        vargs.get("username")
+                        or vargs.get("target_id")
+                        or vargs.get("host_id")
+                        or vargs.get("container_id")
+                        or ("all" if eff_principal.is_admin else eff_principal.username)
+                    ).strip().lstrip("@")
+                    inferred_ttype = (
+                        "MEMBER"
+                        if (vargs.get("username") or "member" in tool_name or tool_name == "get_group_usage")
+                        else ("HOST" if vargs.get("host_id") or "node" in tool_name or "storage" in tool_name else "SYSTEM")
+                    )
+                    res["_candidate"] = {
+                        "candidate_id": f"cand-{uuid.uuid4().hex[:10]}",
+                        "unit_kind": "OPERATIONAL_READ",
+                        "action_id": "read_metrics",
+                        "tool_name": tool_name,
+                        "target_type": inferred_ttype,
+                        "target_id": inferred_target or "all",
+                        "args": vargs,
+                    }
+                self._write_audit(
+                    corr_id=corr,
+                    principal=eff_principal,
+                    source=source,
+                    question=question,
+                    tool_name=tool_name,
+                    args=vargs,
+                    allowed=False,
+                    status=permit_err,
+                    dur_ms=0,
+                    summary=f"Blocked by pre-approval read boundary ({permit_err})",
+                )
+                return res
+
+        eff_timeout = spec.timeout_s
+        if deadline_monotonic is not None:
+            rem = deadline_monotonic - time.monotonic()
+            if rem <= 0.05:
+                res = self._wrap_evidence(status="ERROR", source_id=tool_name, error_code="TOOL_DEADLINE_EXCEEDED")
+                self._write_audit(corr_id=corr, principal=eff_principal, source=source, question=question, tool_name=tool_name, args=validated_args.model_dump(), allowed=True, status="TIMEOUT", dur_ms=0, summary="Deadline expired before dispatch")
+                return res
+            eff_timeout = min(spec.timeout_s, rem)
+
         pool = ThreadPoolExecutor(max_workers=1)
         try:
             def _run_tool_in_worker() -> Dict[str, Any]:
                 self._call_ctx.chat_id = chat_id or source
+                self._call_ctx.candidate_only_mode = eff_candidate_only
+                self._call_ctx.strict_read_gate = eff_strict_reads
                 return spec.handler(validated_args, eff_principal)
 
             fut = pool.submit(_run_tool_in_worker)
-            res = fut.result(timeout=spec.timeout_s)
+            res = fut.result(timeout=eff_timeout)
             status = str(res.get("status") or "OK")
         except PermissionError as exc:
             res = self._wrap_evidence(status="DENIED", source_id=tool_name, error_code="PERMISSION_DENIED", data={"detail": str(exc)[:200]})
@@ -437,6 +734,66 @@ class SecureToolExecutor:
         )
         return res
 
+    def execute_approved_read_bundle(
+        self,
+        *,
+        permit: ExecutionPermitV5,
+        steps: List[Dict[str, Any]],
+        principal: ZaloPrincipal,
+        correlation_id: str = "",
+        source: str = "zalo",
+        question: str = "",
+        chat_id: str = "",
+        deadline_monotonic: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Execute a bounded fixed OPERATIONAL_READ bundle in parallel under a single verified Admin permit (A03)."""
+        if permit.unit_kind != "OPERATIONAL_READ":
+            return {"status": "DENIED", "error_code": "PERMIT_CLASS_MISMATCH", "results": []}
+        if len(steps) > permit.max_calls:
+            return {"status": "DENIED", "error_code": "READ_BUNDLE_LIMIT_EXCEEDED", "results": []}
+
+        t_end = deadline_monotonic or (time.monotonic() + 30.0)
+        results: List[Dict[str, Any]] = []
+        max_w = min(4, max(1, len(steps)))
+        pool = ThreadPoolExecutor(max_workers=max_w)
+        try:
+            futs = []
+            for idx, st in enumerate(steps):
+                tname = str(st.get("tool") or "")
+                targs = dict(st.get("args") or {})
+                sid = str(st.get("step_id") or f"r{idx+1}")
+                fut = pool.submit(
+                    self.execute_tool,
+                    tname,
+                    targs,
+                    principal,
+                    correlation_id=correlation_id or permit.unit_id,
+                    source=source,
+                    question=question,
+                    chat_id=chat_id,
+                    execution_permit=permit,
+                    deadline_monotonic=t_end,
+                )
+                futs.append((sid, tname, fut))
+
+            for sid, tname, fut in futs:
+                rem = max(0.5, t_end - time.monotonic())
+                try:
+                    out = fut.result(timeout=rem)
+                except FuturesTimeoutError:
+                    out = self._wrap_evidence(status="ERROR", source_id=tname, error_code="BUNDLE_TIMEOUT", freshness="UNKNOWN")
+                results.append({"step_id": sid, "tool": tname, "evidence": out})
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        return {
+            "status": "OK",
+            "unit_id": permit.unit_id,
+            "permit_id": permit.permit_id,
+            "steps_executed": len(results),
+            "results": results,
+        }
+
     # ---------------- Individual Handlers ----------------
 
     def _t_get_node_status(self, args: _HostArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
@@ -445,8 +802,19 @@ class SecureToolExecutor:
         if args.host_id:
             hid = args.host_id.strip().lower()
             hosts = [h for h in hosts if str(h.get("host_id") or "").lower() == hid or str(h.get("hostname") or "").lower() == hid]
-        fresh = hosts[0].get("freshness_status", "UNKNOWN") if hosts else "UNKNOWN"
-        return self._wrap_evidence(status="OK", source_id="telemetry_collector", observed_at=snap.get("collected_at"), freshness=str(fresh), data={"overall_health": snap.get("overall_health"), "hosts": hosts})
+        obs_at = snap.get("collected_at")
+        fresh = hosts[0].get("freshness_status") if hosts else compute_evidence_freshness(obs_at)
+        return self._wrap_evidence(
+            status="OK",
+            source_id="telemetry_collector",
+            source_type="LIVE_PROBE",
+            entity_type="HOST",
+            entity_id=args.host_id or "cluster",
+            observed_at=obs_at,
+            freshness=str(fresh or "UNKNOWN"),
+            require_explicit_timestamp=True,
+            data={"overall_health": snap.get("overall_health"), "hosts": hosts},
+        )
 
     def _t_get_gpu_metrics(self, args: _HostArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
         snap = self.telemetry.collect_snapshot()
@@ -543,9 +911,12 @@ class SecureToolExecutor:
 
     def _t_get_gpu_allocations(self, args: _EmptyArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
         try:
-            from app.services.labops_service import service as core_svc
+            lsvc = self._get_runtime_services().get("labops_service")
+            if lsvc is None:
+                from app.services.labops_service import service as core_svc
 
-            groups = core_svc.get_gpu_allocations_by_device()
+                lsvc = core_svc
+            groups = lsvc.get_gpu_allocations_by_device()
         except Exception:
             groups = []
         if not principal.is_admin:
@@ -806,36 +1177,38 @@ class SecureToolExecutor:
         return self._wrap_evidence(status="OK", source_id="repository_guard", data={"repositories": reqs[:20]})
 
     def _t_search_kb(self, args: _QueryArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
-        q_terms = [w for w in args.query.lower().split() if w]
-        with self.db.session_scope() as session:
-            docs = session.execute(select(V4KnowledgeDocumentRecord).where(V4KnowledgeDocumentRecord.status == "ACTIVE")).scalars().all()
-            scored = []
-            for d in docs:
-                if d.scope == "admin" and not principal.is_admin:
-                    continue
-                if d.scope not in {"shared", "admin"} and d.owner_id != principal.username and not principal.is_admin:
-                    continue
-                hay = f"{d.title}\n{d.content_markdown}\n{' '.join(d.tags_json or [])}".lower()
-                score = sum(1 for t in q_terms if t in hay)
-                if score > 0:
-                    scored.append((score, d))
-            scored.sort(key=lambda x: x[0], reverse=True)
-            return self._wrap_evidence(
-                status="OK",
-                source_id="knowledge_base",
-                data={"documents": [{"doc_id": d.doc_id, "title": d.title, "version": d.version, "snippet": d.content_markdown[:500]} for _, d in scored[:5]]},
-            )
+        kb = self._get_kb_service()
+        res = kb.search_chunks(args.query, principal, limit=5)
+        docs = res.get("results") or []
+        return self._wrap_evidence(
+            status="OK",
+            source_id="knowledge_base",
+            source_type="KNOWLEDGE_BASE",
+            entity_type="KB_DOCUMENT",
+            entity_id=docs[0]["doc_id"] if docs else "",
+            authority="REVIEWED_KNOWLEDGE",
+            observed_at=docs[0].get("updated_at") if docs else None,
+            version=str(docs[0].get("version")) if docs else None,
+            truncated=res.get("next_cursor") is not None,
+            data={"documents": docs, "next_cursor": res.get("next_cursor")},
+        )
 
     def _t_get_kb_doc(self, args: _IdArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
-        with self.db.session_scope() as session:
-            d = session.get(V4KnowledgeDocumentRecord, args.target_id)
-            if d is None or d.status != "ACTIVE":
-                return self._wrap_evidence(status="ERROR", source_id="knowledge_base", error_code="DOC_NOT_FOUND")
-            if d.scope == "admin" and not principal.is_admin:
-                raise PermissionError("Tài liệu nội bộ chỉ dành cho Admin.")
-            if d.scope not in {"shared", "admin"} and d.owner_id != principal.username and not principal.is_admin:
-                raise PermissionError("Bạn không có quyền truy cập tài liệu cá nhân của người khác.")
-            return self._wrap_evidence(status="OK", source_id="knowledge_base", data={"doc_id": d.doc_id, "title": d.title, "version": d.version, "content": d.content_markdown})
+        kb = self._get_kb_service()
+        doc = kb.get_document(args.target_id, principal)
+        if doc is None:
+            return self._wrap_evidence(status="ERROR", source_id="knowledge_base", source_type="KNOWLEDGE_BASE", error_code="DOC_NOT_FOUND")
+        return self._wrap_evidence(
+            status="OK",
+            source_id="knowledge_base",
+            source_type="KNOWLEDGE_BASE",
+            entity_type="KB_DOCUMENT",
+            entity_id=doc["doc_id"],
+            authority="REVIEWED_KNOWLEDGE",
+            observed_at=doc.get("updated_at"),
+            version=str(doc.get("version")),
+            data=doc,
+        )
 
     def _t_list_my_tasks(self, args: _EmptyArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
         if self.task_service is None:
@@ -844,6 +1217,27 @@ class SecureToolExecutor:
         return self._wrap_evidence(status="OK", source_id="task_service", data={"tasks": items})
 
     def _t_propose_watch(self, args: _WatchProposalArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
+        if bool(getattr(self._call_ctx, "candidate_only_mode", self.candidate_only_mode)):
+            d = args.model_dump()
+            cand = {
+                "candidate_id": f"cand-{uuid.uuid4().hex[:10]}",
+                "unit_kind": "MUTATION",
+                "action_id": "create_watch",
+                "target_type": "SYSTEM",
+                "target_id": args.target_id,
+                "args": d,
+                "reason": f"Tạo quy tắc theo dõi {args.metric} {args.comparator} {args.threshold}",
+            }
+            out = self._wrap_evidence(
+                status="CANDIDATE_READY",
+                source_id="candidate_planner",
+                data=to_model_safe_proposal_dict(
+                    {"action_id": "create_watch", "target_type": "SYSTEM", "target_id": args.target_id, "args": d, "summary_vi": cand["reason"]},
+                    proposal_kind="CANDIDATE",
+                ),
+            )
+            out["_candidate"] = cand
+            return out
         return self._wrap_evidence(
             status="PROPOSAL_CREATED",
             source_id="task_service",
@@ -864,7 +1258,64 @@ class SecureToolExecutor:
             data={"proposal_type": "cancel_task", "task_id": args.target_id, "requires_confirmation": True, "confirm_hint": f"Dùng `/cancel {args.target_id}` để hủy task."},
         )
 
+    def _build_candidate_proposal(
+        self,
+        *,
+        action_id: str,
+        target_type: str,
+        target_id: str,
+        args_dict: Dict[str, Any],
+        reason: str,
+    ) -> Dict[str, Any]:
+        from app.services.assistant_v4.admin_action_catalog import evaluate_dynamic_risk, get_base_confirmation_mode
+
+        spec = get_action_spec(action_id)
+        base_tier = spec.risk_tier if spec else "R4"
+        dyn = evaluate_dynamic_risk(
+            action_id=action_id,
+            target_snapshot=args_dict.get("_snapshot") if isinstance(args_dict.get("_snapshot"), dict) else None,
+            args=args_dict,
+            base_risk_tier=base_tier,
+            base_confirmation_mode=get_base_confirmation_mode(action_id, base_tier),
+        )
+        cmode = dyn["effective_confirmation_mode"]
+        cand = {
+            "candidate_id": f"cand-{uuid.uuid4().hex[:10]}",
+            "unit_kind": "MUTATION",
+            "action_id": action_id,
+            "target_type": target_type,
+            "target_id": target_id,
+            "args": redact_sensitive_payload({k: v for k, v in args_dict.items() if k != "_snapshot"}),
+            "reason": reason,
+            "confirmation_mode": cmode,
+            "dynamic_risk": dyn,
+        }
+        safe_dto = to_model_safe_proposal_dict(
+            {
+                "action_id": action_id,
+                "target_type": target_type,
+                "target_id": target_id,
+                "args": cand["args"],
+                "confirmation_mode": cmode,
+                "dashboard_required": cmode == "DASHBOARD_STEP_UP",
+                "summary_vi": spec.title_vi if spec else action_id,
+                "warnings": dyn.get("warnings") or [],
+            },
+            proposal_kind="CANDIDATE",
+        )
+        out = self._wrap_evidence(status="CANDIDATE_READY", source_id="candidate_planner", data=safe_dto)
+        out["_candidate"] = cand
+        return out
+
     def _t_propose_r2(self, action_type: str, target_type: str, args: _ActionReasonArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
+        if bool(getattr(self._call_ctx, "candidate_only_mode", self.candidate_only_mode)):
+            return self._build_candidate_proposal(
+                action_id=action_type,
+                target_type=target_type,
+                target_id=args.target_id,
+                args_dict={"target_id": args.target_id, "reason": args.reason},
+                reason=args.reason,
+            )
         if self.proposal_service is None:
             return self._wrap_evidence(status="ERROR", source_id="approval_service", error_code="APPROVAL_SERVICE_UNAVAILABLE")
         prop = self.proposal_service.propose_action(
@@ -878,9 +1329,17 @@ class SecureToolExecutor:
             canonical_args={"target_id": args.target_id, "reason": args.reason},
             reason=args.reason,
         )
-        return self._wrap_evidence(status="PROPOSAL_CREATED", source_id="approval_service", data=prop)
+        return self._wrap_evidence(status="PROPOSAL_CREATED", source_id="approval_service", data=to_model_safe_proposal_dict(prop, proposal_kind="COMMITTED_PREVIEW"))
 
     def _t_propose_r3(self, action_type: str, target_type: str, args: _ActionReasonArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
+        if bool(getattr(self._call_ctx, "candidate_only_mode", self.candidate_only_mode)):
+            return self._build_candidate_proposal(
+                action_id=action_type,
+                target_type=target_type,
+                target_id=args.target_id,
+                args_dict={"target_id": args.target_id, "reason": args.reason},
+                reason=args.reason,
+            )
         if self.proposal_service is None:
             return self._wrap_evidence(status="ERROR", source_id="approval_service", error_code="APPROVAL_SERVICE_UNAVAILABLE")
         origin_chat = str(getattr(self._call_ctx, "chat_id", "") or principal.zalo_user_id or "dashboard")
@@ -899,7 +1358,7 @@ class SecureToolExecutor:
             reason=args.reason,
         )
         ev_status = "DASHBOARD_STEP_UP_REQUIRED" if prop.get("dashboard_required") else "PROPOSAL_CREATED"
-        return self._wrap_evidence(status=ev_status, source_id="approval_service", data=prop)
+        return self._wrap_evidence(status=ev_status, source_id="approval_service", data=to_model_safe_proposal_dict(prop, proposal_kind="COMMITTED_PREVIEW"))
 
     def _get_runtime_services(self) -> Dict[str, Any]:
         ctx = dict(self.service_context or {})
@@ -997,8 +1456,6 @@ class SecureToolExecutor:
 
     def _make_catalog_proposal_handler(self, action_id: str) -> Callable[[BaseModel, ZaloPrincipal], Dict[str, Any]]:
         def _handler(validated_args: BaseModel, principal: ZaloPrincipal) -> Dict[str, Any]:
-            if self.proposal_service is None:
-                return self._wrap_evidence(status="ERROR", source_id="approval_service", error_code="APPROVAL_SERVICE_UNAVAILABLE")
             spec = get_action_spec(action_id)
             if spec is None:
                 return self._wrap_evidence(status="ERROR", source_id="catalog", error_code="UNKNOWN_ACTION")
@@ -1020,6 +1477,18 @@ class SecureToolExecutor:
                 if disamb is not None:
                     return self._wrap_evidence(status="CLARIFYING", source_id="disambiguation_gate", data=disamb)
 
+            if bool(getattr(self._call_ctx, "candidate_only_mode", self.candidate_only_mode)):
+                return self._build_candidate_proposal(
+                    action_id=action_id,
+                    target_type=spec.target_type,
+                    target_id=target_id,
+                    args_dict=args_dict,
+                    reason=reason,
+                )
+
+            if self.proposal_service is None:
+                return self._wrap_evidence(status="ERROR", source_id="approval_service", error_code="APPROVAL_SERVICE_UNAVAILABLE")
+
             origin_chat = str(getattr(self._call_ctx, "chat_id", "") or principal.zalo_user_id or "dashboard")
             confirm_chat = principal.zalo_user_id or origin_chat
             prop = self.proposal_service.propose_action(
@@ -1036,6 +1505,6 @@ class SecureToolExecutor:
                 reason=reason,
             )
             ev_status = "DASHBOARD_STEP_UP_REQUIRED" if prop.get("dashboard_required") else "PROPOSAL_CREATED"
-            return self._wrap_evidence(status=ev_status, source_id="approval_service", data=prop)
+            return self._wrap_evidence(status=ev_status, source_id="approval_service", data=to_model_safe_proposal_dict(prop, proposal_kind="COMMITTED_PREVIEW"))
 
         return _handler

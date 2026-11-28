@@ -51,7 +51,7 @@ def test_alembic_0005_upgrade_downgrade_and_reupgrade(tmp_path: Path):
     cfg.set_main_option("sqlalchemy.url", db_url)
 
     res = upgrade_database_schema(db_url)
-    assert res["current_revision"] == "0005_labops_personal_ai_v4"
+    assert res["current_revision"] == "0006_labops_personal_ai_v5"
 
     db = DatabaseManager(str(tmp_path), database_url=db_url)
     tables = set(inspect(db.engine).get_table_names())

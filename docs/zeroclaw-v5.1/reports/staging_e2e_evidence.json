@@ -1,0 +1,121 @@
+{
+  "generated_at": "2026-11-28T05:21:35.837940+00:00",
+  "zeroclaw_binary": "/tmp/zeroclaw-v0.9.0-stage/zeroclaw",
+  "router_base_url": "http://127.0.0.1:20128/v1",
+  "model_alias": "model_free",
+  "paid_fallback": false,
+  "host_option1_systemd": {
+    "status": "BLOCKED",
+    "reason": "SUDO_PASSWORD_REQUIRED",
+    "user_labops_ai_exists": false,
+    "opt_binary_exists": false,
+    "etc_config_exists": false,
+    "run_socket_exists": false,
+    "remediation": "sudo bash backend/scripts/install_zeroclaw_staging_systemd.sh && sudo bash backend/scripts/verify_zeroclaw_systemd_isolation.sh"
+  },
+  "checks": {
+    "live_9router": {
+      "status": "PASS",
+      "health": {
+        "status": "ONLINE",
+        "base_url": "http://127.0.0.1:20128/v1",
+        "model": "model_free",
+        "model_available": true,
+        "available_models_count": 25
+      },
+      "tool_call_emitted": true,
+      "tool_call_names": [
+        "get_gpu_metrics"
+      ],
+      "tool_call_latency_ms": 9665,
+      "consent_structured_decision": "APPROVE_EXACT",
+      "multi_turn_retained": true,
+      "free_model_served": "deepseek-v4.1-flash-free",
+      "paid_fallback_blocked": true
+    },
+    "acp_real_lifecycle": {
+      "status": "PASS",
+      "init_agent": {
+        "name": "zeroclaw-acp",
+        "title": "ZeroClaw ACP",
+        "version": "0.9.0"
+      },
+      "probe_state": "READY_READ_DRAFT",
+      "turn1_tools": [
+        "get_gpu_metrics",
+        "get_gpu_processes",
+        "get_node_status"
+      ],
+      "turn2_tools": [
+        "get_node_status",
+        "get_gpu_metrics",
+        "get_gpu_processes",
+        "get_node_status"
+      ],
+      "stream_update_types": [
+        "agent_message_chunk",
+        "agent_thought_chunk",
+        "tool_call",
+        "tool_call_update"
+      ],
+      "cancel_issued": true,
+      "timeout_handled": true,
+      "pid_before_restart": 2525054,
+      "pid_after_restart": 2525607,
+      "restart_agent": {
+        "name": "zeroclaw-acp",
+        "title": "ZeroClaw ACP",
+        "version": "0.9.0"
+      },
+      "concurrent_serialized_count": 2
+    },
+    "mcp_wire_and_groups": {
+      "status": "PASS",
+      "total_tools_exposed": 38,
+      "representative_group_statuses": {
+        "get_node_status": "OK",
+        "get_gpu_metrics": "OK",
+        "get_resource_metrics": "OK",
+        "get_storage_usage": "OK",
+        "search_members": "OK",
+        "list_workspaces": "OK",
+        "list_jobs": "OK",
+        "list_access_requests": "OK",
+        "list_pending_repositories": "OK",
+        "list_incidents": "OK",
+        "list_tasks": "OK",
+        "search_knowledge": "OK",
+        "get_system_topology": "OK",
+        "get_capabilities": "OK",
+        "validate_action_candidate": "OK"
+      },
+      "mid_run_revocation_error": "MCP_RUN_REVOKED"
+    },
+    "staged_modes_and_approval": {
+      "status": "PASS",
+      "stage3_shadow": {
+        "mode": "shadow",
+        "status": "PREVIEW_ONLY",
+        "suppress_outbound": true,
+        "pending_db_count": 0
+      },
+      "stage4_read_only": {
+        "mode": "read_only",
+        "proposal_id": null,
+        "pending_db_count": 0
+      },
+      "stage5_proposal_only": {
+        "mode": "proposal_only",
+        "proposal_id": "plan51-b2b51fab3b1e",
+        "writes_before_confirm": 0,
+        "plan_status": "PENDING_CONFIRMATION"
+      },
+      "stage6_single_click_exec": {
+        "exec_status": "EXECUTED",
+        "outcome_verified": true,
+        "tungtt_quota_after_gb": 150,
+        "unauthorized_writes": 0
+      }
+    }
+  }
+}

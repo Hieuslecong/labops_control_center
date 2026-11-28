@@ -17,14 +17,17 @@ import glob
 import hashlib
 import logging
 import os
+import re
 import subprocess
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+
+from app.adapters.process_monitor_adapter import is_numeric_or_raw_id
 
 from app.db.atomic_json import PersistenceCorruptionError, atomic_write_json, safe_load_json
 from app.db.models import DailyReportSnapshotRecord, ReportRunRecord
@@ -153,12 +156,46 @@ class ReportGenerator:
                 logger.debug("Lỗi đọc git activity: %s", exc)
         return commits
 
-    def _get_active_jobs_summary(self) -> Dict[str, Any]:
+    @staticmethod
+    def _read_pid_container_id(pid: int) -> Optional[str]:
+        """Safely inspect /proc/<pid>/cgroup to extract container ID if inside Docker/Incus."""
+        try:
+            with open(f"/proc/{pid}/cgroup", "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if "docker-" in line and ".scope" in line:
+                        m = re.search(r"docker-([a-f0-9]{12})[a-f0-9]*\.scope", line)
+                        if m:
+                            return m.group(1)
+                    elif "/docker/" in line:
+                        parts = line.strip().split("/docker/")
+                        if len(parts) > 1 and parts[1]:
+                            return parts[1][:12]
+                    elif "lxc.payload." in line:
+                        m = re.search(r"lxc\.payload\.([^/]+)", line)
+                        if m:
+                            return m.group(1)
+        except Exception:
+            pass
+        return None
+
+    def _get_active_jobs_summary(
+        self,
+        *,
+        identity_resolver: Optional[Callable[..., Optional[str]]] = None,
+    ) -> Dict[str, Any]:
         """
         Lấy danh sách các tác vụ tính toán thực tế của người dùng (User Workloads).
-        Tự động lọc bỏ các tiến trình hệ thống, daemon nền, watch/shell loops
-        và gom nhóm các worker PyTorch/DataLoader để dễ theo dõi.
+        Tự động lọc bỏ các tiến trình hệ thống, daemon nền, watch/shell loops,
+        ánh xạ UID container về username LabOps hợp lệ và gom nhóm worker PyTorch/DataLoader.
         """
+        if identity_resolver is None:
+            try:
+                from app.services import labops_service as core_mod
+
+                identity_resolver = getattr(core_mod.service, "resolve_process_owner", None)
+            except Exception:
+                identity_resolver = None
+
         gpu_pids: Dict[int, int] = {}
         try:
             res = subprocess.run(
@@ -191,11 +228,32 @@ class ReportGenerator:
             try:
                 info = p.info
                 pid = info["pid"]
-                user = info["username"] or "unknown"
+                raw_user = str(info["username"] or "").strip()
                 uid = info["uids"].real if info.get("uids") else 0
 
-                if uid < 1000 or user in SYSTEM_USERS:
+                if uid < 1000 or raw_user in SYSTEM_USERS:
                     continue
+
+                resolved_user: Optional[str] = None
+                if identity_resolver is not None:
+                    try:
+                        cid = self._read_pid_container_id(pid)
+                        cand = identity_resolver(
+                            uid=uid,
+                            fallback_user=raw_user or None,
+                            container_id=cid,
+                        )
+                        if cand and not is_numeric_or_raw_id(cand):
+                            resolved_user = str(cand).strip()
+                    except Exception:
+                        resolved_user = None
+
+                if resolved_user:
+                    user = resolved_user
+                elif raw_user and not is_numeric_or_raw_id(raw_user) and raw_user.lower() not in {"unknown", "unattributed"}:
+                    user = raw_user
+                else:
+                    user = "unknown"
 
                 cmdline = info["cmdline"] or []
                 if not cmdline:
@@ -243,7 +301,8 @@ class ReportGenerator:
         for (user, script), item in raw_jobs.items():
             vram_str = f"{item['vram_mb']:,} MiB VRAM (GPU A30)" if item["is_gpu"] else "CPU Compute"
             count_str = f" ({item['count']} tiến trình)" if item["count"] > 1 else ""
-            display_title = f"{user} • {script}{count_str}"
+            display_user = "Chưa ánh xạ" if user == "unknown" else user
+            display_title = f"{display_user} • {script}{count_str}"
             jobs.append({
                 "pid": item["root_pid"],
                 "name": display_title,
@@ -256,7 +315,7 @@ class ReportGenerator:
             })
 
         # Sắp xếp ưu tiên GPU lên đầu
-        jobs.sort(key=lambda x: (not x["is_gpu"], x["user"]))
+        jobs.sort(key=lambda x: (not x["is_gpu"], x["user"] == "unknown", x["user"]))
 
         return {
             "running_count": len(jobs),

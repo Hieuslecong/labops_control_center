@@ -45,7 +45,7 @@ def build_admin_parity_release_announcement() -> str:
         "4️⃣ WireGuard VPN (3): cấp mới, bật/tạm tắt, thu hồi vĩnh viễn thiết bị.\n"
         "5️⃣ GPU, Jobs & Processes (5): cấp GPU, giải phóng reservation, dừng job, dừng mềm SIGTERM / hủy SIGKILL tiến trình.\n"
         "6️⃣ Kho Mã & Bảo mật (3): duyệt/từ chối & quét lại Repository Guard, quyết định Security Scan.\n"
-        "7️⃣ Sự cố, Báo cáo, Zalo & V4 (5+5): ACK/Resolve sự cố, đánh giá rule ngay, tạo báo cáo ngày/tuần, tạo mã `/link` / gán / gỡ Zalo ID, cấu hình cảnh báo, nạp lại V4 & chạy retention.\n\n"
+        "7️⃣ Sự cố, Báo cáo, Zalo & Tự động hóa (5+5): ACK/Resolve sự cố, đánh giá rule ngay, tạo báo cáo ngày/tuần, tạo mã `/link` / gán / gỡ Zalo ID, cấu hình cảnh báo, nạp lại cấu hình & chạy dọn dẹp lưu trữ.\n\n"
         "🛡️ Cơ chế an toàn & chống làm sai ý mới:\n"
         "• Hỏi làm rõ (1 / 2 / 3) khi yêu cầu mơ hồ hoặc trùng nhiều người (VD: `cấp lại mật khẩu cho khuongnd`).\n"
         "• 100% thao tác R1–R4 hiện `Phiếu Xác Nhận Hiểu Đúng` kèm các lựa chọn tương tự (`ĐỔI <số>`) và `HỦY`.\n"
@@ -117,6 +117,31 @@ class ZaloPollingWorker:
                 msg_ids.append(str(prov_id))
         return msg_ids
 
+    @staticmethod
+    def _extract_zalo_message_meta(message: Any) -> Dict[str, Any]:
+        """Honest inspection of python-zalo-bot 0.1.9 Message capabilities (date & optional reply-to in api_kwargs)."""
+        raw_date = getattr(message, "date", None)
+        inbound_ts: Optional[datetime] = None
+        if isinstance(raw_date, datetime):
+            inbound_ts = raw_date if raw_date.tzinfo else raw_date.replace(tzinfo=timezone.utc)
+        elif isinstance(raw_date, (int, float)) and raw_date > 0:
+            sec = float(raw_date) / 1000.0 if float(raw_date) > 1e12 else float(raw_date)
+            try:
+                inbound_ts = datetime.fromtimestamp(sec, tz=timezone.utc)
+            except Exception:
+                inbound_ts = None
+        api_kw = getattr(message, "api_kwargs", None) or {}
+        reply_to: Optional[str] = None
+        if isinstance(api_kw, dict):
+            r_obj = api_kw.get("reply_to_message")
+            if isinstance(r_obj, dict) and r_obj.get("message_id"):
+                reply_to = str(r_obj["message_id"])
+            elif api_kw.get("reply_to_message_id"):
+                reply_to = str(api_kw["reply_to_message_id"])
+            elif api_kw.get("quote_msg_id"):
+                reply_to = str(api_kw["quote_msg_id"])
+        return {"inbound_timestamp": inbound_ts, "reply_to_message_id": reply_to}
+
     async def process_incoming_message(
         self,
         bot: Any,
@@ -126,6 +151,9 @@ class ZaloPollingWorker:
         sender_id: str,
         sender_name: str = "User",
         message_id: Optional[str] = None,
+        inbound_event_id: Optional[str] = None,
+        inbound_timestamp: Optional[datetime] = None,
+        reply_to_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not raw_text.strip() or not str(chat_id or "").strip():
             return {"dropped": True, "reason": "EMPTY"}
@@ -173,14 +201,25 @@ class ZaloPollingWorker:
             source="zalo",
             defer_outbox_commit=True,
             sender_name=sender_name,
+            inbound_event_id=inbound_event_id or message_id,
+            inbound_timestamp=inbound_timestamp,
+            reply_to_message_id=reply_to_message_id,
         )
 
         if not result.get("success"):
+            should_reply = bool(result.get("reply")) and not bool(result.get("suppress_outbound"))
             if result.get("command") == "/link" and result.get("reply"):
+                should_reply = True
+            if should_reply:
                 try:
-                    await self._send_zalo_chunks(bot, chat_id=chat_id, text=result["reply"])
-                except Exception:
-                    pass
+                    await self._send_zalo_chunks(bot, chat_id=chat_id, text=str(result["reply"]))
+                except Exception as err_send_exc:
+                    logger.warning(
+                        "Lỗi gửi phản hồi lỗi (%s) tới %s: %s",
+                        result.get("error"),
+                        chat_id,
+                        err_send_exc,
+                    )
             return result
 
         if result.get("suppress_outbound"):
@@ -211,14 +250,41 @@ class ZaloPollingWorker:
                     msg_id,
                     provider_message_id=provider_msg_ids[0] if provider_msg_ids else "accepted",
                 )
+            sent_dm_refs: Dict[str, str] = {}
             for dm_item in list(result.get("dm_notifications") or []):
                 dm_chat = str(dm_item.get("chat_id") or "").strip()
                 dm_text = str(dm_item.get("text") or "").strip()
+                dm_aid = str(dm_item.get("action_id") or "").strip()
                 if dm_chat and dm_text and dm_chat != chat_id:
                     try:
-                        await self._send_zalo_chunks(bot, chat_id=dm_chat, text=dm_text)
+                        dm_ids = await self._send_zalo_chunks(bot, chat_id=dm_chat, text=dm_text)
+                        if dm_aid and dm_ids:
+                            sent_dm_refs[dm_aid] = dm_ids[0]
                     except Exception as dm_err:
                         logger.warning("Không thể gửi Phiếu Xác Nhận sang DM 1-1 %s: %s", dm_chat, dm_err)
+            prop_meta = result.get("proposal")
+            v4 = getattr(self.bot_engine, "v4_facade", None)
+            if (
+                isinstance(prop_meta, dict)
+                and prop_meta.get("action_id")
+                and v4 is not None
+                and hasattr(v4.approvals, "record_proposal_presentation")
+            ):
+                paid = str(prop_meta["action_id"])
+                if prop_meta.get("routed_to_dm"):
+                    msg_ref = sent_dm_refs.get(paid)
+                    deliv_st = "SENT" if msg_ref else "PENDING_SEND"
+                else:
+                    msg_ref = provider_msg_ids[0] if provider_msg_ids else None
+                    deliv_st = "SENT" if msg_ref else "DELIVERY_UNKNOWN"
+                if msg_ref or deliv_st == "DELIVERY_UNKNOWN":
+                    await asyncio.to_thread(
+                        v4.approvals.record_proposal_presentation,
+                        paid,
+                        message_ref=msg_ref,
+                        delivery_status=deliv_st,
+                        increment_revision=bool(result.get("re_presented")),
+                    )
             logger.info(
                 "📤 Đã gửi phản hồi (%s) tới chat %s (Dung lượng: %d chars)",
                 result.get("command"),
@@ -491,6 +557,8 @@ class ZaloPollingWorker:
                         except Exception as inb_err:
                             logger.warning("V4 inbox ingest error: %s", inb_err)
                     try:
+                        z_meta = self._extract_zalo_message_meta(message)
+                        inb_ev = str(msg_id_val if msg_id_val is not None else (update_id if update_id is not None else "")) or None
                         await self.process_incoming_message(
                             bot,
                             raw_text=raw_text,
@@ -498,6 +566,9 @@ class ZaloPollingWorker:
                             sender_id=sender_id,
                             sender_name=sender_name,
                             message_id=str(msg_id_val) if msg_id_val is not None else None,
+                            inbound_event_id=inb_ev,
+                            inbound_timestamp=z_meta.get("inbound_timestamp"),
+                            reply_to_message_id=z_meta.get("reply_to_message_id"),
                         )
                         if v4 is not None and v4_inbox_id:
                             await asyncio.to_thread(v4.inbox.mark_processed, v4_inbox_id, state="PROCESSED")

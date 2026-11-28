@@ -9,6 +9,7 @@ import { Icons } from '@/components/icons';
 import { useLabOpsStore } from '@/features/labops/store';
 import { useLabOpsTelemetrySyncQuery } from '@/features/labops/queries';
 import { ProcessDetailSheet } from './process-detail-sheet';
+import { formatWorkloadMemberLabel } from '@/features/jobs/api/service';
 import { ComputeJob } from '@/types/labops';
 import Link from 'next/link';
 
@@ -88,8 +89,9 @@ export function RunningJobsTable() {
   const userCounts = useMemo(() => {
     const map: Record<string, number> = {};
     jobs.forEach((j) => {
-      if (j.username) {
-        map[j.username] = (map[j.username] || 0) + 1;
+      const clean = formatWorkloadMemberLabel(j.username);
+      if (clean) {
+        map[clean] = (map[clean] || 0) + 1;
       }
     });
     return Object.entries(map).toSorted((a, b) => b[1] - a[1]);
@@ -118,7 +120,8 @@ export function RunningJobsTable() {
         if (!matchPid && !matchScript && !matchCmd && !matchUser && !matchGpu) return false;
       }
       if (serverFilter !== 'all' && job.serverId !== serverFilter) return false;
-      if (userFilter !== 'all' && job.username !== userFilter) return false;
+      if (userFilter !== 'all' && formatWorkloadMemberLabel(job.username) !== userFilter)
+        return false;
       if (gpuFilter === 'gpu_only' && !job.isGpu && job.vramUsedMb <= 0) return false;
       if (gpuFilter === 'cpu_only' && (job.isGpu || job.vramUsedMb > 0)) return false;
       return true;
@@ -431,7 +434,9 @@ export function RunningJobsTable() {
                         <td className='py-2.5 px-3'>
                           <div className='font-semibold text-foreground'>{job.fullName}</div>
                           <div className='text-xs text-muted-foreground font-mono'>
-                            @{job.username}
+                            {formatWorkloadMemberLabel(job.username)
+                              ? `@${formatWorkloadMemberLabel(job.username)}`
+                              : 'Chưa ánh xạ'}
                           </div>
                         </td>
 

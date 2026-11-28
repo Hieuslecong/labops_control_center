@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Sheet,
   SheetContent,
@@ -16,28 +16,59 @@ import { ComputeJob } from '@/types/labops';
 import { StopProcessDialog } from '@/features/jobs/components/stop-process-dialog';
 import { ForceKillDialog } from '@/features/jobs/components/force-kill-dialog';
 import { ProcessTreeDialog } from '@/features/jobs/components/process-tree-dialog';
+import {
+  formatMemberFullNameLabel,
+  formatWorkloadMemberAtLabel
+} from '@/features/jobs/api/service';
 
 interface ProcessDetailSheetProps {
   job: ComputeJob | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onRefresh?: () => void;
+  actionsEnabled?: boolean;
 }
 
 export function ProcessDetailSheet({
   job,
   open,
   onOpenChange,
-  onRefresh
+  onRefresh,
+  actionsEnabled
 }: ProcessDetailSheetProps) {
   const [stopOpen, setStopOpen] = useState(false);
   const [killOpen, setKillOpen] = useState(false);
   const [treeOpen, setTreeOpen] = useState(false);
+  const [polledActionsEnabled, setPolledActionsEnabled] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!open || !job || actionsEnabled !== undefined) return;
+    let active = true;
+    fetch('/api/labops/jobs/snapshot?scope_type=cluster&window=15m', { cache: 'no-store' })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json().catch(() => null)) as {
+          actions_enabled_by_flag?: boolean;
+        } | null;
+      })
+      .then((data) => {
+        if (active) {
+          setPolledActionsEnabled(Boolean(data?.actions_enabled_by_flag));
+        }
+      })
+      .catch(() => {
+        if (active) setPolledActionsEnabled(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, job, actionsEnabled]);
 
   if (!job) return null;
 
   const isGpu = Boolean(job.isGpu || (job.gpuId && job.gpuId !== 'CPU Only') || job.vramUsedMb > 0);
   const isProtected = Boolean(job.isProtected || job.classification === 'SYSTEM_PROCESS');
+  const effectiveActionsEnabled = actionsEnabled ?? polledActionsEnabled;
 
   return (
     <>
@@ -91,7 +122,7 @@ export function ProcessDetailSheet({
                 )}
               </div>
 
-              <div className='grid grid-cols-3 gap-2'>
+              <div className='flex flex-wrap items-center gap-2'>
                 <Button
                   size='sm'
                   variant='outline'
@@ -104,13 +135,15 @@ export function ProcessDetailSheet({
                 <Button
                   size='sm'
                   variant='outline'
-                  disabled={isProtected}
+                  disabled={isProtected || !effectiveActionsEnabled}
                   onClick={() => setStopOpen(true)}
                   className='h-8 text-xs text-amber-600 dark:text-amber-400 border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-50'
                   title={
                     isProtected
                       ? 'Tiến trình hệ thống được bảo vệ — Không thể dừng'
-                      : 'Dừng an toàn có ân hạn'
+                      : !effectiveActionsEnabled
+                        ? 'Chế độ điều khiển tiến trình đang tắt theo chính sách vận hành'
+                        : 'Dừng an toàn có ân hạn'
                   }
                 >
                   <Icons.warning className='size-3.5 mr-1' /> Dừng (SIGTERM)
@@ -119,13 +152,15 @@ export function ProcessDetailSheet({
                 <Button
                   size='sm'
                   variant='outline'
-                  disabled={isProtected}
+                  disabled={isProtected || !effectiveActionsEnabled}
                   onClick={() => setKillOpen(true)}
                   className='h-8 text-xs text-rose-600 dark:text-rose-400 border-rose-300 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50'
                   title={
                     isProtected
                       ? 'Tiến trình hệ thống được bảo vệ — Không thể buộc dừng'
-                      : 'Buộc dừng cưỡng chế'
+                      : !effectiveActionsEnabled
+                        ? 'Chế độ điều khiển tiến trình đang tắt theo chính sách vận hành'
+                        : 'Buộc dừng cưỡng chế'
                   }
                 >
                   <Icons.warning className='size-3.5 mr-1' /> Buộc dừng (SIGKILL)
@@ -136,6 +171,11 @@ export function ProcessDetailSheet({
                 <p className='text-xs text-rose-600 dark:text-rose-400 leading-tight'>
                   * Tiến trình này thuộc danh sách bảo vệ của hệ điều hành và nền tảng LabOps
                   Control Center.
+                </p>
+              )}
+              {!isProtected && !effectiveActionsEnabled && (
+                <p className='text-xs text-muted-foreground leading-tight'>
+                  Chế độ gửi tín hiệu dừng tiến trình đang tắt theo chính sách vận hành.
                 </p>
               )}
             </div>
@@ -193,12 +233,14 @@ export function ProcessDetailSheet({
                 <div>
                   <span className='text-muted-foreground block text-xs'>Tài khoản Linux</span>
                   <span className='font-mono font-bold text-foreground text-sm'>
-                    @{job.username}
+                    {formatWorkloadMemberAtLabel(job.username)}
                   </span>
                 </div>
                 <div>
                   <span className='text-muted-foreground block text-xs'>Tên đầy đủ</span>
-                  <span className='font-bold text-foreground text-sm'>{job.fullName}</span>
+                  <span className='font-bold text-foreground text-sm'>
+                    {formatMemberFullNameLabel(job.fullName, job.username)}
+                  </span>
                 </div>
                 <div>
                   <span className='text-muted-foreground block text-xs'>Máy chủ vật lý</span>

@@ -553,6 +553,7 @@ class TestUsernameReuseAndPersistenceConsistency(unittest.TestCase):
                     "0003_labops_ai_sre_agent_v2",
                     "0004_labops_mram_v1",
                     "0005_labops_personal_ai_v4",
+                    "0006_labops_personal_ai_v5",
                 },
             )
             self.assertFalse(mig_res["after"]["has_legacy_username_unique_index"])

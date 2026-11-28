@@ -10,7 +10,11 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Icons } from '@/components/icons';
 import { useAuthSession } from '@/hooks/use-auth-session';
 import type { HistoryRangePreset, ScopeBase, WorkloadTabId } from '@/features/jobs/api/types';
-import { formatEntityShortLabel, formatIctTime } from '@/features/jobs/api/service';
+import {
+  formatEntityShortLabel,
+  formatIctTime,
+  formatWorkloadMemberLabel
+} from '@/features/jobs/api/service';
 import { workloadQueries } from '@/features/jobs/api/queries';
 import { WorkloadKpiGrid } from '@/features/jobs/components/workload-kpi-grid';
 import {
@@ -116,8 +120,9 @@ export function WorkloadIntelligenceV31View() {
     const map = new Map<string, string>();
     for (const w of snapshot?.workloads ?? []) {
       if (urlState.group_id && w.group_id !== urlState.group_id) continue;
-      const key = w.member_id || w.username;
-      if (key) map.set(key, w.username || key);
+      const cleanUser = formatWorkloadMemberLabel(w.username);
+      const key = w.member_id || cleanUser;
+      if (key && cleanUser) map.set(key, cleanUser);
     }
     return Array.from(map.entries()).toSorted((a, b) => a[1].localeCompare(b[1]));
   }, [snapshot?.workloads, urlState.group_id]);

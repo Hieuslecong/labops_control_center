@@ -2,6 +2,7 @@
 
 import { useQuery } from '@tanstack/react-query';
 import { labopsCall } from '@/features/labops/api';
+import { formatMemberFullNameLabel, formatWorkloadMemberLabel } from '@/features/jobs/api/service';
 import { useLabOpsStore } from '@/features/labops/store';
 import type { ComputeJob, RepositoryGuardRequest } from '@/types/labops';
 
@@ -56,37 +57,40 @@ export function useLabOpsProcessesQuery(
       }
       const data = (await res.json()) as { items?: Record<string, unknown>[] };
       const items = Array.isArray(data?.items) ? data.items : [];
-      return items.map((p) => ({
-        id: String(p.pid),
-        ref: p.ref ? String(p.ref) : undefined,
-        username: String(p.username || 'unknown'),
-        fullName: String(p.full_name || `@${String(p.username || 'unknown')}`),
-        serverId: (p.host_id || p.server_id || 'workstation') as ComputeJob['serverId'],
-        serverName: String(p.server_name || 'Server 02 — Workstation'),
-        workspace: String(
-          p.workspace ||
-            (p.container_id ? `docker-${String(p.container_id)}` : 'Trực tiếp trên Host')
-        ),
-        pid: Number(p.pid),
-        ppid: p.ppid ? Number(p.ppid) : undefined,
-        script: String(p.script_display || p.name || 'cmd'),
-        cmdline: p.cmdline ? String(p.cmdline) : undefined,
-        gpuId: p.gpu_id ? String(p.gpu_id) : undefined,
-        cpuPercent: Number(p.cpu_percent || 0),
-        ramUsedMb: Number(p.memory_rss_mb || 0),
-        vramUsedMb: Number(p.vram_mb || 0),
-        startTime: String(p.start_time || ''),
-        elapsedTime: String(p.elapsed_time || ''),
-        status: 'RUNNING' as const,
-        sshStatus: p.username ? 'SSH Online' : 'Chạy nền',
-        containerState: p.container_id ? 'Running' : 'Host Process',
-        isGpu: Boolean(p.is_gpu_process || Number(p.vram_mb || 0) > 0),
-        classification: p.classification ? String(p.classification) : undefined,
-        isProtected: Boolean(p.is_protected),
-        childrenCount: Number(p.children_count || 0),
-        attribution: p.attribution ? String(p.attribution) : undefined,
-        isRootWorkload: Boolean(p.is_root_workload ?? true)
-      }));
+      return items.map((p) => {
+        const cleanUser = formatWorkloadMemberLabel(p.username ? String(p.username) : '');
+        return {
+          id: String(p.pid),
+          ref: p.ref ? String(p.ref) : undefined,
+          username: cleanUser ?? 'unknown',
+          fullName: formatMemberFullNameLabel(p.full_name ? String(p.full_name) : null, cleanUser),
+          serverId: (p.host_id || p.server_id || 'workstation') as ComputeJob['serverId'],
+          serverName: String(p.server_name || 'Server 02 — Workstation'),
+          workspace: String(
+            p.workspace ||
+              (p.container_id ? `docker-${String(p.container_id)}` : 'Trực tiếp trên Host')
+          ),
+          pid: Number(p.pid),
+          ppid: p.ppid ? Number(p.ppid) : undefined,
+          script: String(p.script_display || p.name || 'cmd'),
+          cmdline: p.cmdline ? String(p.cmdline) : undefined,
+          gpuId: p.gpu_id ? String(p.gpu_id) : undefined,
+          cpuPercent: Number(p.cpu_percent || 0),
+          ramUsedMb: Number(p.memory_rss_mb || 0),
+          vramUsedMb: Number(p.vram_mb || 0),
+          startTime: String(p.start_time || ''),
+          elapsedTime: String(p.elapsed_time || ''),
+          status: 'RUNNING' as const,
+          sshStatus: cleanUser ? 'SSH Online' : 'Chạy nền',
+          containerState: p.container_id ? 'Running' : 'Host Process',
+          isGpu: Boolean(p.is_gpu_process || Number(p.vram_mb || 0) > 0),
+          classification: p.classification ? String(p.classification) : undefined,
+          isProtected: Boolean(p.is_protected),
+          childrenCount: Number(p.children_count || 0),
+          attribution: p.attribution ? String(p.attribution) : undefined,
+          isRootWorkload: Boolean(p.is_root_workload ?? true)
+        };
+      });
     },
     enabled,
     staleTime: 5_000,

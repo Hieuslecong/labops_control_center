@@ -89,7 +89,7 @@ def test_alembic_upgrade_and_downgrade_sre_v2(tmp_path: Path):
     cfg.set_main_option("sqlalchemy.url", db_url)
 
     res = upgrade_database_schema(db_url)
-    assert res["current_revision"] == "0005_labops_personal_ai_v4"
+    assert res["current_revision"] == "0006_labops_personal_ai_v5"
 
     db = DatabaseManager(str(tmp_path), database_url=db_url)
     tables = set(inspect(db.engine).get_table_names())
@@ -710,4 +710,109 @@ def test_gpu_thermal_requires_sustained_1_to_2_days_and_cooldown(tmp_path: Path)
     re_res = incidents.evaluate_snapshot(hot_snap)
     assert re_res[0]["action"] == "UPDATED"
     assert incidents.get_incident(gpu_incs[0]["incident_id"])["status"] == "RESOLVED"
+
+
+def test_worker_failure_reply_delivery_and_uid_resolution_in_zalo_reports(tmp_path: Path, monkeypatch):
+    from unittest.mock import patch
+
+    db, ledger, rbac, telemetry, incidents, reports, ai_client, _, bot_engine = _build_stack(tmp_path)
+    rbac.admin_bind_identity(zalo_user_id="z-res", username="vinhnv", member_id="m-vinh", role="RESEARCHER")
+    rbac.admin_bind_identity(zalo_user_id="z-adm", username="admin", member_id="m-adm", role="ADMIN")
+    lease_mgr = SchedulerLeaseManager(str(tmp_path), db_manager=db)
+    svc_stub = SimpleNamespace(
+        data_dir=str(tmp_path),
+        bot_engine=bot_engine,
+        quota_ledger=ledger,
+        report_generator=reports,
+        lease_manager=lease_mgr,
+        identity_rbac=rbac,
+        telemetry_collector=telemetry,
+        incident_engine=incidents,
+        notification_dispatcher=NotificationDispatcher(str(tmp_path), quota_ledger=ledger, db_manager=db),
+        repo_alert_monitor=RepoSecurityAlertMonitor(str(tmp_path), ledger, bot_engine, identity_rbac=rbac, incident_engine=incidents),
+        ai_client=ai_client,
+    )
+    worker = ZaloPollingWorker(service_instance=svc_stub)
+
+    bot = _FakeBot()
+    # Non-suppressed failure reply (researcher invoking admin-only /security) MUST be delivered on Zalo
+    denied = asyncio.run(
+        worker.process_incoming_message(
+            bot,
+            raw_text="/security",
+            chat_id="z-res",
+            sender_id="z-res",
+            message_id="msg-denied-1",
+        )
+    )
+    assert denied["success"] is False
+    assert denied["error"] == "FORBIDDEN"
+    assert len(bot.sent) == 1
+    assert "Admin" in bot.sent[0]["text"]
+
+    # Unauthorized sender keeps suppress_outbound=True -> MUST stay completely silent
+    unauth = asyncio.run(
+        worker.process_incoming_message(
+            bot,
+            raw_text="/status",
+            chat_id="z-stranger",
+            sender_id="z-stranger",
+            message_id="msg-unauth-1",
+        )
+    )
+    assert unauth.get("dropped") is True
+    assert len(bot.sent) == 1
+
+    # ReportGenerator & UnifiedTelemetryCollector must resolve numeric UIDs and hide unmapped ones
+    fake_procs = [
+        SimpleNamespace(
+            info={
+                "pid": 1001,
+                "name": "python3",
+                "cmdline": ["python3", "train_vlm.py"],
+                "username": "54516",
+                "uids": SimpleNamespace(real=54516),
+                "cpu_percent": 25.0,
+            }
+        ),
+        SimpleNamespace(
+            info={
+                "pid": 1002,
+                "name": "python3",
+                "cmdline": ["python3", "orphan.py"],
+                "username": "99999",
+                "uids": SimpleNamespace(real=99999),
+                "cpu_percent": 5.0,
+            }
+        ),
+    ]
+    resolver = lambda *, uid=None, fallback_user=None, container_id=None, workspace=None: "vinhnv" if uid == 54516 else None
+    with patch("psutil.process_iter", return_value=fake_procs):
+        summary = reports._get_active_jobs_summary(identity_resolver=resolver)
+    by_script = {j["script"]: j for j in summary["jobs"]}
+    assert by_script["train_vlm.py"]["user"] == "vinhnv"
+    assert "54516" not in by_script["train_vlm.py"]["display"]
+    assert by_script["orphan.py"]["user"] == "unknown"
+    assert "99999" not in by_script["orphan.py"]["display"]
+    assert "Chưa ánh xạ" in by_script["orphan.py"]["display"]
+
+    core_with_resolver = SimpleNamespace(
+        resolve_process_owner=resolver,
+        local_host_id="workstation",
+    )
+    tc = UnifiedTelemetryCollector(str(tmp_path), db_manager=db, core_service=core_with_resolver)
+    snap = tc.collect_snapshot(
+        servers_override=[{"id": "workstation", "status": "ONLINE", "collected_at": datetime.now(timezone.utc).isoformat()}],
+        gpus_override=[],
+        workspaces_override=[],
+        services_override={},
+        jobs_override=[
+            {"id": "j1", "owner": "54516", "uid": 54516, "name": "train.py"},
+            {"id": "j2", "owner": "99999", "uid": 99999, "name": "orphan.py"},
+        ],
+    )
+    snap_jobs = {j["id"]: j for j in snap["jobs"]}
+    assert snap_jobs["j1"]["owner"] == "vinhnv"
+    assert snap_jobs["j2"]["owner"] == "unknown"
+
 

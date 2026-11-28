@@ -30,6 +30,7 @@ import {
   formatEntityShortLabel,
   formatIctShort,
   formatStoragePoolShortLabel,
+  formatWorkloadMemberLabel,
   stableEntityColor
 } from '@/features/jobs/api/service';
 import type {
@@ -146,7 +147,7 @@ export function summarizeMembersFromWorkloads(
 ): MemberConsumptionSummary[] {
   const map = new Map<string, MemberConsumptionSummary>();
   for (const w of workloads) {
-    const key = w.username || w.member_id || 'Chưa ánh xạ';
+    const key = formatWorkloadMemberLabel(w.username) ?? 'Chưa ánh xạ';
     const cur = map.get(key) ?? {
       member: key,
       groupId: w.group_id,

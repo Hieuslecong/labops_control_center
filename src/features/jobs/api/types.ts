@@ -237,6 +237,7 @@ export interface HistoryWorkloadItem {
   id: string;
   node_id: string;
   member_id: string | null;
+  username?: string | null;
   group_id: string | null;
   first_seen_at: string | null;
   last_seen_at: string | null;

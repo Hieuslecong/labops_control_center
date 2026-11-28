@@ -1,0 +1,15 @@
+[Unit]
+Description=LabOps V5.1 Restricted ZeroClaw ACP Stdio Socket Activation (Staging)
+Documentation=file:///home/aiot-ws1/projects/labops_control_center/docs/zeroclaw-v5.1/reports/ADR_001_010.md
+
+[Socket]
+ListenStream=/run/labops-zeroclaw/acp.sock
+Accept=yes
+SocketUser=labops-ai
+SocketGroup=aiot-ws1
+SocketMode=0660
+DirectoryMode=0750
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -8,8 +8,8 @@ router = APIRouter()
 
 @router.get("", response_model=List[AuditLogResponse])
 async def list_audit_logs():
-    """List immutable administrative audit trails with correlation IDs"""
-    return service.audit_logs
+    """List unified administrative, SRE V4/V5, and workload audit trails with correlation IDs"""
+    return service.list_audit_logs()
 
 @router.post("", response_model=AuditLogResponse)
 async def create_audit_log(payload: Dict[str, Any]):

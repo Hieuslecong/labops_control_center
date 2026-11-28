@@ -31,6 +31,7 @@ from app.services.assistant_v4.event_store import (
     EventEnvelope,
     EventReconciler,
     EventStoreService,
+    redact_text,
 )
 from app.services.assistant_v4.inbox_outbox import DurableMessageInbox, OutboxV4Service
 from app.services.assistant_v4.memory_service import ScopedSessionMemory
@@ -80,7 +81,7 @@ class AssistantV4Facade:
             ModelCapabilityProbe,
             select_agent_runtime,
         )
-        from app.services.assistant_v4.approval_service import ActionProposalService
+        from app.services.assistant_v4.approval_service import ActionProposalService, WorkflowEngineV5
         from app.services.assistant_v4.investigation_service import InvestigationService
         from app.services.assistant_v4.notification_policy import DigestSchedulerV4, EventPolicyEngine
         from app.services.assistant_v4.secure_tools import SecureToolExecutor
@@ -141,6 +142,7 @@ class AssistantV4Facade:
         self.service_context.setdefault("identity_rbac", identity_rbac)
         self.service_context.setdefault("telemetry_collector", telemetry_collector)
         self.service_context.setdefault("incident_engine", incident_engine)
+        self.service_context.setdefault("task_service", self.tasks)
         self.service_context["v4_facade"] = self
 
         self.approvals = ActionProposalService(
@@ -154,6 +156,7 @@ class AssistantV4Facade:
             identity_reloader=_reload_principal,
             service_context=self.service_context,
         )
+        self.workflows = WorkflowEngineV5(db_manager, proposal_service=self.approvals)
         self.tools = SecureToolExecutor(
             data_dir,
             db_manager=db_manager,
@@ -163,6 +166,9 @@ class AssistantV4Facade:
             task_service=self.tasks,
             proposal_service=self.approvals,
             service_context=self.service_context,
+            kb_service=self.kb,
+            strict_read_gate=bool(self.config.v5_strict_read_gate),
+            candidate_only_mode=self.config.is_v5_runtime_active(),
         )
         self.runtime = select_agent_runtime(
             requested=self.config.agent_runtime,
@@ -179,6 +185,26 @@ class AssistantV4Facade:
             cfg=self.config.investigation,
             ai_client=ai_client,
         )
+        self._v51_router: Any = None
+
+    @property
+    def v51_router(self) -> Any:
+        if self._v51_router is None:
+            from app.services.assistant_v5.runtime.runtime_router import OperationsRouterV51
+
+            self._v51_router = OperationsRouterV51(
+                db_manager=self.db,
+                secure_tools=self.tools,
+                config=self.config,
+                telemetry_collector=self.telemetry,
+                incident_engine=self.incidents,
+                task_service=self.tasks,
+                approval_service=self.approvals,
+                investigation_service=self.investigations,
+                service_context=self.service_context,
+                ai_client=self.ai_client,
+            )
+        return self._v51_router
 
     def record_repo_decision_event(self, *, request_id: str, req_info: Dict[str, Any], decision: str, actor: str) -> None:
         try:
@@ -197,6 +223,10 @@ class AssistantV4Facade:
         except Exception:
             pass
 
+    def get_execution_ownership(self) -> str:
+        """Authoritative V5 fail-closed execution ownership state."""
+        return self.config.enforce_v5_ownership_policy()
+
     def handle_natural_message(
         self,
         *,
@@ -205,7 +235,41 @@ class AssistantV4Facade:
         channel: str = "zalo",
         chat_id: str = "",
         bot_id: str = "default",
+        inbound_event_id: Optional[str] = None,
+        inbound_timestamp: Optional[datetime] = None,
+        reply_to_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        ownership = self.get_execution_ownership()
+        if ownership in {"EMERGENCY_DISABLED", "ROLLBACK_RESTRICTED", "MIGRATION_IN_PROGRESS"}:
+            return {
+                "reply": (
+                    f"⛔ Trợ lý AI đang ở chế độ bảo vệ (`{ownership}`). "
+                    "Mọi thao tác vận hành qua AI đã tạm khóa an toàn; giám sát và cảnh báo độc lập vẫn hoạt động bình thường."
+                ),
+                "ai_used": False,
+                "blocked": True,
+                "error": "OWNERSHIP_FAIL_CLOSED",
+                "ownership": ownership,
+            }
+        if getattr(self.config, "v5_1_enabled", False):
+            return self.v51_router.handle_message(
+                text=text,
+                principal=principal,
+                channel=channel,
+                chat_id=chat_id or principal.zalo_user_id or principal.username,
+                request_id=inbound_event_id,
+            )
+        if ownership in {"V5_ACTIVE", "V5_SHADOW"}:
+            return self.handle_natural_message_v5(
+                text=text,
+                principal=principal,
+                channel=channel,
+                chat_id=chat_id,
+                bot_id=bot_id,
+                inbound_event_id=inbound_event_id,
+                inbound_timestamp=inbound_timestamp,
+                reply_to_message_id=reply_to_message_id,
+            )
         clean = str(text or "").strip()
         if not clean:
             return {"reply": "Vui lòng nhập nội dung câu hỏi.", "ai_used": False}
@@ -333,7 +397,7 @@ class AssistantV4Facade:
                             last_msg is not None
                             and last_msg.role == "assistant"
                             and str(last_msg.content_redacted or "").startswith(
-                                ("⚠️ AI Gateway", "🤖 LabOps Personal AI V4 (Chế độ công cụ trực tiếp")
+                                ("⚠️ AI Gateway", "🤖 LabOps Personal AI (Chế độ công cụ trực tiếp", "🤖 LabOps Personal AI V4 (Chế độ công cụ trực tiếp")
                             )
                         ):
                             last_msg.content_redacted = str(fallback["reply"])[:4000]
@@ -352,6 +416,555 @@ class AssistantV4Facade:
         out.setdefault("intent", intent)
         out.setdefault("session_id", sess["session_id"])
         out.setdefault("context_scope", f"{principal.role}:{principal.username}")
+        return out
+
+    def _resolve_admin_dm_chat_v5(self, fallback_chat: str) -> str:
+        try:
+            for c in self.identity_rbac.list_admin_dm_targets() if hasattr(self.identity_rbac, "list_admin_dm_targets") else []:
+                if c:
+                    return str(c)
+        except Exception:
+            pass
+        return fallback_chat
+
+    @staticmethod
+    def _unwrap_read_bundle_item(raw_ev: Any) -> Dict[str, Any]:
+        """Unwrap step envelope `{\"step_id\", \"tool\", \"evidence\": out}` safely."""
+        if isinstance(raw_ev, dict):
+            inner = raw_ev.get("evidence")
+            if isinstance(inner, dict):
+                return inner
+            return raw_ev
+        return {}
+
+    @staticmethod
+    def _format_obs_vn(observed_at: Any) -> str:
+        if isinstance(observed_at, str) and observed_at.strip():
+            try:
+                dt = datetime.fromisoformat(observed_at.strip().replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(VN_TZ).strftime("%H:%M %d/%m/%Y (giờ VN)")
+            except ValueError:
+                return observed_at.strip()[:19]
+        return "chưa rõ thời điểm"
+
+    @staticmethod
+    def _is_truncated_or_incomplete_reply(text: str, ok_count: int) -> bool:
+        """Detect LLM gateway mid-word / dangling truncation so deterministic telemetry takes over."""
+        trimmed = (text or "").strip()
+        if not trimmed:
+            return True
+        if ok_count > 0 and len(trimmed) < 12:
+            return True
+        if trimmed[-1] in {":", ",", ";", "-", "(", "[", "—", "/"}:
+            return True
+        # Valid short single-line acknowledgments ending cleanly in uppercase status tokens (e.g. "... ONLINE") stay accepted,
+        # while multi-line or medium-length prose cut mid-word on a trailing lowercase letter falls back deterministically.
+        if ok_count > 0 and ("\n" in trimmed or len(trimmed) >= 45) and trimmed[-1].isalpha() and trimmed[-1].islower():
+            return True
+        return False
+
+    def _format_deterministic_read_bundle_reply(
+        self,
+        evidence_results: List[Dict[str, Any]],
+    ) -> str:
+        """Deterministic human-readable Vietnamese telemetry summary from unwrapped EvidenceDTOV5 items."""
+        lines: List[str] = ["📊 KẾT QUẢ KIỂM TRA THEO PHẠM VI ĐÃ DUYỆT:"]
+        has_err = False
+        for idx, raw_ev in enumerate(evidence_results, 1):
+            raw_dict = raw_ev if isinstance(raw_ev, dict) else {}
+            ev = self._unwrap_read_bundle_item(raw_dict)
+            st = str(ev.get("status") or "UNKNOWN").upper()
+            tool_name = str(raw_dict.get("tool") or "").strip()
+            src_id = str(ev.get("source_id") or tool_name or f"source-{idx}")
+            obs_vn = self._format_obs_vn(ev.get("observed_at"))
+            if st not in {"OK", "CLEAR", "PARTIAL"}:
+                has_err = True
+                err_code = str(ev.get("error_code") or st)
+                lines.append(f"• [{src_id} | {obs_vn}]: Chưa lấy được dữ liệu ({err_code}).")
+                continue
+
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            if tool_name == "get_node_status" or isinstance(data.get("hosts"), list):
+                hosts = data.get("hosts") or []
+                lines.append(f"• Máy chủ [{src_id} | {obs_vn} | {st}] (tổng {len(hosts)} node):")
+                for h in hosts:
+                    if not isinstance(h, dict):
+                        continue
+                    hname = h.get("hostname") or h.get("host_id") or "node"
+                    hst = h.get("status") or "UNKNOWN"
+                    if hst in {"ONLINE", "DEGRADED"}:
+                        cpu = f"{h.get('cpu_usage_percent')}%" if h.get("cpu_usage_percent") is not None else "N/A"
+                        ram = f"{h.get('ram_used_gb')}/{h.get('ram_total_gb')} GiB" if h.get("ram_total_gb") else "N/A"
+                        lines.append(f"  - {hname}: {hst} | CPU {cpu} | RAM {ram}")
+                    else:
+                        lines.append(f"  - {hname}: {hst} ({h.get('freshness_status') or 'UNKNOWN'})")
+                if not hosts and data:
+                    lines.append(f"  - {json.dumps(data, ensure_ascii=False, default=str)[:300]}")
+            elif tool_name == "get_service_health" or isinstance(data.get("services"), dict):
+                services = data.get("services") or {}
+                lines.append(f"• Dịch vụ hạ tầng [{src_id} | {obs_vn} | {st}]:")
+                if isinstance(services, dict) and services:
+                    svc_parts = []
+                    for sname, sinfo in list(services.items())[:8]:
+                        if isinstance(sinfo, dict):
+                            svc_parts.append(f"{sname}={sinfo.get('status') or sinfo.get('state') or 'UNKNOWN'}")
+                        else:
+                            svc_parts.append(f"{sname}={sinfo}")
+                    lines.append(f"  - {', '.join(svc_parts)}")
+                elif data:
+                    lines.append(f"  - {json.dumps(data, ensure_ascii=False, default=str)[:300]}")
+            elif tool_name == "list_incident_history" or isinstance(data.get("incidents"), list):
+                all_incs = [i for i in (data.get("incidents") or []) if isinstance(i, dict)]
+                open_incs = [i for i in all_incs if str(i.get("status") or "").upper() != "RESOLVED"]
+                lines.append(
+                    f"• Sự cố hệ thống [{src_id} | {obs_vn} | {st}]: {len(open_incs)} sự cố đang mở / {len(all_incs)} bản ghi."
+                )
+                for inc in open_incs[:3]:
+                    lines.append(
+                        f"  - {inc.get('incident_id') or inc.get('id')} [{inc.get('severity') or 'INFO'}]: {inc.get('title') or 'N/A'}"
+                    )
+            else:
+                data_snippet = json.dumps(data or {}, ensure_ascii=False, default=str)[:600]
+                lines.append(f"• [{src_id} | {obs_vn} | {st}]: {data_snippet}")
+
+        if has_err:
+            lines.append("ℹ️ Các mục chưa lấy được dữ liệu không được suy đoán; hệ thống không tự thực hiện thêm thao tác nào.")
+        return "\n".join(lines)
+
+    def _synthesize_read_bundle_reply(
+        self,
+        *,
+        question: str,
+        evidence_results: List[Dict[str, Any]],
+    ) -> str:
+        """Synthesize natural Vietnamese summary strictly grounded in EvidenceDTOV5 results (never fabricating missing/errored fields)."""
+        ok_items: List[str] = []
+        err_items: List[str] = []
+        for idx, raw_ev in enumerate(evidence_results, 1):
+            raw_dict = raw_ev if isinstance(raw_ev, dict) else {}
+            ev = self._unwrap_read_bundle_item(raw_dict)
+            st = str(ev.get("status") or "UNKNOWN").upper()
+            src_id = str(ev.get("source_id") or raw_dict.get("tool") or f"source-{idx}")
+            obs = str(ev.get("observed_at") or "chưa rõ thời điểm")
+            if st in {"OK", "CLEAR", "PARTIAL"}:
+                data_snippet = json.dumps(ev.get("data") or {}, ensure_ascii=False, default=str)[:900]
+                ok_items.append(f"• [{src_id} | {obs} | {st}]: {data_snippet}")
+            else:
+                err_code = str(ev.get("error_code") or st)
+                err_items.append(f"• [{src_id} | {obs}]: Chưa lấy được dữ liệu ({err_code}).")
+
+        if self.ai_client is not None and hasattr(self.ai_client, "generate_chat_response"):
+            try:
+                ground_prompt = (
+                    "Tổng hợp đầy đủ kết quả kiểm tra hệ thống sau bằng tiếng Việt tự nhiên (`em - anh`), chính xác 100% theo dữ liệu thực tế.\n"
+                    "TUYỆT ĐỐI không bịa thêm số liệu nếu công cụ báo lỗi/STALE/MISSING; nêu rõ mốc thời gian quan sát và viết trọn vẹn câu kết thúc.\n"
+                    f"Câu hỏi gốc: {question}\n"
+                    f"Bằng chứng thành công:\n{chr(10).join(ok_items) or 'Không có'}\n"
+                    f"Bằng chứng thiếu/lỗi:\n{chr(10).join(err_items) or 'Không có'}"
+                )
+                raw = self.ai_client.generate_chat_response(
+                    [{"role": "user", "content": ground_prompt}],
+                    temperature=0.1,
+                    max_tokens=2048,
+                )
+                if isinstance(raw, str):
+                    cleaned = raw.strip()
+                    if (
+                        cleaned
+                        and not cleaned.startswith(("Không thể kết nối", "Lỗi cổng", "Lỗi chính sách"))
+                        and not self._is_truncated_or_incomplete_reply(cleaned, len(ok_items))
+                    ):
+                        return redact_text(cleaned)
+            except Exception:
+                pass
+
+        return redact_text(self._format_deterministic_read_bundle_reply(evidence_results))
+
+    def _commit_candidates_v5(
+        self,
+        *,
+        candidates: List[Dict[str, Any]],
+        principal: ZaloPrincipal,
+        channel: str,
+        effective_chat: str,
+        session_id: str,
+        inbound_event_id: Optional[str] = None,
+        supersede_action_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Commit at most ONE validated V5 ApprovalUnit (read bundle or single mutation) from model candidates."""
+        if not candidates:
+            return None
+
+        # Deduplicate identical candidates (P02)
+        seen_sigs = set()
+        unique_cands: List[Dict[str, Any]] = []
+        for c in candidates:
+            sig = json.dumps(
+                {
+                    "u": c.get("unit_kind"),
+                    "a": c.get("tool_name") or c.get("action_id"),
+                    "t": c.get("target_id"),
+                    "args": c.get("args") or {},
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+                default=str,
+            )
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                unique_cands.append(c)
+
+        read_cands = [c for c in unique_cands if c.get("unit_kind") == "OPERATIONAL_READ"]
+        mut_cands = [c for c in unique_cands if c.get("unit_kind") != "OPERATIONAL_READ"]
+
+        if mut_cands and len(mut_cands) > 1:
+            labels = [f"{m.get('action_id')} ({m.get('target_id')})" for m in mut_cands[:4]]
+            return {
+                "reply": "Em nhận thấy có nhiều thay đổi khác nhau được đề xuất cùng lúc (" + ", ".join(labels) + "). Anh muốn ưu tiên thực hiện từng thao tác nào trước để em lập phương án chi tiết ạ?",
+                "ai_used": True,
+                "clarification_needed": True,
+                "route": "v5",
+            }
+
+        is_group = channel == "zalo" and (
+            effective_chat.lower().startswith(("grp", "group"))
+            or (bool(principal.zalo_user_id) and effective_chat != principal.zalo_user_id)
+        )
+        approver_chat = effective_chat if (principal.is_admin and not is_group) else self._resolve_admin_dm_chat_v5(principal.zalo_user_id or effective_chat)
+        idem = f"v5-inb:{inbound_event_id}" if inbound_event_id else None
+        mark_imm = (channel != "zalo") and (not is_group) and principal.is_admin
+
+        try:
+            if read_cands and not mut_cands:
+                steps = [
+                    {
+                        "step_id": f"r{idx+1}",
+                        "tool": str(c.get("tool_name") or ""),
+                        "args": dict(c.get("args") or {}),
+                    }
+                    for idx, c in enumerate(read_cands[:8])
+                ]
+                primary = read_cands[0]
+                prop = self.approvals.commit_v5_approval_unit(
+                    requester_id=principal.username,
+                    requester_role=principal.role,
+                    approver_chat_id=approver_chat,
+                    origin_chat_id=effective_chat,
+                    session_id=session_id,
+                    unit_kind="OPERATIONAL_READ",
+                    action_type="read_metrics",
+                    target_type=str(primary.get("target_type") or "SYSTEM"),
+                    target_id=str(primary.get("target_id") or "all"),
+                    canonical_args={"target_id": str(primary.get("target_id") or "all")},
+                    read_steps=steps,
+                    reason="Kiểm tra dữ liệu hệ thống theo yêu cầu",
+                    idempotency_key=idem,
+                    supersede_action_id=supersede_action_id,
+                    mark_presented_immediately=mark_imm,
+                )
+            else:
+                # Focus on the single mutation candidate (A04: read bundle never auto-executes mutation)
+                mc = mut_cands[0]
+                mc_args = dict(mc.get("args") or {})
+                mc_dyn = mc.get("dynamic_risk") or {}
+                if mc_dyn.get("requires_clarification") and mc.get("action_id") in {
+                    "stop_job",
+                    "stop_process",
+                    "release_gpu_reservation",
+                    "allocate_gpu",
+                    "toggle_vpn_device",
+                }:
+                    return {
+                        "reply": (
+                            f"Em cần kiểm tra rõ hiện trạng của `{mc.get('target_id')}` trước khi đề xuất thao tác vì chưa xác minh được tác động trực tiếp"
+                            + (f" ({'; '.join(mc_dyn.get('warnings') or [])})" if mc_dyn.get("warnings") else "")
+                            + ". Anh vui lòng xác nhận cho phép em kiểm tra hoặc thực hiện qua Dashboard nhé."
+                        ),
+                        "ai_used": True,
+                        "clarification_needed": True,
+                        "route": "v5",
+                    }
+                prop = self.approvals.commit_v5_approval_unit(
+                    requester_id=principal.username,
+                    requester_role=principal.role,
+                    approver_chat_id=approver_chat,
+                    origin_chat_id=effective_chat,
+                    session_id=session_id,
+                    unit_kind="MUTATION",
+                    action_type=str(mc.get("action_id") or ""),
+                    target_type=str(mc.get("target_type") or "SYSTEM"),
+                    target_id=str(mc.get("target_id") or "default"),
+                    canonical_args=mc_args,
+                    reason=str(mc.get("reason") or ""),
+                    idempotency_key=idem,
+                    supersede_action_id=supersede_action_id,
+                    mark_presented_immediately=mark_imm,
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            err_msg = str(exc)
+            is_forb = "REQUESTER_SCOPE_VIOLATION" in err_msg
+            return {
+                "reply": f"{'⛔' if is_forb else '⚠️'} Không thể lập phương án thực hiện: {err_msg}",
+                "ai_used": True,
+                "blocked": True,
+                "forbidden": is_forb,
+                "error": "CANDIDATE_VALIDATION_FAILED",
+                "route": "v5",
+            }
+
+        dm_notifs: List[Dict[str, Any]] = []
+        if prop.get("routed_to_dm") and approver_chat != effective_chat:
+            dm_notifs.append({"chat_id": approver_chat, "text": prop["prompt_text"], "action_id": prop["action_id"]})
+            reply_txt = prop.get("group_notice_text") or (
+                "Dạ em đã chuẩn bị yêu cầu trong phạm vi được phép và chuyển riêng tới Quản trị viên để xác nhận."
+            )
+        else:
+            reply_txt = str(prop.get("prompt_text") or "")
+
+        return {
+            "reply": reply_txt,
+            "ai_used": True,
+            "proposal": prop,
+            "dm_notifications": dm_notifs,
+            "route": "v5",
+        }
+
+    def handle_natural_message_v5(
+        self,
+        *,
+        text: str,
+        principal: ZaloPrincipal,
+        channel: str = "zalo",
+        chat_id: str = "",
+        bot_id: str = "default",
+        inbound_event_id: Optional[str] = None,
+        inbound_timestamp: Optional[datetime] = None,
+        reply_to_message_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        V5 Unified LLM-First Ingress:
+        - Never runs legacy regex mutation/SSH/watch bypasses.
+        - Never falls back to keyword/deterministic tool fallback when 9Router is down (ADM-01/INT-01).
+        - Isolates GENERAL_CHAT from internal operational tools & history (N06).
+        - Routes replies to pending proposals through dedicated tool-less LLM Consent Classifier + backend verification (ADM-04).
+        """
+        ownership = self.get_execution_ownership()
+        if ownership in {"EMERGENCY_DISABLED", "ROLLBACK_RESTRICTED", "MIGRATION_IN_PROGRESS"}:
+            return {
+                "reply": f"⛔ Hệ thống AI đang ở trạng thái `{ownership}` (fail-closed).",
+                "ai_used": False,
+                "blocked": True,
+                "error": "OWNERSHIP_FAIL_CLOSED",
+                "ownership": ownership,
+            }
+
+        if getattr(self.config, "v5_1_enabled", False):
+            return self.v51_router.handle_message(
+                text=text,
+                principal=principal,
+                channel=channel,
+                chat_id=chat_id or principal.zalo_user_id or principal.username,
+                request_id=inbound_event_id,
+            )
+
+        clean = redact_text(str(text or "")).strip()
+        if not clean:
+            return {"reply": "Dạ anh vui lòng nhập nội dung yêu cầu để em hỗ trợ nhé ạ.", "ai_used": False, "route": "v5"}
+
+        effective_chat = chat_id or principal.zalo_user_id or principal.username
+        sess = self.memory.get_or_create_session(
+            principal_id=principal.username or principal.zalo_user_id,
+            channel=channel,
+            bot_id=bot_id,
+            chat_id=effective_chat,
+        )
+        if ownership == "V5_SHADOW":
+            # O03: Shadow evaluation observes intent/candidates with 0 proposals, 0 OTPs, 0 Zalo sends, 0 mutations.
+            shadow_out = self.runtime.run_turn(
+                question=clean,
+                principal=principal,
+                session_id=sess["session_id"],
+                channel=channel,
+                chat_id=effective_chat,
+                allowed_tools=[],
+                v5_mode=True,
+                general_chat_isolated=True,
+                candidate_only_mode=True,
+            )
+            return {
+                "reply": str(shadow_out.get("reply") or ""),
+                "ai_used": bool(shadow_out.get("ai_used")),
+                "route": "v5_shadow",
+                "intent": "V5_SHADOW_OBSERVATION",
+                "shadow_only": True,
+                "suppress_outbound": True,
+                "proposal": None,
+                "dm_notifications": [],
+                "shadow_candidates": list(shadow_out.get("candidates") or []),
+                "session_id": sess["session_id"],
+                "context_scope": f"{principal.role}:{principal.username}",
+            }
+
+        # Check pending conversational consent handler for ALL principals (so non-admin attempts are explicitly denied A02/C12)
+        if self.config.v5_natural_confirmation and hasattr(self.approvals, "try_handle_conversational_reply_v5"):
+            consent_res = self.approvals.try_handle_conversational_reply_v5(
+                text=clean,
+                principal=principal,
+                channel=channel,
+                chat_id=effective_chat,
+                bot_id=bot_id,
+                session_id=sess["session_id"],
+                inbound_event_id=inbound_event_id,
+                inbound_timestamp=inbound_timestamp,
+                reply_to_message_id=reply_to_message_id,
+                ai_client=self.ai_client,
+                consent_budget=self.config.consent_budget,
+            )
+            if consent_res is not None:
+                if consent_res.get("execute_read_bundle"):
+                    unit_before = consent_res.get("unit") or {}
+                    action_id = str(unit_before.get("action_id") or "")
+                    orig_question = str(unit_before.get("reason") or clean).strip() or clean
+                    bundle_out = self.tools.execute_approved_read_bundle(
+                        permit=consent_res["permit"],
+                        steps=consent_res["read_steps"],
+                        principal=principal,
+                        correlation_id=action_id,
+                        source=channel,
+                        question=orig_question,
+                        chat_id=effective_chat,
+                    )
+                    results = list(bundle_out.get("results") or [])
+                    unwrapped = [self._unwrap_read_bundle_item(r) for r in results]
+                    statuses = {str(ev.get("status") or "UNKNOWN").upper() for ev in unwrapped}
+                    if not unwrapped or statuses <= {"ERROR", "DENIED"}:
+                        outcome_k = "FAILED"
+                    elif "PARTIAL" in statuses or (statuses & {"ERROR", "DENIED", "UNKNOWN"}):
+                        outcome_k = "PARTIAL"
+                    else:
+                        outcome_k = "VERIFIED_SUCCEEDED"
+                    self.approvals.mark_v5_read_bundle_outcome(action_id, outcome_kind=outcome_k)
+                    updated_unit = self.approvals.get_proposal(action_id) or unit_before
+                    tool_traces = [
+                        {
+                            "step_id": r.get("step_id") if isinstance(r, dict) else None,
+                            "tool": r.get("tool") if isinstance(r, dict) else None,
+                            "source_id": ev.get("source_id"),
+                            "status": ev.get("status"),
+                            "observed_at": ev.get("observed_at"),
+                        }
+                        for r, ev in zip(results, unwrapped)
+                    ]
+                    synth = self._synthesize_read_bundle_reply(question=orig_question, evidence_results=results)
+                    return {
+                        "reply": synth,
+                        "ai_used": True,
+                        "route": "v5",
+                        "intent": "OPERATIONAL_READ_EXECUTED",
+                        "read_bundle_executed": True,
+                        "outcome_kind": outcome_k,
+                        "outcome_verified": (outcome_k == "VERIFIED_SUCCEEDED"),
+                        "tool_traces": tool_traces,
+                        "evidence": results,
+                        "proposal": updated_unit,
+                        "session_id": sess["session_id"],
+                        "context_scope": f"{principal.role}:{principal.username}",
+                    }
+                if consent_res.get("revise_requested"):
+                    rev_turn = self.runtime.run_turn(
+                        question=consent_res["revised_text"],
+                        principal=principal,
+                        session_id=sess["session_id"],
+                        channel=channel,
+                        chat_id=effective_chat,
+                        allowed_tools=None,
+                        v5_mode=True,
+                        general_chat_isolated=False,
+                        candidate_only_mode=True,
+                    )
+                    committed = self._commit_candidates_v5(
+                        candidates=rev_turn.get("candidates") or [],
+                        principal=principal,
+                        channel=channel,
+                        effective_chat=effective_chat,
+                        session_id=sess["session_id"],
+                        inbound_event_id=inbound_event_id,
+                        supersede_action_id=consent_res.get("supersede_action_id"),
+                    )
+                    if committed is not None:
+                        committed.setdefault("intent", "REVISED_PROPOSAL")
+                        committed.setdefault("session_id", sess["session_id"])
+                        committed.setdefault("context_scope", f"{principal.role}:{principal.username}")
+                        return committed
+                    return {
+                        "reply": rev_turn.get("reply") or "Em đã hủy phương án cũ để điều chỉnh lại; anh vui lòng nêu rõ giá trị mới giúp em nhé.",
+                        "ai_used": bool(rev_turn.get("ai_used")),
+                        "route": "v5",
+                        "superseded_previous": True,
+                        "session_id": sess["session_id"],
+                    }
+                consent_res.setdefault("route", "v5")
+                consent_res.setdefault("session_id", sess["session_id"])
+                return consent_res
+
+        intent = self._intent_router.classify(clean)
+        if intent == "GENERAL_CHAT":
+            out = self.runtime.run_turn(
+                question=clean,
+                principal=principal,
+                session_id=sess["session_id"],
+                channel=channel,
+                chat_id=effective_chat,
+                allowed_tools=[],
+                v5_mode=True,
+                general_chat_isolated=True,
+                candidate_only_mode=True,
+            )
+            if out.get("degraded") and str(out.get("reply") or "").startswith("⚠️ AI Gateway"):
+                out["reply"] = (
+                    "Dạ chào anh! Hiện cổng AI tổng quát (9Router) đang bận hoặc chạm giới hạn lượt gọi tự do; "
+                    "anh vui lòng thử lại sau giây lát hoặc dùng các lệnh kiểm tra nhanh (/status, /gpu, /requests) nhé ạ."
+                )
+            out["route"] = "v5"
+            out["intent"] = "GENERAL_CHAT"
+            out["session_id"] = sess["session_id"]
+            out["context_scope"] = f"{principal.role}:{principal.username}"
+            return out
+
+        out = self.runtime.run_turn(
+            question=clean,
+            principal=principal,
+            session_id=sess["session_id"],
+            channel=channel,
+            chat_id=effective_chat,
+            allowed_tools=None,
+            v5_mode=True,
+            general_chat_isolated=False,
+            candidate_only_mode=True,
+        )
+        cands = list(out.get("candidates") or [])
+        if cands:
+            committed = self._commit_candidates_v5(
+                candidates=cands,
+                principal=principal,
+                channel=channel,
+                effective_chat=effective_chat,
+                session_id=sess["session_id"],
+                inbound_event_id=inbound_event_id,
+            )
+            if committed is not None:
+                committed["tool_traces"] = out.get("tool_traces") or []
+                committed["intent"] = "LABOPS_AGENT_V5_PROPOSAL"
+                committed["session_id"] = sess["session_id"]
+                committed["context_scope"] = f"{principal.role}:{principal.username}"
+                return committed
+
+        out["route"] = "v5"
+        out["intent"] = "LABOPS_AGENT_V5"
+        out["session_id"] = sess["session_id"]
+        out["context_scope"] = f"{principal.role}:{principal.username}"
         return out
 
     @staticmethod
@@ -590,7 +1203,7 @@ class AssistantV4Facade:
         traces: List[Dict[str, Any]] = []
         timestamps: List[str] = []
         lines: List[str] = [
-            "🤖 LabOps Personal AI V4 (Chế độ công cụ trực tiếp):",
+            f"🤖 LabOps Personal AI {'V5' if self.config.is_v5_runtime_active() else 'V4'} (Chế độ công cụ trực tiếp):",
             f"• Quyền truy cập: {principal.role} (@{principal.username})",
         ]
 
@@ -1025,7 +1638,8 @@ class AssistantV4Facade:
 
         for inc_id in candidates:
             try:
-                self.investigations.investigate_incident(inc_id)
+                use_snapshot_only = self.config.is_v5_runtime_active() or bool(self.config.v5_strict_read_gate)
+                self.investigations.investigate_incident(inc_id, snapshot_only=use_snapshot_only)
                 ran += 1
             except Exception as exc:
                 logger.warning("Proactive investigation skipped for %s: %s", inc_id, exc)
@@ -1053,6 +1667,8 @@ class AssistantV4Facade:
         self.approvals.zalo_r4_actions_enabled = bool(self.config.zalo_r4_actions_enabled)
         self.approvals.secret_delivery_mode = str(self.config.zalo_secret_delivery_mode or "vault_only")
         self.approvals.short_otp_confirm = bool(self.config.zalo_short_otp_confirm)
+        self.tools.strict_read_gate = bool(self.config.v5_strict_read_gate)
+        self.tools.candidate_only_mode = self.config.is_v5_runtime_active()
         self.runtime.budget = self.config.model
         self.investigations.cfg = self.config.investigation
 
@@ -1128,6 +1744,12 @@ class AssistantV4Facade:
             "zalo_r4_actions_enabled": self.config.zalo_r4_actions_enabled,
             "zalo_secret_delivery_mode": self.config.zalo_secret_delivery_mode,
             "zalo_short_otp_confirm": self.config.zalo_short_otp_confirm,
+            "v5_enabled": self.config.v5_enabled,
+            "v5_strict_read_gate": self.config.v5_strict_read_gate,
+            "v5_natural_confirmation": self.config.v5_natural_confirmation,
+            "v5_workflow_dag": self.config.v5_workflow_dag,
+            "v5_ever_activated": self.config.v5_ever_activated,
+            "execution_ownership": self.get_execution_ownership(),
             "parity_actions_count": len(ADMIN_ACTION_CATALOG),
             "watchdog": self.config.watchdog.enabled,
             "retention": self.config.retention.enabled,
@@ -1346,6 +1968,7 @@ class AssistantV4Facade:
                 "env_changes_require_restart": True,
                 "note": "Changes to .env.local require restarting backend and labops-ai-sre-worker.",
             },
+            "v5_1": self.v51_router.get_health_sync(),
         }
 
     def get_metrics(self, *, now_override: Optional[datetime] = None) -> Dict[str, Any]:

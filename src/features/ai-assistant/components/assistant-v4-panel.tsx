@@ -135,15 +135,41 @@ interface V4ApprovalItem {
   action_id: string;
   actor_id: string;
   actor_role: string;
+  requester_id?: string | null;
   action_type: string;
   risk_tier: string;
   target_type: string;
   target_id: string;
   state: string;
+  unit_kind?: string | null;
+  confirmation_mode?: string | null;
+  policy_revision?: string | null;
+  canonical_digest?: string | null;
+  outcome_kind?: string | null;
+  outcome_verified?: boolean;
+  typed_phrase_required?: string | null;
+  warnings?: string[];
+  version?: number;
   reason?: string | null;
   expires_at: string;
   created_at: string;
   error_detail?: string | null;
+}
+
+interface V5StatusOverview {
+  ownership: string;
+  v5_enabled: boolean;
+  v5_strict_read_gate: boolean;
+  v5_natural_confirmation: boolean;
+  knowledge_index?: {
+    active_chunks?: number;
+    active_documents?: number;
+    total_chunks?: number;
+    active_docs?: number;
+    sqlite_fts5_enabled?: boolean;
+    fts5_enabled?: boolean;
+    status?: string;
+  };
 }
 
 interface V4Preferences {
@@ -205,6 +231,41 @@ export function formatV4Scalar(value: unknown): string {
     return JSON.stringify(value);
   } catch {
     return String(value);
+  }
+}
+
+export function buildV5RejectEndpoint(actionId: string): string {
+  return `ai-assistant/v5/approvals/${actionId}/reject`;
+}
+
+export function buildV51ApproveEndpoint(planId: string): string {
+  return `ai-assistant/v5.1/plans/${encodeURIComponent(planId)}/approve`;
+}
+
+export function buildV51CancelEndpoint(planId: string): string {
+  return `ai-assistant/v5.1/plans/${encodeURIComponent(planId)}/cancel`;
+}
+
+export function extractChatCommandError(parsed: Record<string, unknown>, status: number): string {
+  return extractV4ErrorMessage(parsed, status);
+}
+
+export function formatAssistantRouteLabel(route?: string): string {
+  switch (route) {
+    case 'v5':
+      return 'LabOps Personal AI V5';
+    case 'v5_shadow':
+      return 'LabOps Personal AI V5 (Shadow)';
+    case 'v5_1_native':
+      return 'LabOps Operations V5.1 (Native)';
+    case 'v5_1_zeroclaw':
+      return 'LabOps Operations V5.1 (ZeroClaw)';
+    case 'v5_1_shadow':
+      return 'LabOps Operations V5.1 (Shadow)';
+    case 'v4':
+      return 'LabOps Personal AI V4';
+    default:
+      return 'LabOps AI Assistant';
   }
 }
 
@@ -355,14 +416,17 @@ export function AssistantV4Panel() {
   const [prefVal, setPrefVal] = useState('compact');
   const [feedbackByRun, setFeedbackByRun] = useState<Record<string, string>>({});
   const [stepUpPasswordByAction, setStepUpPasswordByAction] = useState<Record<string, string>>({});
+  const [typedPhraseByAction, setTypedPhraseByAction] = useState<Record<string, string>>({});
   const [confirmReasonByAction, setConfirmReasonByAction] = useState<Record<string, string>>({});
+  const [v5Status, setV5Status] = useState<V5StatusOverview | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const [hRes, mRes, covRes, tRes, invRes, appRes, prefRes, memRes, conRes, inbRes] =
+    const [hRes, v5Res, mRes, covRes, tRes, invRes, appRes, prefRes, memRes, conRes, inbRes] =
       await Promise.all([
         fetchLabOpsJson<V4Health>('ai-assistant/v4/health'),
+        fetchLabOpsJson<V5StatusOverview>('ai-assistant/v5/status'),
         fetchLabOpsJson<V4Metrics>('ai-assistant/v4/metrics'),
         fetchLabOpsJson<V4EventCoverage>('ai-assistant/v4/events/coverage'),
         fetchLabOpsJson<{ tasks: V4TaskItem[] }>('ai-assistant/v4/tasks'),
@@ -377,6 +441,7 @@ export function AssistantV4Panel() {
       ]);
 
     if (hRes.ok && hRes.data) setHealth(hRes.data);
+    if (v5Res.ok && v5Res.data) setV5Status(v5Res.data);
     if (mRes.ok && mRes.data) setMetrics(mRes.data);
     if (covRes.ok && covRes.data) setCoverage(covRes.data);
     if (tRes.ok && tRes.data) setTasks(tRes.data.tasks || []);
@@ -461,14 +526,50 @@ export function AssistantV4Panel() {
   async function handleConfirmApproval(item: V4ApprovalItem) {
     setBusyId(item.action_id);
     setBanner(null);
-    const headers: Record<string, string> = {};
 
-    if (item.risk_tier === 'R3') {
+    const isV51OneClick =
+      item.policy_revision === 'v5.1' ||
+      item.unit_kind === 'PLAN_V51' ||
+      item.confirmation_mode === 'DASHBOARD_ONE_CLICK';
+
+    if (isV51OneClick) {
+      const res = await fetchLabOpsJson<{
+        plan_id: string;
+        status: string;
+        outcome_kind?: string;
+        summary_vi?: string;
+      }>(buildV51ApproveEndpoint(item.action_id), {
+        method: 'POST',
+        body: JSON.stringify({
+          expected_plan_sha256: item.canonical_digest || undefined,
+          reason: confirmReasonByAction[item.action_id] || 'Confirmed via one-click Dashboard POST'
+        })
+      });
+      setBusyId(null);
+      if (!res.ok) {
+        setBanner(`Xác nhận ${item.action_id} thất bại: ${res.error}`);
+        return;
+      }
+      setBanner(
+        res.data?.summary_vi ||
+          `Đã xử lý phương án ${item.action_id} -> ${res.data?.outcome_kind || res.data?.status}.`
+      );
+      await loadAll();
+      return;
+    }
+
+    const headers: Record<string, string> = {};
+    const requiresStepUp =
+      item.risk_tier === 'R3' ||
+      item.risk_tier === 'R4' ||
+      item.confirmation_mode === 'DASHBOARD_STEP_UP';
+
+    if (requiresStepUp) {
       const pw = (stepUpPasswordByAction[item.action_id] || '').trim();
       if (!pw) {
         setBusyId(null);
         setBanner(
-          `Thao tác R3 (${item.action_id}) yêu cầu nhập mật khẩu Admin để lấy Step-Up token.`
+          `Thao tác ${item.risk_tier} (${item.action_id}) yêu cầu nhập mật khẩu Admin để lấy Step-Up token.`
         );
         return;
       }
@@ -488,22 +589,52 @@ export function AssistantV4Panel() {
       headers['X-LabOps-Step-Up-Token'] = stepRes.data.step_up_token;
     }
 
-    const res = await fetchLabOpsJson<{ action_id: string; state: string }>(
-      `ai-assistant/v4/approvals/${item.action_id}/confirm`,
-      {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          reason: confirmReasonByAction[item.action_id] || 'Confirmed from Dashboard V4'
-        })
-      }
-    );
+    const endpoint = item.unit_kind
+      ? `ai-assistant/v5/approvals/${item.action_id}/approve`
+      : `ai-assistant/v4/approvals/${item.action_id}/confirm`;
+    const res = await fetchLabOpsJson<{
+      action_id: string;
+      state: string;
+      outcome_kind?: string;
+    }>(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        reason: confirmReasonByAction[item.action_id] || 'Confirmed from Dashboard',
+        typed_confirmation: typedPhraseByAction[item.action_id] || '',
+        expected_version: item.version
+      })
+    });
     setBusyId(null);
     if (!res.ok) {
       setBanner(`Xác nhận ${item.action_id} thất bại: ${res.error}`);
       return;
     }
-    setBanner(`Đã thực thi đề xuất ${item.action_id} -> ${res.data?.state}.`);
+    setBanner(
+      `Đã xử lý đề xuất ${item.action_id} -> ${res.data?.outcome_kind || res.data?.state}.`
+    );
+    await loadAll();
+  }
+
+  async function handleRejectApproval(item: V4ApprovalItem) {
+    setBusyId(item.action_id);
+    setBanner(null);
+    const isV51 = item.policy_revision === 'v5.1' || item.unit_kind === 'PLAN_V51';
+    const res = await fetchLabOpsJson<{ cancelled?: boolean; state?: string }>(
+      isV51 ? buildV51CancelEndpoint(item.action_id) : buildV5RejectEndpoint(item.action_id),
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: confirmReasonByAction[item.action_id] || 'Rejected from Dashboard'
+        })
+      }
+    );
+    setBusyId(null);
+    if (!res.ok) {
+      setBanner(`Từ chối ${item.action_id} thất bại: ${res.error}`);
+      return;
+    }
+    setBanner(`Đã từ chối/hủy đề xuất ${item.action_id} -> ${res.data?.state || 'CANCELLED'}.`);
     await loadAll();
   }
 
@@ -580,10 +711,33 @@ export function AssistantV4Panel() {
     );
     setBusyId(null);
     if (!res.ok) {
-      setBanner(`Nạp lại cấu hình V4 thất bại: ${res.error}`);
+      setBanner(`Nạp lại cấu hình thất bại: ${res.error}`);
       return;
     }
-    setBanner('Đã nạp lại cấu hình Personal AI V4 thành công.');
+    setBanner('Đã nạp lại cấu hình Personal AI thành công.');
+    await loadAll();
+  }
+
+  async function handleReindexKnowledge() {
+    setBusyId('reindex-kb');
+    setBanner(null);
+    const res = await fetchLabOpsJson<{
+      documents_reindexed?: number;
+      chunks_reindexed?: number;
+      active_chunks?: number;
+      status?: string;
+    }>('ai-assistant/v5/knowledge/reindex', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+    setBusyId(null);
+    if (!res.ok) {
+      setBanner(`Reindex KB thất bại: ${res.error}`);
+      return;
+    }
+    setBanner(
+      `Đã tái lập chỉ mục KB thành công (${formatV4Scalar(res.data?.documents_reindexed ?? 0)} tài liệu • ${formatV4Scalar(res.data?.active_chunks ?? res.data?.chunks_reindexed ?? 0)} chunks).`
+    );
     await loadAll();
   }
 
@@ -596,6 +750,9 @@ export function AssistantV4Panel() {
     metrics?.notification_ownership?.effective_owner ??
     health?.notification_ownership?.effective_owner ??
     'V2_LEGACY';
+  const isV5Active = v5Status?.ownership === 'V5_ACTIVE' || Boolean(v5Status?.v5_enabled);
+  const kbChunksCount =
+    v5Status?.knowledge_index?.active_chunks ?? v5Status?.knowledge_index?.total_chunks ?? 0;
 
   return (
     <div className='space-y-4 pt-3'>
@@ -603,22 +760,37 @@ export function AssistantV4Panel() {
         <div>
           <h3 className='text-sm font-semibold flex items-center gap-1.5'>
             <IconSparkles className='h-4 w-4 text-primary' />
-            LabOps Personal AI Agent V4 Control Plane
+            LabOps Personal AI Agent {isV5Active ? 'V5' : 'V4 / V5'} Control Plane
           </h3>
           <p className='text-xs text-muted-foreground'>
-            Durable Event Engine • Scoped Memory • Persistent Tasks &amp; Watches • Evidence RCA •
-            R1–R3 Approvals
+            System-Aware Agentic RAG • Durable Event Engine • Scoped Memory • Persistent Tasks &amp;
+            Watches • R1–R4 Approvals
           </p>
         </div>
         <div className='flex flex-wrap items-center gap-2'>
-          <Badge
-            variant={health?.v4_enabled ? 'default' : 'secondary'}
-            className='text-xs font-mono'
-          >
-            V4 Flag: {health?.v4_enabled ? 'ON' : 'OFF (Safe Rollback)'}
-          </Badge>
+          {!isV5Active && (
+            <Badge
+              variant={health?.v4_enabled ? 'default' : 'secondary'}
+              className='text-xs font-mono'
+            >
+              V4 Flag: {health?.v4_enabled ? 'ON' : 'OFF (Safe Rollback)'}
+            </Badge>
+          )}
+          {v5Status && (
+            <>
+              <Badge
+                variant={v5Status.v5_enabled ? 'default' : 'outline'}
+                className='text-xs font-mono'
+              >
+                Engine: {v5Status.ownership}
+              </Badge>
+              <Badge variant='outline' className='text-xs font-mono'>
+                KB: {kbChunksCount} chunks
+              </Badge>
+            </>
+          )}
           <Badge variant='outline' className='text-xs font-mono'>
-            Owner: {formatV4Scalar(effectiveOwner)}
+            Alert Policy: {formatV4Scalar(effectiveOwner)}
           </Badge>
           <Badge variant='outline' className='text-xs font-mono'>
             Watchdog: {health?.watchdog?.coverage_status || 'NOT_CONFIGURED'} (
@@ -627,10 +799,18 @@ export function AssistantV4Panel() {
           <Button
             variant='outline'
             size='sm'
+            onClick={() => void handleReindexKnowledge()}
+            disabled={loading || busyId === 'reindex-kb'}
+          >
+            Reindex KB
+          </Button>
+          <Button
+            variant='outline'
+            size='sm'
             onClick={() => void handleRunRetentionDryRun()}
             disabled={loading || busyId === 'retention-run'}
           >
-            Retention Dry-Run
+            Dọn dẹp Lưu trữ (Dry-Run)
           </Button>
           <Button
             variant='outline'
@@ -642,7 +822,7 @@ export function AssistantV4Panel() {
           </Button>
           <Button variant='outline' size='sm' onClick={() => void loadAll()} disabled={loading}>
             <IconRefresh className={`h-3.5 w-3.5 mr-1 ${loading ? 'animate-spin' : ''}`} />
-            Làm mới V4
+            Làm mới
           </Button>
         </div>
       </div>
@@ -693,7 +873,7 @@ export function AssistantV4Panel() {
           <CardHeader className='pb-2'>
             <CardTitle className='text-sm font-semibold flex items-center gap-1.5'>
               <IconServer className='h-4 w-4' />
-              Outbox &amp; Quota Governor V4
+              Outbox &amp; Quota Governor
             </CardTitle>
             <CardDescription className='text-xs'>
               Fenced claim states &amp; monthly bucket ({formatV4Scalar(metrics?.quota?.month)})
@@ -888,11 +1068,11 @@ export function AssistantV4Panel() {
         <CardHeader className='pb-2'>
           <CardTitle className='text-sm font-semibold flex items-center gap-1.5'>
             <IconKey className='h-4 w-4' />
-            Action Proposals &amp; R1–R3 Confirmation Gate
+            Action Proposals &amp; R1–R4 Confirmation Gate
           </CardTitle>
           <CardDescription className='text-xs'>
-            R1/R2 xác nhận POST hoặc Zalo DM 1-1 mã một lần; R3 bắt buộc Dashboard POST + Step-Up
-            Token
+            R1/R2 xác nhận POST hoặc V5 Natural Confirmation qua Zalo DM 1-1; R3/R4 &amp; thao tác
+            nhạy cảm bắt buộc Dashboard POST + Step-Up Token
           </CardDescription>
         </CardHeader>
         <CardContent className='space-y-2 max-h-72 overflow-y-auto'>
@@ -904,20 +1084,45 @@ export function AssistantV4Panel() {
                 <div className='flex flex-wrap items-center justify-between gap-2'>
                   <div className='flex flex-wrap items-center gap-1.5 font-mono'>
                     <span className='font-bold'>{a.action_id}</span>
+                    {v5Status && (
+                      <Badge variant='secondary' className='text-xs'>
+                        V5:{v5Status.ownership}
+                      </Badge>
+                    )}
                     <Badge
-                      variant={a.risk_tier === 'R3' ? 'destructive' : 'secondary'}
+                      variant={
+                        a.risk_tier === 'R3' || a.risk_tier === 'R4' ? 'destructive' : 'secondary'
+                      }
                       className='text-xs'
                     >
                       {a.risk_tier}
                     </Badge>
                     <Badge variant='outline' className='text-xs'>
-                      {a.state}
+                      {a.outcome_kind || a.state}
                     </Badge>
+                    {a.confirmation_mode === 'DASHBOARD_STEP_UP' &&
+                      a.policy_revision !== 'v5.1' && (
+                        <Badge variant='destructive' className='text-xs'>
+                          STEP-UP
+                        </Badge>
+                      )}
+                    {a.policy_revision === 'v5.1' && (
+                      <Badge variant='default' className='text-xs'>
+                        V5.1 ONE-CLICK
+                      </Badge>
+                    )}
+                    {a.canonical_digest && (
+                      <span className='text-muted-foreground text-xs'>
+                        sha256:{a.canonical_digest.slice(0, 10)}
+                      </span>
+                    )}
                     <span>
                       {a.action_type} ({a.target_type}:{a.target_id})
                     </span>
                   </div>
-                  <span className='text-muted-foreground font-mono'>by @{a.actor_id}</span>
+                  <span className='text-muted-foreground font-mono'>
+                    by @{a.requester_id || a.actor_id}
+                  </span>
                 </div>
                 {a.reason && <div className='text-muted-foreground'>Lý do: {a.reason}</div>}
                 {a.state === 'PENDING_CONFIRMATION' && (
@@ -936,23 +1141,45 @@ export function AssistantV4Panel() {
                       placeholder='Ghi chú xác nhận...'
                       className='text-xs h-8 max-w-xs'
                     />
-                    {a.risk_tier === 'R3' && (
-                      <Input
-                        id={`v4-stepup-password-${a.action_id}`}
-                        name={`v4StepUpPassword_${a.action_id}`}
-                        aria-label='Mật khẩu Admin Step-Up cho hành động R3'
-                        type='password'
-                        value={stepUpPasswordByAction[a.action_id] || ''}
-                        onChange={(e) =>
-                          setStepUpPasswordByAction((prev) => ({
-                            ...prev,
-                            [a.action_id]: e.target.value
-                          }))
-                        }
-                        placeholder='Mật khẩu Admin Step-Up (R3)'
-                        className='text-xs h-8 max-w-xs'
-                      />
-                    )}
+                    {a.policy_revision !== 'v5.1' &&
+                      a.unit_kind !== 'PLAN_V51' &&
+                      (a.risk_tier === 'R3' ||
+                        a.risk_tier === 'R4' ||
+                        a.confirmation_mode === 'DASHBOARD_STEP_UP') && (
+                        <Input
+                          id={`v4-stepup-password-${a.action_id}`}
+                          name={`v4StepUpPassword_${a.action_id}`}
+                          aria-label='Mật khẩu Admin Step-Up cho hành động nhạy cảm'
+                          type='password'
+                          value={stepUpPasswordByAction[a.action_id] || ''}
+                          onChange={(e) =>
+                            setStepUpPasswordByAction((prev) => ({
+                              ...prev,
+                              [a.action_id]: e.target.value
+                            }))
+                          }
+                          placeholder={`Mật khẩu Admin Step-Up (${a.risk_tier})`}
+                          className='text-xs h-8 max-w-xs'
+                        />
+                      )}
+                    {a.policy_revision !== 'v5.1' &&
+                      a.unit_kind !== 'PLAN_V51' &&
+                      a.typed_phrase_required && (
+                        <Input
+                          id={`v4-typed-phrase-${a.action_id}`}
+                          name={`v4TypedPhrase_${a.action_id}`}
+                          aria-label='Cụm xác nhận bắt buộc cho R4'
+                          value={typedPhraseByAction[a.action_id] || ''}
+                          onChange={(e) =>
+                            setTypedPhraseByAction((prev) => ({
+                              ...prev,
+                              [a.action_id]: e.target.value
+                            }))
+                          }
+                          placeholder={a.typed_phrase_required}
+                          className='text-xs h-8 max-w-xs font-mono'
+                        />
+                      )}
                     <Button
                       size='sm'
                       className='h-8 text-xs'
@@ -961,6 +1188,16 @@ export function AssistantV4Panel() {
                     >
                       <IconCheck className='h-3.5 w-3.5 mr-1' />
                       Xác nhận POST
+                    </Button>
+                    <Button
+                      size='sm'
+                      variant='outline'
+                      className='h-8 text-xs'
+                      disabled={busyId === a.action_id}
+                      onClick={() => void handleRejectApproval(a)}
+                    >
+                      <IconBan className='h-3.5 w-3.5 mr-1' />
+                      Từ chối / Hủy
                     </Button>
                   </div>
                 )}
@@ -1058,7 +1295,7 @@ export function AssistantV4Panel() {
               <Input
                 id='v4-pref-key-input'
                 name='v4PrefKey'
-                aria-label='Tên khóa tùy chọn AI V4'
+                aria-label='Tên khóa tùy chọn Trợ lý AI'
                 value={prefKey}
                 onChange={(e) => setPrefKey(e.target.value)}
                 placeholder='key'
@@ -1067,7 +1304,7 @@ export function AssistantV4Panel() {
               <Input
                 id='v4-pref-val-input'
                 name='v4PrefValue'
-                aria-label='Giá trị tùy chọn AI V4'
+                aria-label='Giá trị tùy chọn Trợ lý AI'
                 value={prefVal}
                 onChange={(e) => setPrefVal(e.target.value)}
                 placeholder='value'

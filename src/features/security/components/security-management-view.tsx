@@ -284,14 +284,14 @@ export function SecurityManagementView() {
             <table className='w-full text-left text-xs'>
               <thead>
                 <tr className='border-b text-muted-foreground font-semibold bg-muted/20'>
-                  <th className='py-2.5 px-3'>Mã yêu cầu & Repository</th>
-                  <th className='py-2.5 px-3'>Commit SHA</th>
-                  <th className='py-2.5 px-3'>Người gửi</th>
-                  <th className='py-2.5 px-3'>Phát hiện rủi ro</th>
-                  <th className='py-2.5 px-3 whitespace-nowrap'>Trạng thái Clone</th>
-                  <th className='py-2.5 px-3 whitespace-nowrap'>Kiểm duyệt sau Clone</th>
-                  <th className='py-2.5 px-3'>Thời gian</th>
-                  <th className='py-2.5 px-3 text-right'>Hành động</th>
+                  <th className='py-2.5 px-2'>Mã yêu cầu &amp; Repository</th>
+                  <th className='py-2.5 px-2 whitespace-nowrap'>Commit</th>
+                  <th className='py-2.5 px-2 whitespace-nowrap'>Người gửi</th>
+                  <th className='py-2.5 px-2 whitespace-nowrap'>Phát hiện rủi ro</th>
+                  <th className='py-2.5 px-2 whitespace-nowrap'>Trạng thái Clone</th>
+                  <th className='py-2.5 px-2 whitespace-nowrap'>Hậu kiểm</th>
+                  <th className='py-2.5 px-2 whitespace-nowrap'>Thời gian</th>
+                  <th className='py-2.5 px-2 text-right whitespace-nowrap'>Hành động</th>
                 </tr>
               </thead>
               <tbody className='divide-y divide-border/60'>
@@ -304,60 +304,97 @@ export function SecurityManagementView() {
                     </td>
                   </tr>
                 ) : (
-                  requests.map((r) => (
-                    <tr key={r.id} className='hover:bg-muted/30 transition-colors'>
-                      <td className='py-3 px-3'>
-                        <div className='font-bold font-mono text-foreground flex items-center gap-1.5'>
-                          <Icons.github className='size-4 text-muted-foreground shrink-0' />
-                          {r.repo_name || r.canonical_repo}
-                        </div>
-                        <div className='text-xs text-muted-foreground font-mono mt-0.5 truncate max-w-xs'>
-                          {r.canonical_repo}
-                        </div>
-                      </td>
+                  requests.map((r) => {
+                    const misconfigCount = r.report?.misconfig_high_count || 0;
+                    const findingsCount = r.report?.findings?.length || 0;
+                    const secretsCount = r.report?.secrets_count || 0;
+                    const critCount = r.report?.vulnerabilities?.critical || 0;
+                    const highCount = r.report?.vulnerabilities?.high || 0;
+                    const hasAnyRisk =
+                      secretsCount > 0 ||
+                      critCount > 0 ||
+                      highCount > 0 ||
+                      misconfigCount > 0 ||
+                      findingsCount > 0 ||
+                      r.report?.verdict === 'REVIEW_REQUIRED' ||
+                      r.report?.verdict === 'BLOCKED';
+                    const hasSpecificRiskBadges =
+                      secretsCount > 0 || critCount > 0 || highCount > 0 || misconfigCount > 0;
+                    return (
+                      <tr key={r.id} className='hover:bg-muted/30 transition-colors'>
+                        <td className='py-2.5 px-2 max-w-[200px]'>
+                          <div className='font-bold font-mono text-foreground flex items-center gap-1.5 truncate'>
+                            <Icons.github className='size-4 text-muted-foreground shrink-0' />
+                            <span className='truncate' title={r.repo_name || r.canonical_repo}>
+                              {r.repo_name || r.canonical_repo}
+                            </span>
+                          </div>
+                          <div
+                            className='text-xs text-muted-foreground font-mono mt-0.5 truncate'
+                            title={r.canonical_repo}
+                          >
+                            {r.canonical_repo}
+                          </div>
+                        </td>
 
-                      <td className='py-3 px-3 font-mono text-xs'>
-                        {r.commit_sha ? (
-                          <span className='bg-muted px-1.5 py-0.5 rounded-sm'>
-                            {r.commit_sha.slice(0, 8)}
-                          </span>
-                        ) : (
-                          <span className='text-muted-foreground italic'>Đang phân giải...</span>
-                        )}
-                      </td>
+                        <td className='py-2.5 px-2 font-mono text-xs whitespace-nowrap'>
+                          {r.commit_sha ? (
+                            <span className='bg-muted px-1.5 py-0.5 rounded-sm'>
+                              {r.commit_sha.slice(0, 8)}
+                            </span>
+                          ) : (
+                            <span className='text-muted-foreground italic'>Đang phân giải...</span>
+                          )}
+                        </td>
 
-                      <td className='py-3 px-3 font-mono text-xs'>@{r.submitted_by}</td>
+                        <td className='py-2.5 px-2 font-mono text-xs whitespace-nowrap'>
+                          @{r.submitted_by}
+                        </td>
 
-                      <td className='py-3 px-3'>
-                        {r.report ? (
-                          <div className='flex items-center gap-1 text-xs font-mono'>
-                            {r.report.secrets_count > 0 && (
-                              <Badge
-                                variant='outline'
-                                className='bg-rose-500/15 text-rose-700 dark:text-rose-400 border-rose-500/40 px-1 py-0'
-                              >
-                                {r.report.secrets_count} Secret
-                              </Badge>
-                            )}
-                            {r.report.vulnerabilities.critical > 0 && (
-                              <Badge
-                                variant='outline'
-                                className='bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30 px-1 py-0'
-                              >
-                                {r.report.vulnerabilities.critical} Crit
-                              </Badge>
-                            )}
-                            {r.report.vulnerabilities.high > 0 && (
-                              <Badge
-                                variant='outline'
-                                className='bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30 px-1 py-0'
-                              >
-                                {r.report.vulnerabilities.high} High
-                              </Badge>
-                            )}
-                            {r.report.secrets_count === 0 &&
-                              r.report.vulnerabilities.critical === 0 &&
-                              r.report.vulnerabilities.high === 0 && (
+                        <td className='py-2.5 px-2'>
+                          {r.report ? (
+                            <div className='flex flex-wrap items-center gap-1 text-xs font-mono'>
+                              {secretsCount > 0 && (
+                                <Badge
+                                  variant='outline'
+                                  className='bg-rose-500/15 text-rose-700 dark:text-rose-400 border-rose-500/40 px-1 py-0'
+                                >
+                                  {secretsCount} Secret
+                                </Badge>
+                              )}
+                              {critCount > 0 && (
+                                <Badge
+                                  variant='outline'
+                                  className='bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30 px-1 py-0'
+                                >
+                                  {critCount} Crit
+                                </Badge>
+                              )}
+                              {highCount > 0 && (
+                                <Badge
+                                  variant='outline'
+                                  className='bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30 px-1 py-0'
+                                >
+                                  {highCount} High
+                                </Badge>
+                              )}
+                              {misconfigCount > 0 && (
+                                <Badge
+                                  variant='outline'
+                                  className='bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40 px-1 py-0'
+                                >
+                                  {misconfigCount} Misconfig
+                                </Badge>
+                              )}
+                              {!hasSpecificRiskBadges && findingsCount > 0 && (
+                                <Badge
+                                  variant='outline'
+                                  className='bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40 px-1 py-0'
+                                >
+                                  {findingsCount} Phát hiện
+                                </Badge>
+                              )}
+                              {!hasAnyRisk && (
                                 <Badge
                                   variant='outline'
                                   className='bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 px-1 py-0'
@@ -365,66 +402,75 @@ export function SecurityManagementView() {
                                   Sạch (Clean)
                                 </Badge>
                               )}
-                          </div>
-                        ) : (
-                          <span className='text-muted-foreground text-xs'>Chưa có dữ liệu</span>
-                        )}
-                      </td>
+                              {hasAnyRisk && !hasSpecificRiskBadges && findingsCount === 0 && (
+                                <Badge
+                                  variant='outline'
+                                  className='bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40 px-1 py-0'
+                                >
+                                  Cảnh báo chính sách
+                                </Badge>
+                              )}
+                            </div>
+                          ) : (
+                            <span className='text-muted-foreground text-xs'>Chưa có dữ liệu</span>
+                          )}
+                        </td>
 
-                      <td className='py-3 px-3 whitespace-nowrap'>
-                        <CloneStatusBadge req={r} />
-                      </td>
+                        <td className='py-2.5 px-2 whitespace-nowrap'>
+                          <CloneStatusBadge req={r} />
+                        </td>
 
-                      <td className='py-3 px-3 whitespace-nowrap'>
-                        <PostCloneReviewBadge req={r} />
-                      </td>
+                        <td className='py-2.5 px-2 whitespace-nowrap'>
+                          <PostCloneReviewBadge req={r} />
+                        </td>
 
-                      <td className='py-3 px-3 text-xs text-muted-foreground'>
-                        {r.submitted_at ? new Date(r.submitted_at).toLocaleTimeString() : '—'}
-                      </td>
+                        <td className='py-2.5 px-2 text-xs text-muted-foreground whitespace-nowrap'>
+                          {r.submitted_at ? new Date(r.submitted_at).toLocaleTimeString() : '—'}
+                        </td>
 
-                      <td className='py-3 px-3 text-right'>
-                        <div className='flex items-center justify-end gap-1.5'>
-                          <Button
-                            size='sm'
-                            variant='outline'
-                            onClick={() => setSelectedReq(r)}
-                            className='h-7 text-xs px-2'
-                          >
-                            Chi tiết
-                          </Button>
-                          {(resolvePostCloneReviewStatus(r) === 'SCAN_FAILED' ||
-                            r.state === 'FAILED') && (
+                        <td className='py-2.5 px-2 text-right whitespace-nowrap'>
+                          <div className='flex flex-wrap items-center justify-end gap-1'>
                             <Button
                               size='sm'
                               variant='outline'
-                              disabled={rescanningId === r.id}
-                              onClick={() => void handleRescan(r.id)}
+                              onClick={() => setSelectedReq(r)}
                               className='h-7 text-xs px-2'
                             >
-                              {rescanningId === r.id ? 'Đang quét...' : 'Quét lại'}
+                              Chi tiết
                             </Button>
-                          )}
-                          {(resolvePostCloneReviewStatus(r) === 'REVIEW_REQUIRED' ||
-                            resolvePostCloneReviewStatus(r) === 'SCAN_FAILED' ||
-                            r.state === 'FAILED') && (
-                            <Button
-                              size='sm'
-                              onClick={() => {
-                                setSelectedReq(r);
-                                setDecisionType('APPROVED');
-                                setDecisionModalOpen(true);
-                              }}
-                              className='h-7 text-xs px-2 bg-emerald-600 hover:bg-emerald-700 text-white'
-                              title='Phê duyệt repo này và không cảnh báo lại nữa'
-                            >
-                              Duyệt
-                            </Button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                            {(resolvePostCloneReviewStatus(r) === 'SCAN_FAILED' ||
+                              r.state === 'FAILED') && (
+                              <Button
+                                size='sm'
+                                variant='outline'
+                                disabled={rescanningId === r.id}
+                                onClick={() => void handleRescan(r.id)}
+                                className='h-7 text-xs px-2'
+                              >
+                                {rescanningId === r.id ? 'Đang quét...' : 'Quét lại'}
+                              </Button>
+                            )}
+                            {(resolvePostCloneReviewStatus(r) === 'REVIEW_REQUIRED' ||
+                              resolvePostCloneReviewStatus(r) === 'SCAN_FAILED' ||
+                              r.state === 'FAILED') && (
+                              <Button
+                                size='sm'
+                                onClick={() => {
+                                  setSelectedReq(r);
+                                  setDecisionType('APPROVED');
+                                  setDecisionModalOpen(true);
+                                }}
+                                className='h-7 text-xs px-2 bg-emerald-600 hover:bg-emerald-700 text-white'
+                                title='Phê duyệt repo này và không cảnh báo lại nữa'
+                              >
+                                Duyệt
+                              </Button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

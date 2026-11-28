@@ -13,7 +13,7 @@ const baseConfig: NextConfig = {
   ],
   experimental: {
     agentUpgrade: 'security'
-  } as any,
+  } as NextConfig['experimental'] & { agentUpgrade?: string },
   output: process.env.BUILD_STANDALONE === 'true' ? 'standalone' : undefined,
   images: {
     remotePatterns: [

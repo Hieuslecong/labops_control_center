@@ -111,18 +111,20 @@ export function OrgSwitcher() {
                   : 'visible max-w-full overflow-hidden opacity-100'
               }`}
             >
-              <div className='flex items-center justify-between gap-1 min-w-0'>
-                <span className='truncate font-bold tracking-tight text-xs'>LabOps Control</span>
+              <span className='truncate font-bold tracking-tight text-xs leading-tight'>
+                LabOps Control
+              </span>
+              <div className='flex items-center gap-1.5 min-w-0 mt-0.5'>
                 <Badge
                   variant='outline'
                   className={`${statusBadgeClass} shrink-0 whitespace-nowrap`}
                 >
                   {statusLabel}
                 </Badge>
+                <span className='text-sidebar-foreground/70 truncate text-xs font-normal'>
+                  {selectedCluster.name}
+                </span>
               </div>
-              <span className='text-sidebar-foreground/70 truncate text-xs font-normal'>
-                {selectedCluster.name}
-              </span>
             </div>
             <Icons.chevronsUpDown
               className={`ml-auto shrink-0 size-4 transition-all duration-200 ease-in-out text-sidebar-foreground/60 ${

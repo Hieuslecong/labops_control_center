@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from app.adapters.process_monitor_adapter import is_numeric_or_raw_id
 from app.db.models import AgentToolAuditRecord
 from app.db.session import DatabaseManager
 from app.services.zalo_assistant.identity_rbac import ZaloPrincipal
@@ -818,7 +819,16 @@ class SREAgentRunner:
                 lines.append(f"• Tác vụ đang chạy: {res.get('running_count', len(jobs))}")
                 by_owner: Dict[str, Dict[str, Any]] = {}
                 for j in jobs:
-                    owner = str(j.get("owner") or "unknown")
+                    raw_owner = str(j.get("owner") or j.get("user") or "").strip()
+                    owner = (
+                        "unknown"
+                        if (
+                            not raw_owner
+                            or raw_owner.lower() in {"unknown", "unattributed", "chưa xác định", "chưa ánh xạ"}
+                            or is_numeric_or_raw_id(raw_owner)
+                        )
+                        else raw_owner
+                    )
                     bucket = by_owner.setdefault(owner, {"count": 0, "vram": 0, "names": []})
                     bucket["count"] += 1
                     bucket["vram"] += int(j.get("vram_mb") or 0)
@@ -827,7 +837,8 @@ class SREAgentRunner:
                         bucket["names"].append(jname)
                 for owner, info in sorted(by_owner.items(), key=lambda kv: (-kv[1]["vram"], -kv[1]["count"]))[:5]:
                     names_txt = ", ".join(info["names"][:3]) if info["names"] else "tiến trình"
-                    lines.append(f"  - @{owner}: {info['count']} tác vụ ({names_txt}) — Tổng VRAM: {info['vram']:,} MiB")
+                    owner_disp = "Chưa ánh xạ" if owner == "unknown" else f"@{owner}"
+                    lines.append(f"  - {owner_disp}: {info['count']} tác vụ ({names_txt}) — Tổng VRAM: {info['vram']:,} MiB")
             elif tname == "get_metrics_history":
                 lines.append(
                     f"• Chỉ số 24h: Khả dụng {res.get('availability_percent') or 'N/A'}% | CPU đỉnh {res.get('cpu_peak_percent') or 'N/A'}%"

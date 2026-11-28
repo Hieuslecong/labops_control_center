@@ -819,7 +819,7 @@ export interface AuditLog {
   targetType: string;
   targetId: string;
   timestamp: string;
-  result: 'SUCCESS' | 'FAILED' | 'WARNING';
+  result: 'SUCCESS' | 'FAILED' | 'WARNING' | 'DENIED';
   correlationId: string;
   details: string;
 }

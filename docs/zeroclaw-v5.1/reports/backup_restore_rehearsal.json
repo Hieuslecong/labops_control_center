@@ -1,0 +1,13 @@
+{
+  "live_db": "/home/aiot-ws1/projects/labops_control_center/backend/data/labops_v2.sqlite3",
+  "live_db_exists": true,
+  "backup_ms": 657.12,
+  "backup_bytes": 75608064,
+  "restore_ms": 568.49,
+  "integrity_check": "ok",
+  "alembic_version": "0006_labops_personal_ai_v5",
+  "table_count": 62,
+  "rollback_execution_preserved_and_reconciled": true,
+  "rollback_ownership": "V5_ACTIVE",
+  "total_rehearsal_ms": 12201.74
+}

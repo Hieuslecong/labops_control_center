@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
@@ -13,11 +14,46 @@ from pydantic import BaseModel
 
 from app.api.dependencies import require_admin, require_user
 from app.core.security import AuthError, Principal, verify_step_up_token
+from app.db.models import AuditEventRecord
 from app.services.assistant_v4.task_scheduler import WatchSpec
 from app.services.zalo_assistant import zalo_assistant_service
 from app.services.zalo_assistant.identity_rbac import ZaloPrincipal
 
 router = APIRouter()
+
+
+def _record_v5_audit_event(
+    v4: Any,
+    *,
+    actor: str,
+    action: str,
+    target_type: str,
+    target_id: str,
+    result: str,
+    details: str,
+) -> None:
+    """Persist an isolated V4/V5 operational audit record directly into v4.db."""
+    db = getattr(v4, "db", None)
+    if db is None:
+        return
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with db.session_scope() as session:
+            session.add(
+                AuditEventRecord(
+                    id=f"aud-{uuid.uuid4().hex[:10]}",
+                    timestamp=now_iso,
+                    actor=str(actor or "system")[:128],
+                    action=str(action)[:96],
+                    target_type=str(target_type)[:48],
+                    target_id=str(target_id)[:128],
+                    result=str(result)[:32],
+                    correlation_id=f"corr-{uuid.uuid4().hex[:12]}",
+                    details=str(details or "")[:500],
+                )
+            )
+    except Exception:
+        pass
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -452,6 +488,12 @@ class V4InvestigationFeedbackRequest(BaseModel):
 class V4ApprovalConfirmRequest(BaseModel):
     reason: str = ""
     step_up_token: Optional[str] = None
+    typed_confirmation: Optional[str] = None
+    expected_version: Optional[int] = None
+
+
+class V5ApprovalRejectRequest(BaseModel):
+    reason: str = "REJECTED_ON_DASHBOARD"
 
 
 class V4PreferenceUpdateRequest(BaseModel):
@@ -507,12 +549,23 @@ async def run_v4_retention(
     principal: Principal = Depends(require_admin),
 ):
     v4 = _require_v4()
-    return await asyncio.to_thread(
+    res = await asyncio.to_thread(
         v4.retention.run,
         dry_run=True if req.dry_run is None and not getattr(v4.config.retention, "enabled", False) else req.dry_run,
         force=req.force,
         actor=principal.username,
     )
+    await asyncio.to_thread(
+        _record_v5_audit_event,
+        v4,
+        actor=principal.username,
+        action="V5_RETENTION_RUN",
+        target_type="AI_ASSISTANT",
+        target_id="retention",
+        result="SUCCESS",
+        details=f"dry_run={res.get('dry_run')} | status={res.get('status')} | candidates={res.get('total_candidates', 0)}",
+    )
+    return res
 
 
 @router.post("/v4/config/reload", summary="Nạp lại cấu hình YAML/env cho V4 facade (Chỉ Admin)")
@@ -575,6 +628,16 @@ async def create_v4_task(req: V4TaskCreateRequest, principal: Principal = Depend
             missed_run_policy=req.missed_run_policy,
             recipient_id=req.recipient_id or principal.username,
         )
+        await asyncio.to_thread(
+            _record_v5_audit_event,
+            v4,
+            actor=principal.username,
+            action="V5_TASK_CREATE",
+            target_type="AI_TASK",
+            target_id=str(task.get("id") or "task"),
+            result="SUCCESS",
+            details=f"title={req.title[:80]} | recipient={req.recipient_id or principal.username}",
+        )
         return {"task": task}
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -596,6 +659,16 @@ async def cancel_v4_task(
             actor_id=principal.username,
             actor_role=principal.role,
             reason=req.reason,
+        )
+        await asyncio.to_thread(
+            _record_v5_audit_event,
+            v4,
+            actor=principal.username,
+            action="V5_TASK_CANCEL",
+            target_type="AI_TASK",
+            target_id=task_id,
+            result="SUCCESS",
+            details=f"reason={req.reason[:120]}",
         )
         return {"task": task}
     except LookupError as exc:
@@ -644,6 +717,16 @@ async def create_v4_watch(req: V4WatchCreateRequest, principal: Principal = Depe
             spec=spec,
             title=req.title,
         )
+        await asyncio.to_thread(
+            _record_v5_audit_event,
+            v4,
+            actor=principal.username,
+            action="V5_WATCH_CREATE",
+            target_type="AI_WATCH",
+            target_id=str(task.get("id") or req.target_id),
+            result="SUCCESS",
+            details=f"metric={req.metric} {req.comparator} {req.threshold}{req.unit} | target={req.target_id}",
+        )
         return {"watch": task}
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -665,6 +748,16 @@ async def cancel_v4_watch(
             actor_id=principal.username,
             actor_role=principal.role,
             reason=req.reason,
+        )
+        await asyncio.to_thread(
+            _record_v5_audit_event,
+            v4,
+            actor=principal.username,
+            action="V5_WATCH_CANCEL",
+            target_type="AI_WATCH",
+            target_id=task_id,
+            result="SUCCESS",
+            details=f"reason={req.reason[:120]}",
         )
         return {"watch": task}
     except LookupError as exc:
@@ -712,10 +805,10 @@ async def submit_v4_investigation_feedback(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@router.get("/v4/approvals", summary="Danh sách Action Proposals chờ xác nhận V4")
+@router.get("/v4/approvals", summary="Danh sách Action Proposals chờ xác nhận V4 (Chỉ Admin)")
 async def list_v4_approvals(
     limit: int = Query(default=50, ge=1, le=200),
-    principal: Principal = Depends(require_user),
+    principal: Principal = Depends(require_admin),
 ):
     v4 = _require_v4()
     items = await asyncio.to_thread(
@@ -727,7 +820,7 @@ async def list_v4_approvals(
     return {"approvals": items}
 
 
-@router.post("/v4/approvals/{action_id}/confirm", summary="Xác nhận thực thi Action Proposal qua Dashboard POST (Chỉ Admin, Step-Up với R3)")
+@router.post("/v4/approvals/{action_id}/confirm", summary="Xác nhận thực thi Action Proposal qua Dashboard POST (Chỉ Admin, Step-Up với R3/R4/DASHBOARD_STEP_UP)")
 async def confirm_v4_approval(
     action_id: str,
     req: V4ApprovalConfirmRequest,
@@ -741,7 +834,11 @@ async def confirm_v4_approval(
         raise HTTPException(status_code=404, detail=f"Action proposal '{action_id}' not found")
 
     step_up_ok = False
-    if str(match.get("risk_tier") or "").upper() == "R3":
+    requires_step_up = (
+        str(match.get("risk_tier") or "").upper() in {"R3", "R4"}
+        or str(match.get("confirmation_mode") or "").upper() == "DASHBOARD_STEP_UP"
+    )
+    if requires_step_up:
         tok = (x_labops_step_up_token or x_step_up_token or req.step_up_token or "").strip()
         try:
             verify_step_up_token(
@@ -762,6 +859,7 @@ async def confirm_v4_approval(
             actor_role=principal.role,
             step_up_ok=step_up_ok,
             reason=req.reason,
+            typed_confirmation=req.typed_confirmation or "",
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -850,3 +948,386 @@ async def ingest_v4_github_webhook(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# LabOps Personal AI V5 Additive Control Center API (/api/v1/ai-assistant/v5/*)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/v5/status", summary="Trạng thái V5 Ownership, KB Index, 9Router & Capabilities (Chỉ Admin)")
+async def get_v5_status(principal: Principal = Depends(require_admin)):
+    v4 = _require_v4()
+    health = await asyncio.to_thread(v4.get_health)
+    kb_health = await asyncio.to_thread(v4.kb.get_index_health)
+    ownership = await asyncio.to_thread(v4.get_execution_ownership)
+    return {
+        "ownership": ownership,
+        "v5_enabled": bool(getattr(v4.config, "v5_enabled", False)),
+        "v5_strict_read_gate": bool(getattr(v4.config, "v5_strict_read_gate", False)),
+        "v5_natural_confirmation": bool(getattr(v4.config, "v5_natural_confirmation", False)),
+        "v5_shadow_mode": bool(ownership == "V5_SHADOW"),
+        "allows_operational_dispatch": bool(v4.config.allows_ai_operational_dispatch()),
+        "health": health,
+        "knowledge_index": kb_health,
+    }
+
+
+@router.get("/v5/approvals", summary="Hàng đợi phê duyệt V5 (Chỉ Admin, ẩn hoàn toàn bí mật/OTP)")
+async def list_v5_approvals(
+    limit: int = Query(default=50, ge=1, le=200),
+    principal: Principal = Depends(require_admin),
+):
+    v4 = _require_v4()
+    items = await asyncio.to_thread(
+        v4.approvals.list_proposals,
+        actor_id=principal.username,
+        is_admin=principal.is_admin,
+        limit=limit,
+    )
+    return {"approvals": items}
+
+
+@router.post("/v5/approvals/{action_id}/approve", summary="Phê duyệt một ApprovalUnit V5 từ Dashboard (R3/R4/STEP_UP bắt buộc Step-Up)")
+async def approve_v5_unit(
+    action_id: str,
+    req: V4ApprovalConfirmRequest,
+    response: Response,
+    x_labops_step_up_token: Optional[str] = Header(default=None, alias="X-LabOps-Step-Up-Token"),
+    x_step_up_token: Optional[str] = Header(default=None, alias="X-Step-Up-Token"),
+    principal: Principal = Depends(require_admin),
+):
+    v4 = _require_v4()
+    match = await asyncio.to_thread(v4.approvals.get_proposal, action_id)
+    if match is None:
+        raise HTTPException(status_code=404, detail=f"Approval unit '{action_id}' not found")
+
+    step_up_ok = False
+    requires_step_up = (
+        str(match.get("risk_tier") or "").upper() in {"R3", "R4"}
+        or str(match.get("confirmation_mode") or "").upper() == "DASHBOARD_STEP_UP"
+    )
+    if requires_step_up:
+        tok = (x_labops_step_up_token or x_step_up_token or req.step_up_token or "").strip()
+        try:
+            verify_step_up_token(
+                tok,
+                expected_username=principal.username,
+                expected_action="v4_confirm_action",
+                expected_target_id=action_id,
+            )
+            step_up_ok = True
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+
+    try:
+        res = await asyncio.to_thread(
+            v4.approvals.approve_v5_dashboard_unit,
+            action_id=action_id,
+            actor_username=principal.username,
+            actor_role=principal.role,
+            step_up_ok=step_up_ok,
+            expected_version=req.expected_version,
+            reason=req.reason,
+            typed_confirmation=req.typed_confirmation or "",
+        )
+        if res.get("execute_read_bundle"):
+            zp = _principal_to_zalo(principal)
+            bundle_out = await asyncio.to_thread(
+                v4.tools.execute_approved_read_bundle,
+                permit=res["permit"],
+                steps=res["read_steps"],
+                principal=zp,
+                correlation_id=action_id,
+                source="dashboard",
+                question=match.get("reason") or "Dashboard approved read bundle",
+                chat_id="dashboard",
+            )
+            results = list(bundle_out.get("results") or [])
+            statuses = {
+                str(
+                    (
+                        r.get("evidence") if isinstance(r, dict) and isinstance(r.get("evidence"), dict) else (r if isinstance(r, dict) else {})
+                    ).get("status")
+                    or "UNKNOWN"
+                ).upper()
+                for r in results
+            }
+            okind = (
+                "FAILED"
+                if (not results or statuses <= {"ERROR", "DENIED"})
+                else ("PARTIAL" if ("PARTIAL" in statuses or (statuses & {"ERROR", "DENIED", "UNKNOWN"})) else "VERIFIED_SUCCEEDED")
+            )
+            await asyncio.to_thread(v4.approvals.mark_v5_read_bundle_outcome, action_id, outcome_kind=okind)
+            return {"action_id": action_id, "state": "SUCCEEDED" if okind == "VERIFIED_SUCCEEDED" else okind, "outcome_kind": okind, "outcome_verified": (okind == "VERIFIED_SUCCEEDED"), "evidence": results}
+        if str(res.get("outcome_kind") or "").upper() == "ACCEPTED":
+            response.status_code = 202
+        return res
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/v5/approvals/{action_id}/reject", summary="Từ chối/hủy đề xuất đang chờ V5 (Chỉ Admin, không hủy tác vụ đang thực thi)")
+async def reject_v5_unit(
+    action_id: str,
+    req: V5ApprovalRejectRequest,
+    principal: Principal = Depends(require_admin),
+):
+    v4 = _require_v4()
+    try:
+        res = await asyncio.to_thread(
+            v4.approvals.cancel_proposal,
+            action_id,
+            actor_id=principal.username,
+            reason=req.reason,
+            is_admin=principal.is_admin,
+        )
+        if res.get("already_executing"):
+            raise HTTPException(status_code=409, detail="Đề xuất đang được thực thi nên không thể hủy.")
+        return res
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/v5/executions", summary="Lịch sử thực thi và hậu kiểm V5")
+async def list_v5_executions(
+    limit: int = Query(default=50, ge=1, le=200),
+    principal: Principal = Depends(require_admin),
+):
+    v4 = _require_v4()
+    items = await asyncio.to_thread(v4.approvals.list_v5_executions, limit=limit)
+    return {"executions": items}
+
+
+@router.get("/v5/workflows/{task_id}", summary="Trạng thái DAG Workflow V5")
+async def get_v5_workflow(task_id: str, principal: Principal = Depends(require_user)):
+    v4 = _require_v4()
+    wf = await asyncio.to_thread(v4.workflows.get_workflow_status, task_id)
+    if wf is None:
+        raise HTTPException(status_code=404, detail=f"Workflow '{task_id}' not found")
+    if not principal.is_admin and wf.get("requester_id") != principal.username:
+        raise HTTPException(status_code=403, detail="Forbidden workflow access")
+    return wf
+
+
+@router.post("/v5/workflows/{task_id}/cancel", summary="Hủy DAG Workflow đang chờ V5")
+async def cancel_v5_workflow(task_id: str, principal: Principal = Depends(require_user)):
+    v4 = _require_v4()
+    try:
+        return await asyncio.to_thread(
+            v4.workflows.cancel_workflow_task,
+            task_id,
+            actor_id=principal.username,
+            is_admin=principal.is_admin,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/v5/capabilities", summary="Danh sách năng lực suy diễn động theo RBAC & cấu hình V5")
+async def get_v5_capabilities(principal: Principal = Depends(require_user)):
+    v4 = _require_v4()
+    zp = _principal_to_zalo(principal)
+    caps = await asyncio.to_thread(v4.tools.get_derived_capability_view, zp, config=v4.config)
+    return {"capabilities": caps}
+
+
+@router.get("/v5/knowledge/health", summary="Sức khỏe chỉ mục Knowledge Base V5 (Chỉ Admin)")
+async def get_v5_knowledge_health(principal: Principal = Depends(require_admin)):
+    v4 = _require_v4()
+    return await asyncio.to_thread(v4.kb.get_index_health)
+
+
+@router.post("/v5/knowledge/reindex", summary="Tái đánh chỉ mục Knowledge Base V5 & FTS5 (Chỉ Admin)")
+async def reindex_v5_knowledge(principal: Principal = Depends(require_admin)):
+    v4 = _require_v4()
+    res = await asyncio.to_thread(v4.kb.reindex_all)
+    await asyncio.to_thread(
+        _record_v5_audit_event,
+        v4,
+        actor=principal.username,
+        action="V5_KB_REINDEX",
+        target_type="KNOWLEDGE_BASE",
+        target_id="v5_knowledge_chunks",
+        result="SUCCESS",
+        details=f"Reindex {res.get('documents_reindexed', 0)} tài liệu / {res.get('chunks_reindexed', 0)} chunks.",
+    )
+    return res
+
+
+@router.get("/v5/audits", summary="Nhật ký kiểm toán quyết định xác nhận Admin V5 (Chỉ Admin, đã che bí mật)")
+async def list_v5_decision_audits(
+    limit: int = Query(default=50, ge=1, le=200),
+    principal: Principal = Depends(require_admin),
+):
+    v4 = _require_v4()
+    items = await asyncio.to_thread(v4.approvals.list_v5_decision_audits, limit=limit)
+    return {"audits": items}
+
+
+# ==============================================================================
+# LabOps V5.1 Restricted ZeroClaw Operations Routes (`SEED-018..023`, `SEED-035..050`)
+# ==============================================================================
+
+
+class V51PlanApproveRequest(BaseModel):
+    expected_plan_sha256: Optional[str] = None
+    reason: str = "Approved via Dashboard one-click confirmation"
+
+
+class V51PlanCancelRequest(BaseModel):
+    reason: str = "Cancelled via Dashboard"
+
+
+@router.get("/v5.1/status", summary="Trạng thái runtime V5.1 / ZeroClaw và capability probe")
+async def get_v51_status(principal: Principal = Depends(require_user)):
+    v4 = _require_v4()
+    return await asyncio.to_thread(v4.v51_router.get_health_sync)
+
+
+@router.get("/v5.1/capabilities", summary="Danh sách năng lực thực tế V5.1 theo vai trò và mode")
+async def get_v51_capabilities(principal: Principal = Depends(require_user)):
+    v4 = _require_v4()
+    zp = _principal_to_zalo(principal)
+    return await asyncio.to_thread(v4.v51_router.get_capabilities_for_principal, zp)
+
+
+@router.get("/v5.1/briefing", summary="Tổng hợp đầu việc vận hành trong ngày (Chỉ Admin)")
+async def get_v51_briefing(principal: Principal = Depends(require_admin)):
+    from app.services.assistant_v5.operations_intel import build_admin_daily_briefing
+
+    v4 = _require_v4()
+    return await asyncio.to_thread(
+        build_admin_daily_briefing,
+        db_manager=v4.db,
+        telemetry_collector=v4.v51_router.telemetry,
+        incident_engine=v4.incidents,
+        task_service=v4.tasks,
+        service_context=v4.service_context,
+    )
+
+
+@router.get("/v5.1/plans", summary="Danh sách phương án hành động chuẩn hóa V5.1 (Chỉ Admin)")
+async def list_v51_action_plans(
+    state: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    principal: Principal = Depends(require_admin),
+):
+    from app.services.assistant_v5.plan_and_execution import list_v51_plans
+
+    v4 = _require_v4()
+    plans = await asyncio.to_thread(list_v51_plans, v4.db, limit=limit, state=state)
+    return {"plans": plans}
+
+
+@router.get("/v5.1/plans/{plan_id}", summary="Chi tiết bất biến của phương án V5.1 (Chỉ đọc, không thay đổi trạng thái)")
+async def get_v51_action_plan(plan_id: str, principal: Principal = Depends(require_admin)):
+    from app.services.assistant_v5.plan_and_execution import get_v51_plan
+
+    v4 = _require_v4()
+    plan = await asyncio.to_thread(get_v51_plan, v4.db, plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy phương án `{plan_id}`.")
+    return {"plan": plan}
+
+
+@router.get("/v5.1/plans/{plan_id}/approve", summary="GET không bao giờ được phép phê duyệt hay ghi hệ thống")
+async def reject_get_v51_approve(plan_id: str, principal: Principal = Depends(require_admin)):
+    raise HTTPException(
+        status_code=405,
+        detail=f"Phương thức GET không được phép xác nhận thực thi phương án `{plan_id}` (`SEED-050`). Vui lòng dùng HTTP POST trên Dashboard.",
+    )
+
+
+@router.post("/v5.1/plans/{plan_id}/approve", summary="Xác nhận 1 lần qua Dashboard POST (Không cần OTP thủ công)")
+async def approve_v51_action_plan(
+    plan_id: str,
+    payload: Optional[V51PlanApproveRequest] = None,
+    principal: Principal = Depends(require_admin),
+):
+    from app.services.assistant_v5.plan_and_execution import approve_and_execute_v51_plan
+
+    v4 = _require_v4()
+    zp = _principal_to_zalo(principal)
+    body = payload or V51PlanApproveRequest()
+    try:
+        return await asyncio.to_thread(
+            approve_and_execute_v51_plan,
+            v4.db,
+            plan_id=plan_id,
+            approver_principal=zp,
+            expected_plan_sha256=body.expected_plan_sha256,
+            service_context=v4.service_context,
+            incident_engine=v4.incidents,
+            mode=v4.v51_router.effective_mode(),
+            write_enabled=bool(getattr(v4.config, "agent_write_enabled", False)),
+            http_method="POST",
+            audit_note=body.reason,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/v5.1/plans/{plan_id}/cancel", summary="Hủy phương án đang chờ xác nhận (Chỉ Admin)")
+async def cancel_v51_action_plan(
+    plan_id: str,
+    payload: Optional[V51PlanCancelRequest] = None,
+    principal: Principal = Depends(require_admin),
+):
+    from app.services.assistant_v5.plan_and_execution import cancel_v51_plan
+
+    v4 = _require_v4()
+    zp = _principal_to_zalo(principal)
+    body = payload or V51PlanCancelRequest()
+    try:
+        return await asyncio.to_thread(
+            cancel_v51_plan,
+            v4.db,
+            plan_id=plan_id,
+            actor_principal=zp,
+            reason=body.reason,
+            http_method="POST",
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post("/v5.1/executions/{operation_id}/reconcile", summary="Đối chiếu trạng thái thực thi UNKNOWN qua Dashboard POST")
+async def reconcile_v51_action_execution(
+    operation_id: str,
+    principal: Principal = Depends(require_admin),
+):
+    from app.services.assistant_v5.plan_and_execution import reconcile_v51_execution
+
+    v4 = _require_v4()
+    zp = _principal_to_zalo(principal)
+    try:
+        return await asyncio.to_thread(
+            reconcile_v51_execution,
+            v4.db,
+            operation_id=operation_id,
+            actor_principal=zp,
+            service_context=v4.service_context,
+            incident_engine=v4.incidents,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+

@@ -17,9 +17,14 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import delete, select, text
 
-from app.db.models import V4ConnectorStateRecord, V4KnowledgeDocumentRecord, V4WebhookDeliveryRecord
+from app.db.models import (
+    V4ConnectorStateRecord,
+    V4KnowledgeDocumentRecord,
+    V4WebhookDeliveryRecord,
+    V5KnowledgeChunkRecord,
+)
 from app.db.session import DatabaseManager
 from app.services.assistant_v4.admin_action_catalog import ADMIN_ACTION_CATALOG
 from app.services.assistant_v4.config import ExternalConnectorsConfig
@@ -251,63 +256,463 @@ DEFAULT_KNOWLEDGE_DOCS = [
 ]
 
 
+def _normalize_vn_for_search(text_val: str) -> str:
+    import re
+    import unicodedata
+
+    raw = str(text_val or "").replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", raw)
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn").lower()
+    return " ".join(re.findall(r"[a-z0-9_.:/-]+", stripped))
+
+
+def chunk_markdown_document(
+    *,
+    doc_id: str,
+    version: int,
+    title: str,
+    content_markdown: str,
+    max_chunk_chars: int = 550,
+) -> List[Dict[str, Any]]:
+    """Split markdown into heading/paragraph semantic chunks preserving exact tokens and location."""
+    lines = str(content_markdown or "").splitlines()
+    sections: List[tuple[str, List[str]]] = []
+    cur_heading = title.strip()
+    cur_buf: List[str] = []
+
+    for line in lines:
+        s = line.strip()
+        if s.startswith("#"):
+            if cur_buf:
+                sections.append((cur_heading, cur_buf))
+                cur_buf = []
+            cur_heading = s.lstrip("#").strip() or title.strip()
+        elif not s and len("\n".join(cur_buf)) >= max_chunk_chars // 2:
+            sections.append((cur_heading, cur_buf))
+            cur_buf = []
+        elif s:
+            cur_buf.append(line)
+    if cur_buf:
+        sections.append((cur_heading, cur_buf))
+    if not sections:
+        sections = [(title.strip(), [content_markdown or ""])]
+
+    chunks: List[Dict[str, Any]] = []
+    idx = 0
+    for heading, para_lines in sections:
+        block = "\n".join(para_lines).strip()
+        if not block:
+            continue
+        start = 0
+        while start < len(block):
+            end = min(len(block), start + max_chunk_chars)
+            if end < len(block):
+                cut = block.rfind("\n", start, end)
+                if cut <= start + int(max_chunk_chars * 0.35):
+                    cut = block.rfind(" ", start, end)
+                if cut > start:
+                    end = cut
+            part = block[start:end].strip()
+            start = end
+            if not part:
+                continue
+            idx += 1
+            cid = f"{doc_id}:v{version}:c{idx}"
+            full_for_norm = f"{title} {heading} {part}"
+            chunks.append(
+                {
+                    "chunk_id": cid,
+                    "doc_id": doc_id,
+                    "doc_version": version,
+                    "heading": heading[:255],
+                    "content_text": part,
+                    "content_normalized": _normalize_vn_for_search(full_for_norm),
+                    "content_hash": hashlib.sha256(f"{heading}\n{part}".encode("utf-8")).hexdigest(),
+                }
+            )
+    return chunks
+
+
 class KnowledgeBaseService:
     def __init__(self, db_manager: DatabaseManager):
         self.db = db_manager
+        self._fts5_supported: Optional[bool] = None
+
+    def supports_sqlite_fts5(self) -> bool:
+        if self._fts5_supported is not None:
+            return self._fts5_supported
+        dialect = getattr(getattr(self.db, "engine", None), "dialect", None)
+        if not dialect or dialect.name != "sqlite":
+            self._fts5_supported = False
+            return False
+        try:
+            with self.db.engine.connect() as conn:
+                conn.exec_driver_sql(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS v5_kb_chunks_fts "
+                    "USING fts5(chunk_id UNINDEXED, doc_id UNINDEXED, content_norm, content_exact)"
+                )
+                conn.commit()
+            self._fts5_supported = True
+        except Exception:
+            self._fts5_supported = False
+        return self._fts5_supported
+
+    def _index_document_chunks_in_session(self, session, doc: V4KnowledgeDocumentRecord) -> int:
+        session.execute(delete(V5KnowledgeChunkRecord).where(V5KnowledgeChunkRecord.doc_id == doc.doc_id))
+        if doc.status != "ACTIVE":
+            return 0
+        chunks = chunk_markdown_document(
+            doc_id=doc.doc_id,
+            version=int(doc.version or 1),
+            title=doc.title,
+            content_markdown=doc.content_markdown,
+        )
+        now = _utcnow()
+        for ch in chunks:
+            session.add(
+                V5KnowledgeChunkRecord(
+                    chunk_id=ch["chunk_id"],
+                    doc_id=doc.doc_id,
+                    doc_version=int(doc.version or 1),
+                    content_hash=ch["content_hash"],
+                    heading=ch["heading"],
+                    content_text=ch["content_text"],
+                    content_normalized=ch["content_normalized"],
+                    acl_scope=doc.scope,
+                    owner_id=doc.owner_id,
+                    status="ACTIVE",
+                    reviewed_by=doc.reviewed_by,
+                    updated_at=now,
+                )
+            )
+        return len(chunks)
+
+    def _sync_fts5_for_doc(self, doc_id: str, chunks: Optional[List[Dict[str, Any]]] = None) -> None:
+        if not self.supports_sqlite_fts5():
+            return
+        try:
+            with self.db.engine.begin() as conn:
+                conn.execute(text("DELETE FROM v5_kb_chunks_fts WHERE doc_id = :did"), {"did": doc_id})
+                for ch in chunks or []:
+                    conn.execute(
+                        text(
+                            "INSERT INTO v5_kb_chunks_fts(chunk_id, doc_id, content_norm, content_exact) "
+                            "VALUES (:cid, :did, :cnorm, :cext)"
+                        ),
+                        {
+                            "cid": ch["chunk_id"],
+                            "did": doc_id,
+                            "cnorm": ch["content_normalized"],
+                            "cext": f"{ch['heading']} {ch['content_text']}",
+                        },
+                    )
+        except Exception:
+            pass
 
     def bootstrap_defaults(self) -> int:
         now = _utcnow()
         inserted = 0
+        to_fts: List[tuple[str, List[Dict[str, Any]]]] = []
         with self.db.session_scope() as session:
             for item in DEFAULT_KNOWLEDGE_DOCS:
-                if session.get(V4KnowledgeDocumentRecord, item["doc_id"]) is None:
+                existing = session.get(V4KnowledgeDocumentRecord, item["doc_id"])
+                if existing is None:
                     h = hashlib.sha256(item["content"].encode("utf-8")).hexdigest()
-                    session.add(
-                        V4KnowledgeDocumentRecord(
-                            doc_id=item["doc_id"],
-                            title=item["title"],
-                            owner_id="admin",
-                            scope=item["scope"],
-                            source="reviewed_baseline",
-                            version=1,
-                            reviewed_by="admin",
-                            status="ACTIVE",
-                            content_markdown=item["content"],
-                            content_hash=h,
-                            tags_json=item["tags"],
-                            created_at=now,
-                            updated_at=now,
+                    existing = V4KnowledgeDocumentRecord(
+                        doc_id=item["doc_id"],
+                        title=item["title"],
+                        owner_id="admin",
+                        scope=item["scope"],
+                        source="reviewed_baseline",
+                        version=1,
+                        reviewed_by="admin",
+                        status="ACTIVE",
+                        content_markdown=item["content"],
+                        content_hash=h,
+                        tags_json=item["tags"],
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    session.add(existing)
+                    session.flush()
+                    inserted += 1
+                existing_chunks = session.execute(
+                    select(V5KnowledgeChunkRecord.chunk_id).where(
+                        V5KnowledgeChunkRecord.doc_id == existing.doc_id,
+                        V5KnowledgeChunkRecord.doc_version == int(existing.version or 1),
+                    )
+                ).scalars().all()
+                if not existing_chunks and existing.status == "ACTIVE":
+                    self._index_document_chunks_in_session(session, existing)
+                    to_fts.append(
+                        (
+                            existing.doc_id,
+                            chunk_markdown_document(
+                                doc_id=existing.doc_id,
+                                version=int(existing.version or 1),
+                                title=existing.title,
+                                content_markdown=existing.content_markdown,
+                            ),
                         )
                     )
-                    inserted += 1
+        for did, chs in to_fts:
+            self._sync_fts5_for_doc(did, chs)
         return inserted
 
-    def search(self, query: str, principal: ZaloPrincipal, *, limit: int = 5) -> List[Dict[str, Any]]:
-        terms = [t.strip().lower() for t in str(query or "").split() if t.strip()]
+    def upsert_document(
+        self,
+        *,
+        doc_id: str,
+        title: str,
+        content_markdown: str,
+        scope: str = "shared",
+        owner_id: str = "admin",
+        reviewed_by: str = "admin",
+        tags: Optional[List[str]] = None,
+        status: str = "ACTIVE",
+        source: str = "reviewed_runbook",
+    ) -> Dict[str, Any]:
+        """Idempotently upsert reviewed KB doc, bump version on hash change, and reindex chunks."""
+        now = _utcnow()
+        new_hash = hashlib.sha256(str(content_markdown or "").encode("utf-8")).hexdigest()
+        reindexed_chunks: List[Dict[str, Any]] = []
         with self.db.session_scope() as session:
-            docs = session.execute(select(V4KnowledgeDocumentRecord).where(V4KnowledgeDocumentRecord.status == "ACTIVE")).scalars().all()
-            scored = []
-            for d in docs:
-                if d.scope == "admin" and not principal.is_admin:
+            doc = session.get(V4KnowledgeDocumentRecord, doc_id)
+            if doc is None:
+                doc = V4KnowledgeDocumentRecord(
+                    doc_id=doc_id,
+                    title=title,
+                    owner_id=owner_id,
+                    scope=scope,
+                    source=source,
+                    version=1,
+                    reviewed_by=reviewed_by,
+                    status=status,
+                    content_markdown=content_markdown,
+                    content_hash=new_hash,
+                    tags_json=list(tags or []),
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(doc)
+            else:
+                if doc.content_hash != new_hash or doc.title != title or doc.status != status or doc.scope != scope:
+                    doc.version = int(doc.version or 1) + 1
+                doc.title = title
+                doc.scope = scope
+                doc.owner_id = owner_id
+                doc.reviewed_by = reviewed_by
+                doc.status = status
+                doc.content_markdown = content_markdown
+                doc.content_hash = new_hash
+                if tags is not None:
+                    doc.tags_json = list(tags)
+                doc.updated_at = now
+                if status != "ACTIVE":
+                    doc.revoked_at = now
+            session.flush()
+            self._index_document_chunks_in_session(session, doc)
+            if doc.status == "ACTIVE":
+                reindexed_chunks = chunk_markdown_document(
+                    doc_id=doc.doc_id,
+                    version=int(doc.version),
+                    title=doc.title,
+                    content_markdown=doc.content_markdown,
+                )
+            res = {"doc_id": doc.doc_id, "version": int(doc.version), "status": doc.status, "chunks_indexed": len(reindexed_chunks)}
+        self._sync_fts5_for_doc(doc_id, reindexed_chunks)
+        return res
+
+    def revoke_document(self, doc_id: str) -> bool:
+        now = _utcnow()
+        with self.db.session_scope() as session:
+            doc = session.get(V4KnowledgeDocumentRecord, doc_id)
+            if doc is None:
+                return False
+            doc.status = "REVOKED"
+            doc.revoked_at = now
+            doc.updated_at = now
+            session.execute(delete(V5KnowledgeChunkRecord).where(V5KnowledgeChunkRecord.doc_id == doc_id))
+        self._sync_fts5_for_doc(doc_id, [])
+        return True
+
+    @staticmethod
+    def _is_doc_acl_allowed(scope: str, owner_id: str, principal: ZaloPrincipal) -> bool:
+        if not principal.is_authorized:
+            return False
+        sc = str(scope or "").lower()
+        if sc == "admin":
+            return bool(principal.is_admin)
+        if sc == "shared":
+            return True
+        # Private/personal docs belong strictly to owner
+        return owner_id == principal.username
+
+    def get_document(self, doc_id: str, principal: ZaloPrincipal) -> Optional[Dict[str, Any]]:
+        with self.db.session_scope() as session:
+            d = session.get(V4KnowledgeDocumentRecord, doc_id)
+            if d is None or d.status != "ACTIVE":
+                return None
+            if not self._is_doc_acl_allowed(d.scope, d.owner_id, principal):
+                raise PermissionError("Bạn không có quyền truy cập tài liệu này.")
+            return {
+                "doc_id": d.doc_id,
+                "title": d.title,
+                "scope": d.scope,
+                "version": int(d.version),
+                "reviewed_by": d.reviewed_by,
+                "updated_at": _as_utc(d.updated_at).isoformat(),
+                "content": d.content_markdown,
+            }
+
+    def search_chunks(
+        self,
+        query: str,
+        principal: ZaloPrincipal,
+        *,
+        limit: int = 5,
+        cursor: int = 0,
+        max_total_chars: int = 3000,
+    ) -> Dict[str, Any]:
+        """Canonical ACL-first, diacritic-normalized + exact-identifier ranked chunk search (R02/R03)."""
+        raw_q = str(query or "").strip()
+        exact_tokens = [t.lower() for t in raw_q.split() if len(t) >= 2]
+        norm_q = _normalize_vn_for_search(raw_q)
+        norm_terms = [t for t in norm_q.split() if t]
+
+        with self.db.session_scope() as session:
+            active_docs = session.execute(
+                select(V4KnowledgeDocumentRecord).where(V4KnowledgeDocumentRecord.status == "ACTIVE")
+            ).scalars().all()
+            allowed_docs: Dict[str, V4KnowledgeDocumentRecord] = {
+                d.doc_id: d for d in active_docs if self._is_doc_acl_allowed(d.scope, d.owner_id, principal)
+            }
+            if not allowed_docs:
+                return {"results": [], "total_authorized": 0, "next_cursor": None}
+
+            # Ensure chunks exist for active docs (handles legacy direct inserts cleanly)
+            chunks = session.execute(
+                select(V5KnowledgeChunkRecord).where(
+                    V5KnowledgeChunkRecord.doc_id.in_(list(allowed_docs.keys())),
+                    V5KnowledgeChunkRecord.status == "ACTIVE",
+                )
+            ).scalars().all()
+
+            ranked: List[tuple[int, int, str, str, int, str]] = []
+            for ch in chunks:
+                doc = allowed_docs.get(ch.doc_id)
+                if doc is None or int(ch.doc_version) != int(doc.version):
                     continue
-                if d.scope not in {"shared", "admin"} and d.owner_id != principal.username and not principal.is_admin:
-                    continue
-                hay = f"{d.title}\n{' '.join(d.tags_json or [])}\n{d.content_markdown}".lower()
-                score = sum(2 if t in d.title.lower() else 1 for t in terms if t in hay)
-                if score > 0 or not terms:
-                    scored.append((score, d))
-            scored.sort(key=lambda x: (x[0], x[1].version), reverse=True)
-            return [
-                {
-                    "doc_id": d.doc_id,
-                    "title": d.title,
-                    "scope": d.scope,
-                    "version": d.version,
-                    "reviewed_by": d.reviewed_by,
-                    "snippet": d.content_markdown[:500],
-                }
-                for _, d in scored[:limit]
-            ]
+                hay_exact = f"{doc.title}\n{ch.heading}\n{ch.content_text}".lower()
+                hay_norm = ch.content_normalized
+                score = 0
+                for tok in exact_tokens:
+                    if tok in hay_exact:
+                        score += 4 if ("_" in tok or "-" in tok or tok.isdigit()) else 2
+                for nt in norm_terms:
+                    if nt in hay_norm:
+                        score += 2 if nt in _normalize_vn_for_search(ch.heading) else 1
+                if not exact_tokens and not norm_terms:
+                    score = 1
+                if score > 0:
+                    ranked.append(
+                        (
+                            score,
+                            int(doc.version),
+                            doc.doc_id,
+                            ch.chunk_id,
+                            len(ch.content_text),
+                            ch.content_text,
+                        )
+                    )
+            ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            total = len(ranked)
+            page = ranked[cursor : cursor + limit]
+            out_items: List[Dict[str, Any]] = []
+            used_chars = 0
+            chunk_map = {ch.chunk_id: ch for ch in chunks}
+            for score, ver, did, cid, _, text_val in page:
+                if used_chars + len(text_val) > max_total_chars and out_items:
+                    break
+                used_chars += len(text_val)
+                doc = allowed_docs[did]
+                ch_obj = chunk_map[cid]
+                out_items.append(
+                    {
+                        "doc_id": did,
+                        "chunk_id": cid,
+                        "title": doc.title,
+                        "section": ch_obj.heading,
+                        "scope": doc.scope,
+                        "version": ver,
+                        "reviewed_by": doc.reviewed_by,
+                        "updated_at": _as_utc(doc.updated_at).isoformat(),
+                        "content_hash": ch_obj.content_hash,
+                        "snippet": text_val,
+                        "score": score,
+                    }
+                )
+            next_c = cursor + len(out_items) if (cursor + len(out_items)) < total else None
+            return {"results": out_items, "total_authorized": total, "next_cursor": next_c}
+
+    def search(self, query: str, principal: ZaloPrincipal, *, limit: int = 5) -> List[Dict[str, Any]]:
+        return self.search_chunks(query, principal, limit=limit).get("results", [])
+
+    def reindex_all(self) -> Dict[str, Any]:
+        """Bootstrap baseline docs if missing and reindex all ACTIVE documents + FTS5 chunks."""
+        self.bootstrap_defaults()
+        docs_reindexed = 0
+        chunks_reindexed = 0
+        to_fts: List[tuple[str, List[Dict[str, Any]]]] = []
+        with self.db.session_scope() as session:
+            active_docs = session.execute(
+                select(V4KnowledgeDocumentRecord).where(V4KnowledgeDocumentRecord.status == "ACTIVE")
+            ).scalars().all()
+            for doc in active_docs:
+                cnt = self._index_document_chunks_in_session(session, doc)
+                docs_reindexed += 1
+                chunks_reindexed += cnt
+                to_fts.append(
+                    (
+                        doc.doc_id,
+                        chunk_markdown_document(
+                            doc_id=doc.doc_id,
+                            version=int(doc.version or 1),
+                            title=doc.title,
+                            content_markdown=doc.content_markdown,
+                        ),
+                    )
+                )
+        for did, chs in to_fts:
+            self._sync_fts5_for_doc(did, chs)
+        health = self.get_index_health()
+        return {
+            **health,
+            "reindexed": True,
+            "documents_reindexed": docs_reindexed,
+            "chunks_reindexed": chunks_reindexed,
+        }
+
+    def get_index_health(self) -> Dict[str, Any]:
+        with self.db.session_scope() as session:
+            active_docs = len(
+                session.execute(
+                    select(V4KnowledgeDocumentRecord.doc_id).where(V4KnowledgeDocumentRecord.status == "ACTIVE")
+                ).scalars().all()
+            )
+            active_chunks = len(
+                session.execute(
+                    select(V5KnowledgeChunkRecord.chunk_id).where(V5KnowledgeChunkRecord.status == "ACTIVE")
+                ).scalars().all()
+            )
+        return {
+            "active_documents": active_docs,
+            "active_docs": active_docs,
+            "active_chunks": active_chunks,
+            "total_chunks": active_chunks,
+            "sqlite_fts5_enabled": self.supports_sqlite_fts5(),
+            "status": "HEALTHY" if active_docs == 0 or active_chunks > 0 else "NEEDS_REINDEX",
+        }
 
 
 class SSRFBlockedError(PermissionError):

@@ -17,7 +17,7 @@ export default function Header() {
   const isDemoMode = process.env.NEXT_PUBLIC_DEMO_MODE === 'true';
   const servers = useLabOpsStore((s) => s.servers);
   const gpus = useLabOpsStore((s) => s.gpus);
-  const { isResearcher, role } = useAuthSession();
+  const { isResearcher, role, memberCategory } = useAuthSession();
 
   const trackServer = servers.find((s) => s.id === 'track');
   const wsServer = servers.find((s) => s.id === 'workstation');
@@ -71,7 +71,7 @@ export default function Header() {
       <div className='flex items-center gap-2 shrink-0'>
         {/* Status Indicator: Tailored per role */}
         {isResearcher ? (
-          <div className='hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium border bg-blue-500/10 border-blue-500/20 text-blue-700 dark:text-blue-400 whitespace-nowrap shrink-0'>
+          <div className='hidden 2xl:flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium border bg-blue-500/10 border-blue-500/20 text-blue-700 dark:text-blue-400 whitespace-nowrap shrink-0'>
             <span className='relative flex h-2 w-2'>
               <span className='animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75'></span>
               <span className='relative inline-flex rounded-full h-2 w-2 bg-blue-500'></span>
@@ -141,7 +141,13 @@ export default function Header() {
             variant='outline'
             className='hidden sm:inline-flex bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border-slate-300 dark:border-slate-700 text-xs font-medium'
           >
-            {role === 'ADMIN' ? 'Quản trị' : 'Nghiên cứu'}
+            {role === 'ADMIN'
+              ? 'Quản trị'
+              : memberCategory === 'LECTURER'
+                ? 'Giảng viên'
+                : memberCategory === 'STUDENT'
+                  ? 'Sinh viên'
+                  : 'Nghiên cứu'}
           </Badge>
         )}
 

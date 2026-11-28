@@ -897,6 +897,24 @@ class V4ActionProposalRecord(Base):
     core_result_ref: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     error_detail: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # V5 additive governance & natural-consent columns
+    unit_kind: Mapped[str] = mapped_column(String(32), nullable=False, default="MUTATION", server_default="MUTATION")
+    requester_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    requester_role: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    approver_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    approver_role: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    confirmation_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="CONVERSATIONAL", server_default="CONVERSATIONAL")
+    canonical_digest: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    policy_revision: Mapped[str] = mapped_column(String(64), nullable=False, default="v5.0", server_default="v5.0")
+    capability_version: Mapped[str] = mapped_column(String(64), nullable=False, default="1", server_default="1")
+    presentation_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    presented_message_ref: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    presented_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivery_status: Mapped[str] = mapped_column(String(32), nullable=False, default="NOT_SENT", server_default="NOT_SENT")
+    confirm_scope: Mapped[str] = mapped_column(String(64), nullable=False, default="dm_1_on_1", server_default="dm_1_on_1")
+    outcome_kind: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    outcome_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("0"))
+    operation_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     executed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -1029,3 +1047,133 @@ class V4WebhookDeliveryRecord(Base):
     signature_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="ACCEPTED")
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
+class V5AgentTaskRecord(Base):
+    __tablename__ = "v5_agent_tasks"
+    __table_args__ = (
+        Index("ix_v5_tasks_scope_status", "scope_key", "status"),
+    )
+
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ingress_key: Mapped[str] = mapped_column(String(160), unique=True, nullable=False)
+    requester_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    requester_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    scope_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    sanitized_goal: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    semantic_dto_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    budget_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="RECEIVED", index=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    lease_owner: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    lease_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow)
+
+
+class V5WorkflowStepRecord(Base):
+    __tablename__ = "v5_workflow_steps"
+    __table_args__ = (
+        UniqueConstraint("task_id", "revision", "step_id", name="uq_v5_step_task_rev_step"),
+        Index("ix_v5_steps_task_status", "task_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    step_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    depends_on_json: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False, default="OPERATIONAL_READ")
+    candidate_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    target_ref_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="ANALYZING")
+    approval_unit_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    operation_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    outcome_ref: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow)
+
+
+class V5ExecutionRecord(Base):
+    __tablename__ = "v5_execution_records"
+
+    operation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    approval_unit_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    owner_fence: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    dispatch_receipt_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="CLAIMED", index=True)
+    verification_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    reconciled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class V5EvidenceRecord(Base):
+    __tablename__ = "v5_evidence_records"
+    __table_args__ = (
+        Index("ix_v5_evidence_task_scope", "task_id", "scope_key"),
+    )
+
+    evidence_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    scope_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(48), nullable=False, default="SYSTEM")
+    entity_id: Mapped[str] = mapped_column(String(160), nullable=False, default="")
+    observed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    retrieved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    version: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    freshness: Mapped[str] = mapped_column(String(32), nullable=False, default="UNKNOWN")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="OK")
+    authority: Mapped[str] = mapped_column(String(48), nullable=False, default="RUNTIME_OBSERVATION")
+    data_redacted_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    limitations_json: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    ttl_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class V5KnowledgeChunkRecord(Base):
+    __tablename__ = "v5_knowledge_chunks"
+    __table_args__ = (
+        UniqueConstraint("doc_id", "doc_version", "chunk_id", name="uq_v5_kb_doc_ver_chunk"),
+        Index("ix_v5_kb_chunk_status_scope", "status", "acl_scope"),
+    )
+
+    chunk_id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    doc_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    doc_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    heading: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    content_text: Mapped[str] = mapped_column(Text, nullable=False)
+    content_normalized: Mapped[str] = mapped_column(Text, nullable=False)
+    acl_scope: Mapped[str] = mapped_column(String(32), nullable=False, default="shared")
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False, default="admin")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="ACTIVE")
+    reviewed_by: Mapped[str] = mapped_column(String(128), nullable=False, default="admin")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
+class V5AdminDecisionAuditRecord(Base):
+    __tablename__ = "v5_admin_decision_audits"
+    __table_args__ = (
+        UniqueConstraint("provider", "bot_id", "inbound_event_id", name="uq_v5_decision_audit_event"),
+        Index("ix_v5_decision_audit_unit", "unit_id", "unit_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, default="zalo")
+    bot_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
+    inbound_event_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    requester_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    approver_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    unit_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    unit_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    presented_message_ref: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    canonical_digest: Mapped[str] = mapped_column(String(128), nullable=False)
+    policy_revision: Mapped[str] = mapped_column(String(64), nullable=False, default="v5.0")
+    semantic_decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    evidence_quote_redacted: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    model_route: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    validation_result: Mapped[str] = mapped_column(String(64), nullable=False)
+    decision_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)

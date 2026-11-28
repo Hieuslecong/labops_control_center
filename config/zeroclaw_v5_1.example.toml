@@ -1,0 +1,205 @@
+# LabOps V5.1 Restricted ZeroClaw v0.9.0 Configuration (`schema_version = 4`, NO SECRETS)
+# Validated directly against `/tmp/zeroclaw-v0.9.0-stage/zeroclaw` (`0.9.0`, `6c78ba5`).
+schema_version = 4
+
+[acp]
+default_agent = "labops_ops"
+max_sessions = 5
+session_timeout_secs = 300
+
+[runtime]
+kind = "native"
+
+[tools]
+optional = []
+
+[plugins]
+enabled = false
+auto_discover = false
+
+[skills]
+allow_scripts = false
+open_skills_enabled = false
+
+[web_search]
+enabled = false
+
+[web_fetch]
+enabled = false
+allowed_domains = []
+
+[http_request]
+enabled = false
+allow_private_hosts = false
+allowed_domains = []
+
+[browser]
+enabled = false
+automation_enabled = false
+allowed_domains = []
+
+[text_browser]
+enabled = false
+
+[composio]
+enabled = false
+
+[hardware]
+enabled = false
+
+[memory]
+backend = "none"
+auto_save = false
+auto_hydrate = false
+
+[secrets]
+encrypt = false
+
+[security.audit]
+enabled = true
+log_path = "data/audit.log"
+
+[security.leak_detection]
+enabled = true
+high_entropy_tokens = true
+sensitivity = 0.7
+
+[providers.models.custom.nine_router]
+uri = "http://127.0.0.1:20128/v1"
+kind = "openai-compatible"
+wire_api = "chat_completions"
+model = "model_free"
+native_tools = true
+timeout_secs = 25
+temperature = 0.1
+max_tokens = 1200
+
+[mcp]
+enabled = true
+deferred_loading = false
+
+[[mcp.servers]]
+name = "labops_ops"
+transport = "stdio"
+command = "/usr/bin/python3"
+args = ["/opt/labops/zeroclaw/v0.9.0/labops-mcp-proxy.py"]
+tool_timeout_secs = 20
+
+[mcp_bundles.labops_ops]
+servers = ["labops_ops"]
+
+[risk_profiles.labops_restricted]
+level = "supervised"
+workspace_only = true
+allowed_commands = []
+allowed_roots = []
+forbidden_paths = [
+  "/etc",
+  "/root",
+  "/home",
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/opt",
+  "/boot",
+  "/dev",
+  "/proc",
+  "/sys",
+  "/var",
+  "/tmp",
+  "~/.ssh",
+  "~/.gnupg",
+  "~/.aws",
+  "~/.config",
+]
+allowed_tools = ["tool_search"]
+excluded_tools = [
+  "shell",
+  "file_write",
+  "file_edit",
+  "file_read",
+  "glob_search",
+  "content_search",
+  "web_search_tool",
+  "web_fetch",
+  "http_request",
+  "browser_open",
+  "browser",
+  "text_browser",
+  "memory_store",
+  "memory_forget",
+  "delegate",
+  "schedule",
+  "cron_add",
+  "cron_remove",
+  "hardware_discover",
+  "file_download",
+  "file_upload",
+  "git_operations",
+]
+auto_approve = [
+  "tool_search",
+  "labops_ops__draft_action_candidate",
+  "labops_ops__get_access_status",
+  "labops_ops__get_admin_daily_briefing",
+  "labops_ops__get_capabilities",
+  "labops_ops__get_container_stats",
+  "labops_ops__get_execution_result",
+  "labops_ops__get_execution_status",
+  "labops_ops__get_gpu_allocations",
+  "labops_ops__get_gpu_health",
+  "labops_ops__get_gpu_metrics",
+  "labops_ops__get_gpu_processes",
+  "labops_ops__get_incident_evidence",
+  "labops_ops__get_job_status",
+  "labops_ops__get_member_details",
+  "labops_ops__get_metric_history",
+  "labops_ops__get_node_status",
+  "labops_ops__get_repo_scan_result",
+  "labops_ops__get_resource_metrics",
+  "labops_ops__get_service_health",
+  "labops_ops__get_storage_forecast",
+  "labops_ops__get_storage_usage",
+  "labops_ops__get_system_overview",
+  "labops_ops__get_system_topology",
+  "labops_ops__get_task_status",
+  "labops_ops__get_workspace_details",
+  "labops_ops__investigate_incident",
+  "labops_ops__list_access_requests",
+  "labops_ops__list_incidents",
+  "labops_ops__list_jobs",
+  "labops_ops__list_pending_repositories",
+  "labops_ops__list_storage_pools",
+  "labops_ops__list_supervisors",
+  "labops_ops__list_tasks",
+  "labops_ops__list_workspaces",
+  "labops_ops__search_knowledge",
+  "labops_ops__search_members",
+  "labops_ops__search_scoped_logs",
+  "labops_ops__validate_action_candidate",
+]
+
+[runtime_profiles.labops_bounded]
+agentic = true
+max_tool_iterations = 8
+agentic_timeout_secs = 45
+max_tool_result_chars = 16000
+keep_tool_context_turns = 2
+compact_context = true
+max_actions_per_hour = 120
+
+[agents.labops_ops]
+enabled = true
+model_provider = "custom.nine_router"
+risk_profile = "labops_restricted"
+runtime_profile = "labops_bounded"
+mcp_bundles = ["labops_ops"]
+acp_enable_mcp = true
+
+[agents.labops_ops.memory]
+backend = "none"
+
+[agents.labops_ops.workspace]
+path = "/var/lib/labops-zeroclaw/workspace"
+unrestricted_filesystem = false

@@ -13,6 +13,9 @@ import {
   formatDurationSeconds,
   formatEntityShortLabel,
   formatIctTime,
+  formatMemberFullNameLabel,
+  formatWorkloadMemberAtLabel,
+  formatWorkloadMemberLabel,
   stableEntityColor
 } from '../features/jobs/api/service';
 import { buildMetricTrendModel } from '../features/overview/components/gpu-hours-chart';
@@ -214,5 +217,32 @@ describe('LabOps Workload Intelligence V3.1 Unit & Security Gates', () => {
     assert.notEqual(gpuCfg?.color, cpuCfg?.color);
     assert.notEqual(gpuCfg?.color, vramCfg?.color);
     assert.notEqual(vramCfg?.color, cpuCfg?.color);
+  });
+
+  it('never exposes numeric UIDs or raw member IDs as displayed usernames', () => {
+    assert.equal(formatWorkloadMemberLabel('44669'), null);
+    assert.equal(formatWorkloadMemberLabel('54516'), null);
+    assert.equal(formatWorkloadMemberLabel('34742'), null);
+    assert.equal(formatWorkloadMemberLabel('mem-abc123def'), null);
+    assert.equal(formatWorkloadMemberLabel('user-54516'), null);
+    assert.equal(formatWorkloadMemberLabel('unknown'), null);
+    assert.equal(formatWorkloadMemberLabel('unattributed'), null);
+    assert.equal(formatWorkloadMemberLabel(''), null);
+    assert.equal(formatWorkloadMemberLabel('vinh_test'), 'vinh_test');
+    assert.equal(formatWorkloadMemberLabel('hieulc'), 'hieulc');
+
+    assert.equal(formatWorkloadMemberAtLabel('44669'), 'Chưa ánh xạ');
+    assert.equal(formatWorkloadMemberAtLabel('unknown'), 'Chưa ánh xạ');
+    assert.equal(formatWorkloadMemberAtLabel('unattributed'), 'Chưa ánh xạ');
+    assert.equal(formatWorkloadMemberAtLabel('khuongnd'), '@khuongnd');
+
+    assert.equal(formatMemberFullNameLabel('@unknown', 'unknown'), 'Chưa ánh xạ');
+    assert.equal(formatMemberFullNameLabel('44669', '44669'), 'Chưa ánh xạ');
+    assert.equal(formatMemberFullNameLabel(null, 'vinhnv'), '@vinhnv');
+    assert.equal(formatMemberFullNameLabel('Nguyễn Văn Vinh', 'vinhnv'), 'Nguyễn Văn Vinh');
+
+    const unmapped = makeSampleWorkload({ member_id: 'mem-only-id', username: null });
+    const csv = buildWorkloadsCsv([unmapped], { node_id: 'workstation', member_id: null });
+    assert.ok(csv.includes('wl-workstation-101,workstation,,mem-only-id,'));
   });
 });

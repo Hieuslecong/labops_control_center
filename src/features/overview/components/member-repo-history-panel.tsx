@@ -567,44 +567,92 @@ export function MemberRepoHistoryPanel() {
                         <td className='py-2.5 px-3'>
                           <div className='flex flex-col gap-1 min-w-0 max-w-[320px]'>
                             {/* Tags kết quả quét */}
-                            {r.report ? (
-                              <div className='flex flex-wrap items-center gap-1'>
-                                {r.report.secrets_count > 0 && (
-                                  <Badge
-                                    variant='outline'
-                                    className='bg-rose-500/15 text-rose-700 dark:text-rose-400 border-rose-500/40 text-xs px-1 py-0'
-                                  >
-                                    {r.report.secrets_count} Secret
-                                  </Badge>
-                                )}
-                                {r.report.vulnerabilities?.critical > 0 && (
-                                  <Badge
-                                    variant='outline'
-                                    className='bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30 text-xs px-1 py-0'
-                                  >
-                                    {r.report.vulnerabilities.critical} Critical
-                                  </Badge>
-                                )}
-                                {r.report.vulnerabilities?.high > 0 && (
-                                  <Badge
-                                    variant='outline'
-                                    className='bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30 text-xs px-1 py-0'
-                                  >
-                                    {r.report.vulnerabilities.high} High
-                                  </Badge>
-                                )}
-                                {r.report.secrets_count === 0 &&
-                                  r.report.vulnerabilities?.critical === 0 &&
-                                  r.report.vulnerabilities?.high === 0 && (
-                                    <Badge
-                                      variant='outline'
-                                      className='bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 text-xs px-1 py-0'
-                                    >
-                                      Sạch (0 CVE, 0 Secret)
-                                    </Badge>
-                                  )}
-                              </div>
-                            ) : null}
+                            {r.report
+                              ? (() => {
+                                  const misconfigCount = r.report.misconfig_high_count || 0;
+                                  const findingsCount = r.report.findings?.length || 0;
+                                  const secretsCount = r.report.secrets_count || 0;
+                                  const critCount = r.report.vulnerabilities?.critical || 0;
+                                  const highCount = r.report.vulnerabilities?.high || 0;
+                                  const hasAnyRisk =
+                                    secretsCount > 0 ||
+                                    critCount > 0 ||
+                                    highCount > 0 ||
+                                    misconfigCount > 0 ||
+                                    findingsCount > 0 ||
+                                    r.report.verdict === 'REVIEW_REQUIRED' ||
+                                    r.report.verdict === 'BLOCKED' ||
+                                    reviewStatus === 'REVIEW_REQUIRED' ||
+                                    reviewStatus === 'REJECTED';
+                                  const hasSpecificRiskBadges =
+                                    secretsCount > 0 ||
+                                    critCount > 0 ||
+                                    highCount > 0 ||
+                                    misconfigCount > 0;
+                                  return (
+                                    <div className='flex flex-wrap items-center gap-1'>
+                                      {secretsCount > 0 && (
+                                        <Badge
+                                          variant='outline'
+                                          className='bg-rose-500/15 text-rose-700 dark:text-rose-400 border-rose-500/40 text-xs px-1 py-0'
+                                        >
+                                          {secretsCount} Secret
+                                        </Badge>
+                                      )}
+                                      {critCount > 0 && (
+                                        <Badge
+                                          variant='outline'
+                                          className='bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30 text-xs px-1 py-0'
+                                        >
+                                          {critCount} Critical
+                                        </Badge>
+                                      )}
+                                      {highCount > 0 && (
+                                        <Badge
+                                          variant='outline'
+                                          className='bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30 text-xs px-1 py-0'
+                                        >
+                                          {highCount} High
+                                        </Badge>
+                                      )}
+                                      {misconfigCount > 0 && (
+                                        <Badge
+                                          variant='outline'
+                                          className='bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40 text-xs px-1 py-0'
+                                        >
+                                          {misconfigCount} Misconfig
+                                        </Badge>
+                                      )}
+                                      {!hasSpecificRiskBadges && findingsCount > 0 && (
+                                        <Badge
+                                          variant='outline'
+                                          className='bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40 text-xs px-1 py-0'
+                                        >
+                                          {findingsCount} Phát hiện
+                                        </Badge>
+                                      )}
+                                      {!hasAnyRisk && (
+                                        <Badge
+                                          variant='outline'
+                                          className='bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 text-xs px-1 py-0'
+                                        >
+                                          Sạch (0 CVE, 0 Secret)
+                                        </Badge>
+                                      )}
+                                      {hasAnyRisk &&
+                                        !hasSpecificRiskBadges &&
+                                        findingsCount === 0 && (
+                                          <Badge
+                                            variant='outline'
+                                            className='bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40 text-xs px-1 py-0'
+                                          >
+                                            Có phát hiện chính sách
+                                          </Badge>
+                                        )}
+                                    </div>
+                                  );
+                                })()
+                              : null}
 
                             {/* Lý do phê duyệt / từ chối */}
                             <div className='text-xs text-muted-foreground truncate'>

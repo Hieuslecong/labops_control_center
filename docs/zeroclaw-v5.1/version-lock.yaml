@@ -1,0 +1,52 @@
+# LabOps V5.1 Version & Provenance Lock (Real Upstream Release + SHA-256 Verified)
+# Note: Functional/protocol/CLI provenance verified on host Debian 13 (x86_64).
+# Systemd dedicated-UID (`labops-ai`) activation requires interactive `sudo` execution by Admin.
+status: BINARY_AND_ATTESTATION_VERIFIED_STAGING_SUDO_PENDING
+zeroclaw:
+  candidate_tag: v0.9.0
+  upstream_repo: https://github.com/zeroclaw-labs/zeroclaw
+  published_at: "2026-11-12T02:02:49Z"
+  short_commit_reference: 6c78ba5
+  full_commit_sha: 6c78ba59bce6a3d5079cf0c0310488770e264ad4
+  license: MIT OR Apache-2.0
+  release_asset: zeroclaw-x86_64-unknown-linux-musl.tar.gz
+  archive_sha256: 8b9bc6735946158a8effbaa3c130efd8d4c1c983504cf20f08bb745af3544fd0
+  binary_name: zeroclaw
+  binary_arch: ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped
+  binary_sha256: 1d24b201523d09ab43f2f4a2723e4ae7edcf0eb85a1790d285ede3322bf0e760
+  sha256sums_url: https://github.com/zeroclaw-labs/zeroclaw/releases/download/v0.9.0/SHA256SUMS
+  verification_bundle: zeroclaw-v0.9.0-verification.tar.gz
+  verification_bundle_sha256: 37e65427796fdaa38a7751002a1f9f72099f0c04aa1d57c7089e9af7e9f66561
+  attestation_workflow: zeroclaw-labs/zeroclaw/.github/workflows/release-stable-manual.yml@refs/heads/master
+  provenance: VERIFIED_SHA256SUMS_AND_OFFLINE_DSSE_BUNDLE_SUBJECT
+  features:
+    - acp_stdio
+    - mcp_stdio_and_http_clients
+    - mcp_bundles
+    - acp_enable_mcp
+    - risk_profiles
+  advisory_review: Checked GHSA-93f6-34w8-5g98 (historical plugin path issue); plugins disabled by policy ([plugins].enabled=false)
+  cli_help_evidence: "zeroclaw 0.9.0 (6c78ba5); zeroclaw acp --agent <AGENT> --config-dir <DIR> --max-sessions <N> --session-timeout <S>"
+  config_schema_version: 4
+  config_schema_evidence: config/zeroclaw_v5_1.example.toml
+mcp_sdk:
+  implementation: labops_stdlib_jsonrpc_2_0_mcp
+  protocol_revision: "2025-11-25"
+  external_mcp_package_installed: false
+  dependency_lock_source: backend/requirements.txt
+  notes: Private JSON-RPC 2.0 MCP server + loopback/stdio run-lease proxy; pins external dependency surface to zero unapproved packages
+transport:
+  selected: stdio
+  secondary_comparator: ws_loopback_127_0_0_1
+  staging_isolation_unit: config/systemd/labops-zeroclaw-acp.socket
+  contract_test_report: docs/zeroclaw-v5.1/reports/ACP_MCP_END_TO_END_REPORT.md
+provider:
+  alias: model_free
+  provider_slot: custom.nine_router
+  wire_api: chat_completions
+  free_only_verified: true
+  paid_fallback: false
+labops:
+  branch: feature/labops-ai-sre-agent-v2
+  schema_revision: 0006_labops_personal_ai_v5
+  capability_manifest_sha256: computed_at_runtime_from_mcp_manifest

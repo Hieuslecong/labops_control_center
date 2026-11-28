@@ -1,0 +1,46 @@
+[Unit]
+Description=LabOps V5.1 Restricted ZeroClaw ACP Instance (%i)
+After=network.target
+Requires=labops-zeroclaw-acp.socket
+
+[Service]
+Type=simple
+User=labops-ai
+Group=labops-ai
+SupplementaryGroups=
+WorkingDirectory=/var/lib/labops-zeroclaw/workspace
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+EnvironmentFile=-/etc/labops/zeroclaw/9router.env
+Environment=HOME=/var/lib/labops-zeroclaw/workspace
+Environment=CUDA_VISIBLE_DEVICES=
+Environment=NVIDIA_VISIBLE_DEVICES=none
+Environment=LABOPS_MCP_SERVER_URL=http://127.0.0.1:42618/mcp
+Environment=LABOPS_MCP_ACTIVE_RUN_FILE=/run/labops-zeroclaw/active_run.json
+ExecStart=/opt/labops/zeroclaw/v0.9.0/zeroclaw acp --agent labops_ops --config-dir /etc/labops/zeroclaw --max-sessions 5 --session-timeout 300
+
+# Hardened process isolation & cgroup bounds
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+MemoryDenyWriteExecute=false
+ReadOnlyPaths=/opt/labops/zeroclaw/v0.9.0 /etc/labops/zeroclaw
+ReadWritePaths=/var/lib/labops-zeroclaw/workspace /var/lib/labops-zeroclaw/data /var/lib/labops-zeroclaw/shared
+BindReadOnlyPaths=/run/labops-zeroclaw
+MemoryHigh=256M
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=64
+LimitNOFILE=1024

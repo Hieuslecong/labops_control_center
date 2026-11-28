@@ -637,3 +637,203 @@ def test_http_endpoints_rbac_and_tree_descendant_filtering(monkeypatch: pytest.M
         headers={"Authorization": f"Bearer {admin_tok}"},
     )
     assert r_act.status_code == 403
+
+
+def test_numeric_uid_and_raw_member_id_resolution_across_paths(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from app.adapters.nvml_adapter import NvmlAdapter
+    from app.adapters.process_monitor_adapter import ProcessMonitorAdapter
+    from app.services.labops_service import LabOpsDataService
+
+    core = _CoreStub(tmp_path / "uid_res")
+    core.members[0]["uid"] = 54516
+    core.workspace_controller = SimpleNamespace(
+        list_workspaces=lambda: [
+            {
+                "id": "ws-uid-1",
+                "name": "ws-vinh_test",
+                "owner": "vinh_test",
+                "container_id": "abc123def4567890fedcba9876543210",
+                "uid": 54516,
+            },
+            {
+                "id": "ws-uid-2",
+                "name": "ws-nhannv",
+                "owner": "nhannv",
+                "container_id": None,
+                "uid": 34742,
+            },
+        ]
+    )
+    svc = WorkloadIntelligenceService(core)
+
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    obs = {
+        "workstation": {
+            "collector_status": "OK",
+            "actual_observations": [
+                {
+                    "pid": 2001,
+                    "uid": 54516,
+                    "username": "54516",
+                    "container_id": "abc123def456",
+                    "name": "python3",
+                    "cmdline": "python3 train.py",
+                    "boot_id": "b1",
+                    "start_time_ticks": 100,
+                    "is_user_workload": True,
+                    "is_root_workload": True,
+                    "memory_rss_mb": 256.0,
+                    "cpu_percent": 15.0,
+                    "elapsed_seconds": 60,
+                },
+                {
+                    "pid": 2002,
+                    "uid": 34742,
+                    "username": "34742",
+                    "name": "bash",
+                    "cmdline": "bash",
+                    "boot_id": "b1",
+                    "start_time_ticks": 101,
+                    "is_user_workload": True,
+                    "is_root_workload": True,
+                    "memory_rss_mb": 32.0,
+                    "cpu_percent": 0.5,
+                    "elapsed_seconds": 30,
+                },
+                {
+                    "pid": 2003,
+                    "uid": 44669,
+                    "username": "44669",
+                    "name": "python3",
+                    "cmdline": "python3 orphan.py",
+                    "boot_id": "b1",
+                    "start_time_ticks": 102,
+                    "is_user_workload": True,
+                    "is_root_workload": True,
+                    "memory_rss_mb": 128.0,
+                    "cpu_percent": 10.0,
+                    "elapsed_seconds": 20,
+                },
+                {
+                    "pid": 2004,
+                    "uid": 21000,
+                    "username": "mem-nhan",
+                    "name": "python3",
+                    "cmdline": "python3 eval.py",
+                    "boot_id": "b1",
+                    "start_time_ticks": 103,
+                    "is_user_workload": True,
+                    "is_root_workload": True,
+                    "memory_rss_mb": 64.0,
+                    "cpu_percent": 2.0,
+                    "elapsed_seconds": 15,
+                },
+            ],
+        },
+        "track": {"collector_status": "NOT_CONFIGURED", "actual_observations": []},
+    }
+
+    snap = svc.get_snapshot(
+        raw_observations_override=obs,
+        servers_override=_base_servers(now_iso),
+        gpus_override=_base_gpus(now_iso),
+        now_dt=now,
+    )
+    by_pid = {w.host_pid: w for w in snap.workloads}
+    # Resolved via container_id/workspace UID 54516 -> vinh_test
+    assert by_pid[2001].username == "vinh_test"
+    assert by_pid[2001].member_id == "mem-vinh"
+    # Resolved via workspace UID 34742 -> nhannv
+    assert by_pid[2002].username == "nhannv"
+    assert by_pid[2002].member_id == "mem-nhan"
+    # Unmapped numeric UID 44669 -> username MUST be None (never "44669"), uid preserved
+    assert by_pid[2003].username is None
+    assert by_pid[2003].member_id is None
+    assert by_pid[2003].uid == 44669
+    # Raw mem-nhan ID resolved back to username nhannv
+    assert by_pid[2004].username == "nhannv"
+    assert by_pid[2004].member_id == "mem-nhan"
+
+    # Verify history resolution maps numeric/raw IDs cleanly
+    with core.db.session_scope() as s:
+        s.add(
+            TelemetryHistorySampleRecord(
+                id="th-uid-1",
+                host_id="workstation",
+                collected_at=now - timedelta(minutes=2),
+                freshness_status="ONLINE",
+                source="go_node_agent",
+                cpu_percent=10.0,
+                ram_used_gb=20.0,
+                ram_total_gb=128.0,
+                gpus_json=[],
+                jobs_json=[
+                    {"id": "job-uid-1", "owner": "54516", "uid": 54516, "container_id": "abc123def456"},
+                    {"id": "job-uid-2", "owner": "44669", "uid": 44669},
+                ],
+            )
+        )
+    hist = svc.get_history(
+        from_ts=(now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        to_ts=(now + timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+    )
+    by_ev = {item.username: item for item in hist.items}
+    assert "vinh_test" in by_ev
+    assert by_ev["vinh_test"].member_id == "mem-vinh"
+    assert all((item.username is None or not item.username.isdigit()) for item in hist.items)
+
+    # Verify ProcessMonitorAdapter, NvmlAdapter & LabOpsDataService resolver
+    data_dir = tmp_path / "svc_data"
+    lab_svc = LabOpsDataService(demo_mode=False, data_dir=str(data_dir))
+    lab_svc.members = list(core.members)
+    lab_svc.workspace_controller = core.workspace_controller
+    assert lab_svc.resolve_process_owner(uid=54516, fallback_user="54516") == "vinh_test"
+    assert lab_svc.resolve_process_owner(uid=34742, fallback_user="34742") == "nhannv"
+    assert lab_svc.resolve_process_owner(fallback_user="mem-nhan") == "nhannv"
+    assert lab_svc.resolve_process_owner(uid=44669, fallback_user="44669") is None
+
+    pm = ProcessMonitorAdapter(server_id="workstation", demo_mode=False)
+    pm.set_identity_resolver(lab_svc.resolve_process_owner)
+    assert pm._resolve_host_username(54516, "54516", container_id="abc123def456") == "vinh_test"
+    assert pm._resolve_host_username(44669, "44669", container_id="unmapped-ctr") == "unknown"
+    assert pm._resolve_host_username(99999, "mem-unknown") == "unknown"
+
+    nv = NvmlAdapter(server_id="workstation", demo_mode=False)
+    nv.set_identity_resolver(lab_svc.resolve_process_owner)
+    assert nv._resolve_gpu_proc_username("54516", uid=54516, container_id="abc123def456") == "vinh_test"
+    assert nv._resolve_gpu_proc_username("44669", uid=44669) == "unattributed"
+
+    # Unmapped compute job must never fabricate ws-unknown workspace
+    pm.get_real_processes = lambda **_kw: {  # type: ignore[method-assign]
+        "actual_observations": [
+            {
+                "pid": 8888,
+                "ppid": 1,
+                "uid": 99999,
+                "username": "99999",
+                "container_id": None,
+                "workspace": None,
+                "script_display": "python3 orphan.py",
+                "cmdline": "python3 orphan.py",
+                "server_name": "Workstation",
+                "start_time": "2026-11-27 10:00:00",
+                "elapsed_time": "00m 10s",
+                "status": "RUNNING",
+                "is_user_workload": True,
+                "is_root_workload": True,
+                "is_gpu_process": False,
+                "cpu_percent": 5.0,
+                "memory_rss_mb": 64.0,
+                "vram_mb": 0,
+            }
+        ]
+    }
+    pm.get_real_ssh_sessions = lambda: {"actual_observations": []}  # type: ignore[method-assign]
+    computed = pm.get_active_compute_jobs(members_db=lab_svc.members)
+    assert len(computed) == 1
+    assert computed[0]["username"] == "unknown"
+    assert computed[0]["fullName"] == "Chưa ánh xạ"
+    assert computed[0]["workspace"] == "Trực tiếp trên Host"
+

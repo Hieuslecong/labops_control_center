@@ -74,11 +74,13 @@ class InvestigationService:
         tool_executor: SecureToolExecutor,
         cfg: Optional[InvestigationBudgetConfig] = None,
         ai_client: Optional[Any] = None,
+        strict_causal_evidence: bool = False,
     ):
         self.db = db_manager
         self.tools = tool_executor
         self.cfg = cfg or InvestigationBudgetConfig()
         self.ai_client = ai_client
+        self.strict_causal_evidence = strict_causal_evidence
 
     @staticmethod
     def select_runbook(event_type: str) -> str:
@@ -94,6 +96,9 @@ class InvestigationService:
         *,
         actor_principal: Optional[ZaloPrincipal] = None,
         force: bool = False,
+        execution_permit: Optional[Any] = None,
+        snapshot_only: Optional[bool] = None,
+        strict_causal_evidence: Optional[bool] = None,
     ) -> Dict[str, Any]:
         sys_admin = actor_principal or ZaloPrincipal("", "admin", "mem-admin", "ADMIN", "SRE Investigation", True, True)
         if not sys_admin.is_admin:
@@ -138,38 +143,95 @@ class InvestigationService:
         tool_calls_used = 0
         collected_data: Dict[str, Any] = {}
 
-        for tname in tool_list:
-            if tool_calls_used >= self.cfg.tool_limit:
-                break
-            args: Dict[str, Any] = {}
-            if tname in {"get_node_status", "get_gpu_metrics", "get_storage_usage", "get_metric_history"} and inc_snapshot.get("host_id"):
-                args["host_id"] = inc_snapshot["host_id"]
-            elif tname == "get_container_stats" and inc_snapshot.get("resource_id") and str(inc_snapshot["source"]) == "docker":
-                args["container_id"] = inc_snapshot["resource_id"]
+        eff_snapshot_only = (
+            bool(snapshot_only)
+            if snapshot_only is not None
+            else (bool(getattr(self.tools, "strict_read_gate", False)) and execution_permit is None)
+        )
 
-            out = self.tools.execute_tool(tname, args, sys_admin, correlation_id=f"inv-{incident_id}", source="investigation")
-            tool_calls_used += 1
-            ev_ref = str(out.get("evidence_ref") or f"{tname}:{tool_calls_used}")
+        if eff_snapshot_only:
+            # A06: V5 proactive SRE strictly summarizes incident snapshot & advises read check for Admin approval; ZERO unapproved live probes.
+            ev_data = dict(inc_snapshot.get("evidence") or {})
+            ev_ref = f"snapshot:{ep_key}"
             evidence_refs.append(ev_ref)
-            collected_data[tname] = out
             facts.append(
                 {
-                    "tool": tname,
-                    "status": out.get("status"),
-                    "freshness": out.get("freshness"),
-                    "observed_at": out.get("observed_at"),
+                    "tool": "incident_snapshot_only",
+                    "status": "SNAPSHOT_ONLY",
+                    "freshness": "HISTORICAL_SNAPSHOT",
+                    "observed_at": ev_data.get("collected_at") or ev_data.get("observed_at"),
                     "evidence_ref": ev_ref,
                 }
             )
-            if out.get("status") in {"INSUFFICIENT_HISTORY", "ERROR"} or out.get("freshness") in {"MISSING", "OFFLINE", "UNKNOWN", "STALE"}:
-                missing_info.append(f"{tname}:{out.get('error_code') or out.get('freshness')}")
+            missing_info.append("Chế độ V5 không tự chạy kiểm tra live; cần Quản trị viên xác nhận trước khi probe thêm.")
+            eff_strict = bool(self.strict_causal_evidence if strict_causal_evidence is None else strict_causal_evidence)
+            hypotheses, verified_root_cause, recs = self._evaluate_hypotheses(
+                inc_snapshot,
+                collected_data,
+                evidence_refs,
+                missing_info,
+                strict_causal_evidence=eff_strict,
+            )
+            recs.insert(
+                0,
+                {
+                    "action": f"Đề xuất kiểm tra chẩn đoán chỉ đọc ({', '.join(tool_list)}) cho {inc_snapshot.get('host_id') or inc_snapshot.get('resource_id')}",
+                    "kind": "PROPOSED_READ_CHECK",
+                    "requires_admin_approval": True,
+                    "proposed_tools": tool_list,
+                    "risk": "R0 (Yêu cầu Admin xác nhận)",
+                },
+            )
+            rec_state = "SNAPSHOT_ADVISED"
+            rec_route = "snapshot_only"
+        else:
+            for tname in tool_list:
+                if tool_calls_used >= self.cfg.tool_limit:
+                    break
+                args: Dict[str, Any] = {}
+                if tname in {"get_node_status", "get_gpu_metrics", "get_storage_usage", "get_metric_history"} and inc_snapshot.get("host_id"):
+                    args["host_id"] = inc_snapshot["host_id"]
+                elif tname == "get_container_stats" and inc_snapshot.get("resource_id") and str(inc_snapshot["source"]) == "docker":
+                    args["container_id"] = inc_snapshot["resource_id"]
 
-        # Deterministic hypothesis evaluation (never guesses verified cause without solid evidence)
-        hypotheses, verified_root_cause, recs = self._evaluate_hypotheses(inc_snapshot, collected_data, evidence_refs, missing_info)
+                out = self.tools.execute_tool(
+                    tname,
+                    args,
+                    sys_admin,
+                    correlation_id=f"inv-{incident_id}",
+                    source="investigation",
+                    execution_permit=execution_permit,
+                )
+                tool_calls_used += 1
+                ev_ref = str(out.get("evidence_ref") or f"{tname}:{tool_calls_used}")
+                evidence_refs.append(ev_ref)
+                collected_data[tname] = out
+                facts.append(
+                    {
+                        "tool": tname,
+                        "status": out.get("status"),
+                        "freshness": out.get("freshness"),
+                        "observed_at": out.get("observed_at"),
+                        "evidence_ref": ev_ref,
+                    }
+                )
+                if out.get("status") in {"INSUFFICIENT_HISTORY", "ERROR", "APPROVAL_REQUIRED"} or out.get("freshness") in {"MISSING", "OFFLINE", "UNKNOWN", "STALE"}:
+                    missing_info.append(f"{tname}:{out.get('error_code') or out.get('freshness')}")
+
+            eff_strict = bool(self.strict_causal_evidence if strict_causal_evidence is None else strict_causal_evidence)
+            hypotheses, verified_root_cause, recs = self._evaluate_hypotheses(
+                inc_snapshot,
+                collected_data,
+                evidence_refs,
+                missing_info,
+                strict_causal_evidence=eff_strict,
+            )
+            rec_state = "COMPLETED"
+            rec_route = "deterministic"
 
         summary = (
             f"[{inc_snapshot['severity']}] {inc_snapshot['title']} — "
-            + (f"Nguyên nhân xác minh: {verified_root_cause}" if verified_root_cause else "Chưa đủ bằng chứng kết luận root cause; liệt kê giả thuyết cần kiểm tra.")
+            + (f"Nguyên nhân xác minh: {verified_root_cause}" if verified_root_cause else ("Tóm tắt từ snapshot sự cố; đề xuất kiểm tra chờ Admin duyệt." if eff_snapshot_only else "Chưa đủ bằng chứng kết luận root cause; liệt kê giả thuyết cần kiểm tra."))
         )
 
         now = _utcnow()
@@ -184,7 +246,7 @@ class InvestigationService:
                     incident_id=incident_id,
                     episode_key=ep_key,
                     runbook_id=rb_id,
-                    state="COMPLETED",
+                    state=rec_state,
                     summary=summary,
                     facts_json=facts,
                     evidence_refs_json=evidence_refs,
@@ -192,7 +254,7 @@ class InvestigationService:
                     verified_root_cause=verified_root_cause,
                     missing_information_json=missing_info,
                     recommendations_json=recs,
-                    model_route="deterministic",
+                    model_route=rec_route,
                     model_requests_used=0,
                     tool_calls_used=tool_calls_used,
                     started_at=now,
@@ -203,6 +265,8 @@ class InvestigationService:
                 return self._serialize(rec)
             else:
                 existing.summary = summary
+                existing.state = rec_state
+                existing.model_route = rec_route
                 existing.facts_json = facts
                 existing.evidence_refs_json = evidence_refs
                 existing.hypotheses_json = hypotheses
@@ -220,6 +284,8 @@ class InvestigationService:
         collected: Dict[str, Any],
         ev_refs: List[str],
         missing: List[str],
+        *,
+        strict_causal_evidence: bool = False,
     ) -> tuple[List[Dict[str, Any]], Optional[str], List[Dict[str, Any]]]:
         et = str(inc.get("event_type") or "").upper()
         hypotheses: List[Dict[str, Any]] = []
@@ -251,8 +317,21 @@ class InvestigationService:
             active_gpu_load = [g for g in hot_gpus if float(g.get("utilization_gpu") or 0) >= 80.0]
             if active_gpu_load and jobs_out:
                 g0 = active_gpu_load[0]
-                verified = f"GPU {g0.get('gpu_key')} đạt {g0.get('temp_celsius')}°C do tải tính toán kéo dài ({g0.get('utilization_gpu')}%, {len(jobs_out)} jobs đang chạy)."
-                hypotheses.append({"claim": verified, "evidence_for": ev_refs[:2], "evidence_against": [], "status": "VERIFIED"})
+                has_cooling_fault = any(bool(g.get("thermal_throttle") or g.get("fan_fault") or g.get("cooling_fault")) for g in active_gpu_load)
+                if strict_causal_evidence and not has_cooling_fault:
+                    verified = None
+                    missing.append("Thiếu bằng chứng phần cứng (quạt tản nhiệt / thermal throttle / cảm biến lưu thông khí) để chứng minh nguyên nhân gốc.")
+                    hypotheses.append(
+                        {
+                            "claim": f"GPU {g0.get('gpu_key')} đạt {g0.get('temp_celsius')}°C cùng tải cao ({g0.get('utilization_gpu')}%, {len(jobs_out)} jobs đang chạy) — tương quan nhưng chưa chứng minh nguyên nhân nhân quả.",
+                            "evidence_for": ev_refs[:2],
+                            "evidence_against": ["Chưa có bằng chứng thermal throttle hoặc lỗi tản nhiệt phần cứng"],
+                            "status": "SUPPORTED",
+                        }
+                    )
+                else:
+                    verified = f"GPU {g0.get('gpu_key')} đạt {g0.get('temp_celsius')}°C do tải tính toán kéo dài ({g0.get('utilization_gpu')}%, {len(jobs_out)} jobs đang chạy)."
+                    hypotheses.append({"claim": verified, "evidence_for": ev_refs[:2], "evidence_against": [], "status": "VERIFIED"})
             else:
                 verified = None
                 missing.append("Thiếu mẫu telemetry GPU ONLINE hoặc không phát hiện job tải cao tương ứng.")

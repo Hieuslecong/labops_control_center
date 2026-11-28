@@ -130,11 +130,19 @@ export function useAuthSession() {
     };
   }, [session, user, isSignedIn, loading]);
 
+  const memberCategory: 'ADMIN' | 'STUDENT' | 'LECTURER' | null =
+    effectiveRole === 'ADMIN'
+      ? 'ADMIN'
+      : session?.memberCategory === 'LECTURER' || session?.memberCategory === 'STUDENT'
+        ? session.memberCategory
+        : null;
+
   return {
     session,
     user: displayUser,
     role: effectiveRole,
     actualRole: rawRole,
+    memberCategory,
     isAdmin: effectiveRole === 'ADMIN',
     isResearcher: effectiveRole === 'RESEARCHER',
     isPreviewMode: previewRole !== null && rawRole === 'ADMIN',

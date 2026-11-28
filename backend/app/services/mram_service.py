@@ -119,7 +119,13 @@ def _normalize_supervisor_name(raw: Optional[str]) -> str:
         if w.upper() in _ACADEMIC_TITLE_TOKENS:
             continue
         if w.startswith("(") and len(w) > 1:
-            parts.append("(" + w[1].upper() + w[2:].lower())
+            inner_letters = w[1:].rstrip(")")
+            if inner_letters.isupper() and 2 <= len(inner_letters) <= 6:
+                parts.append(w)
+            else:
+                parts.append("(" + w[1].upper() + w[2:].lower())
+        elif w.isupper() and 2 <= len(w) <= 6:
+            parts.append(w)
         else:
             parts.append(w[0].upper() + w[1:].lower())
     return " ".join(parts)
@@ -761,6 +767,7 @@ class MramService:
         return {
             "member_id": prof.member_id,
             "full_name": prof.full_name,
+            "email": prof.email or member.get("email") or "",
             "member_category": prof.member_category,
             "ssh_access_state": prof.ssh_access_state,
             "web_account_status": prof.web_account_status,
@@ -2457,6 +2464,7 @@ class MramService:
 
         pool = storage_service.get_storage_pool_by_id(host_id, pool_id) if (host_id and pool_id) else None
         net_allocatable_gib = 0.0
+        pool_tier = "UNKNOWN"
         if not pool:
             errors.append(f"Không tìm thấy storage pool '{pool_id}' trên máy chủ '{host_id}'")
         else:
@@ -2466,6 +2474,11 @@ class MramService:
                 errors.append(f"Storage pool '{pool_id}' không đủ điều kiện: {pool.get('ineligibility_reason') or 'read-only/not mounted'}")
             if not pool.get("filesystem_uuid"):
                 errors.append(f"Storage pool '{pool_id}' thiếu filesystem_uuid xác thực")
+            _, pool_tier = get_pool_priority_tier(pool)
+            if pool_tier == "FALLBACK_RESTRICTED":
+                warnings.append(
+                    f"Pool '{pool.get('mount_point') or pool_id}' thuộc nhóm Hạn chế / Dự phòng (FALLBACK_RESTRICTED) — chỉ nên dùng khi các ổ ưu tiên (PREFERRED) không còn đủ dung lượng."
+                )
             db_res_gb = self._get_active_db_reservations(host_id, pool_id)
             mem_res_gb = int(getattr(storage_service, "_reservations", {}).get(pool_id, 0))
             committed_gb = max(db_res_gb, mem_res_gb)
@@ -2499,6 +2512,7 @@ class MramService:
             "resolved": {
                 "host_id": host_id,
                 "pool_id": pool_id,
+                "pool_priority_tier": pool_tier,
                 "filesystem_uuid": pool.get("filesystem_uuid", "") if pool else "",
                 "mount_point": pool.get("mount_point", "") if pool else "",
                 "cpu_cores": cpu_cores,

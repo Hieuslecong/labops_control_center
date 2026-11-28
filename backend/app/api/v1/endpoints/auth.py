@@ -143,6 +143,15 @@ async def login(payload: LoginRequest, request: Request) -> Dict[str, Any]:
         "DELETED",
         "REVOKED",
     }:
+        service._audit(
+            username,
+            "AUTH_LOGIN_FAILED",
+            "SESSION",
+            username,
+            "DENIED",
+            f"Từ chối đăng nhập do trạng thái tài khoản: {member.get('status')}",
+        )
+        service.save_audit_logs()
         raise HTTPException(
             status_code=403,
             detail=f"Tài khoản đang ở trạng thái {member.get('status')}; không được phép đăng nhập",
@@ -155,14 +164,50 @@ async def login(payload: LoginRequest, request: Request) -> Dict[str, Any]:
             res = service.verify_member_workspace_password(username=username, password=password)
     except LookupError as exc:
         _record_failure(client_ip, username)
+        service._audit(
+            username,
+            "AUTH_LOGIN_FAILED",
+            "SESSION",
+            username,
+            "DENIED",
+            "Đăng nhập thất bại: không tìm thấy tài khoản",
+        )
+        service.save_audit_logs()
         raise HTTPException(status_code=401, detail="Tài khoản hoặc mật khẩu không chính xác") from exc
     except PermissionError as exc:
         msg = str(exc)
         if "ACCOUNT_LOCKED" in msg:
+            service._audit(
+                username,
+                "AUTH_LOGIN_FAILED",
+                "SESSION",
+                username,
+                "DENIED",
+                "Từ chối đăng nhập: tài khoản đang bị tạm khóa do sai nhiều lần",
+            )
+            service.save_audit_logs()
             raise HTTPException(status_code=429, detail=msg) from exc
         if "ACCOUNT_REVOKED" in msg or "TEMP_PASSWORD_EXPIRED" in msg:
+            service._audit(
+                username,
+                "AUTH_LOGIN_FAILED",
+                "SESSION",
+                username,
+                "DENIED",
+                f"Từ chối đăng nhập: {msg[:120]}",
+            )
+            service.save_audit_logs()
             raise HTTPException(status_code=403, detail=msg) from exc
         _record_failure(client_ip, username)
+        service._audit(
+            username,
+            "AUTH_LOGIN_FAILED",
+            "SESSION",
+            username,
+            "DENIED",
+            "Sai mật khẩu đăng nhập cổng Web",
+        )
+        service.save_audit_logs()
         raise HTTPException(status_code=401, detail="Tài khoản hoặc mật khẩu không chính xác") from exc
 
     _clear_failures(client_ip, username)
@@ -293,7 +338,8 @@ async def get_me(p: Principal = Depends(require_user)) -> Dict[str, Any]:
         "ssh_access_state": "ADMIN" if p.is_admin else ctx.get("ssh_access_state", "NONE"),
         "web_account_status": "ACTIVE" if p.is_admin else ctx.get("web_account_status", "WEB_ACTIVE"),
         "must_change_password": False if p.is_admin else bool(ctx.get("must_change_password", False)),
-        "full_name": "Administrator" if p.is_admin else ctx.get("full_name", p.username),
+        "full_name": "Quản trị viên LabOps" if p.is_admin else ctx.get("full_name", p.username),
+        "email": "" if p.is_admin else ctx.get("email", ""),
         "ssh_expires_at": None if p.is_admin else ctx.get("ssh_expires_at"),
         "primary_supervisor_id": None if p.is_admin else ctx.get("primary_supervisor_id"),
     }

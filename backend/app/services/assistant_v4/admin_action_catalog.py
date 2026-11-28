@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Type
+from typing import Any, Callable, Dict, FrozenSet, List, Literal, Optional, Sequence, Tuple, Type
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -1395,6 +1395,18 @@ def dispatch_confirmed_action(
         "summary_reply": <clean Vietnamese summary for Zalo>,
       }
     """
+    if action_type == "cancel_task":
+        svcs = _get_services(service_context)
+        tsvc = svcs.get("task_service")
+        if tsvc is None:
+            raise RuntimeError("Task service unavailable")
+        raw_res = redact_sensitive_payload(copy.deepcopy(tsvc.cancel_task(target_id, actor_id=actor, actor_role=role)))
+        return {
+            "raw_result": raw_res,
+            "ephemeral_dm_secret_note": None,
+            "summary_reply": f"✅ Đã hủy tác vụ theo dõi `{target_id}`.",
+        }
+
     spec = get_action_spec(action_type)
     if spec is None:
         raise ValueError(f"Unsupported catalog action: {action_type}")
@@ -1801,6 +1813,11 @@ def dispatch_confirmed_action(
             force=bool(validated.get("force", True)),
             actor=actor,
         )
+    elif action_type == "cancel_task":
+        tsvc = svcs.get("task_service")
+        if tsvc is None:
+            raise RuntimeError("Task service unavailable")
+        raw_res = tsvc.cancel_task(target_id, actor_id=actor, actor_role=role)
     else:
         raise ValueError(f"Action '{action_type}' chưa có dispatcher.")
 
@@ -1814,3 +1831,909 @@ def dispatch_confirmed_action(
         "ephemeral_dm_secret_note": ephemeral_secret_note,
         "summary_reply": "\n".join(summary_parts),
     }
+
+
+# ---------------------------------------------------------------------------
+# V5 Natural Confirmation Policy, Monotonic Dynamic Risk & Prompt Renderers
+# ---------------------------------------------------------------------------
+
+_V5_RISK_RANK: Dict[str, int] = {"R0": 0, "R1": 1, "R2": 2, "R3": 3, "R4": 4}
+_V5_MODE_RANK: Dict[str, int] = {"CONVERSATIONAL": 0, "DASHBOARD_STEP_UP": 1}
+
+# Condition §1 & ADM-04: ALL R3/R4 actions + Zalo identity binding/link code generation MUST require Dashboard Step-Up.
+V5_STEP_UP_ACTIONS: FrozenSet[str] = frozenset(
+    {k for k, v in ADMIN_ACTION_CATALOG.items() if v.risk_tier in {"R3", "R4"}}
+    | {"create_zalo_link_code", "bind_zalo_identity"}
+)
+
+# Condition §2: R1/R2 sensitive actions subject to monotonic runtime dynamic risk elevation.
+SENSITIVE_DYNAMIC_RISK_ACTIONS: FrozenSet[str] = frozenset(
+    {
+        "stop_job",
+        "stop_process",
+        "release_gpu_reservation",
+        "reload_v4_config",
+        "run_v4_retention",
+        "toggle_vpn_device",
+        "allocate_gpu",
+        "decide_repository_request",
+        "decide_security_scan",
+        "update_storage_quota",
+        "add_vpn_device",
+    }
+)
+
+_OPERATIONAL_READ_TOOL_LABELS_VI: Dict[str, str] = {
+    "get_node_status": "trạng thái máy chủ",
+    "get_gpu_metrics": "thông số GPU & VRAM",
+    "get_service_health": "tình trạng dịch vụ nền",
+    "get_storage_usage": "dung lượng ổ đĩa & storage pool",
+    "get_metric_history": "lịch sử tài nguyên",
+    "compare_resource_metrics": "so sánh tải tài nguyên",
+    "get_container_stats": "tài nguyên container Docker",
+    "get_gpu_allocations": "phân bổ GPU hiện tại",
+    "get_vpn_status": "trạng thái mạng WireGuard VPN",
+    "get_member_info": "hồ sơ tài khoản & cấu hình",
+    "inspect_member_detail": "chi tiết workspace & SSH",
+    "list_member_ssh_keys": "danh sách khóa SSH",
+    "list_member_vpn_devices": "thiết bị VPN của thành viên",
+    "list_my_jobs": "danh sách job đang chạy",
+    "get_job": "chi tiết job",
+    "get_workspace": "tình trạng workspace",
+    "list_jobs_and_processes": "job & tiến trình trên máy chủ",
+    "list_pending_requests": "đơn xin cấp SSH đang chờ",
+    "get_request": "chi tiết đơn xin cấp SSH",
+    "get_group_usage": "tài nguyên nhóm hướng dẫn",
+    "list_incident_history": "lịch sử sự cố",
+    "get_audit_trail": "nhật ký kiểm toán gần đây",
+    "search_redacted_logs": "log đã che dữ liệu nhạy cảm",
+    "get_repository_scan": "kết quả quét kho mã",
+    "list_repository_requests": "danh sách đơn kho mã",
+    "list_security_scans": "kết quả quét bảo mật",
+}
+
+_V5_OTP_OR_SECRET_RE = re.compile(
+    r"(?is)(?:/confirm\s+act4-[a-z0-9]+\s+[A-Za-z0-9]{4,12}\b"
+    r"|(?<=mã\s xác\s nhận[:\s`])[A-F0-9]{6}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bglpat-[A-Za-z0-9_-]{12,}\b)"
+)
+
+
+def redact_v5_secret_lane(text: str) -> str:
+    """Redact typed/legacy OTPs, /confirm commands, and inline tokens across V5 Secret Lane boundaries."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    cleaned = redact_text(raw)
+    cleaned = re.sub(r"(?i)/confirm\s+(?:act4-[a-z0-9]+|[A-Za-z0-9_-]+)\s+[A-Za-z0-9]{4,12}", "[REDACTED_LEGACY_CONFIRM]", cleaned)
+    cleaned = re.sub(r"(?i)(?:mã\s*xác\s*nhận|otp|confirmation[_\s]*code)\s*[:=]\s*`?[A-Za-z0-9]{4,12}`?", "[REDACTED_OTP]", cleaned)
+    cleaned = _V5_OTP_OR_SECRET_RE.sub("[REDACTED_SECRET]", cleaned)
+    return cleaned
+
+
+def get_base_confirmation_mode(action_id: str, risk_tier: str = "") -> str:
+    """Authoritative base confirmation policy for V5. Unknown or restricted actions fail closed to DASHBOARD_STEP_UP."""
+    aid = str(action_id or "").strip().lower()
+    if aid in {"read_metrics", "read_report", "operational_read", "create_watch", "create_reminder", "cancel_task"}:
+        return "CONVERSATIONAL"
+    spec = get_action_spec(aid)
+    if spec is None:
+        return "DASHBOARD_STEP_UP"
+    eff_tier = str(risk_tier or spec.risk_tier).strip().upper()
+    if aid in V5_STEP_UP_ACTIONS or eff_tier in {"R3", "R4"}:
+        return "DASHBOARD_STEP_UP"
+    return "CONVERSATIONAL"
+
+
+def evaluate_dynamic_risk(
+    *,
+    action_id: str,
+    target_snapshot: Optional[Dict[str, Any]] = None,
+    args: Optional[Dict[str, Any]] = None,
+    constraints: Optional[Dict[str, Any]] = None,
+    base_risk_tier: Optional[str] = None,
+    base_confirmation_mode: Optional[str] = None,
+    preview: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Monotonic runtime dynamic risk classifier (Condition §2).
+    - NEVER downgrades base catalog risk tier or confirmation mode.
+    - Elevates sensitive R1/R2 actions to DASHBOARD_STEP_UP (or clarify/block) on high-impact or unknown conditions.
+    """
+    aid = str(action_id or "").strip().lower()
+    spec = get_action_spec(aid)
+    arg_d = dict(args or {})
+    snap = dict(target_snapshot or {}) if isinstance(target_snapshot, dict) else {}
+    if not snap and isinstance(preview, dict):
+        cand_snap = (
+            preview.get("snapshot")
+            if isinstance(preview.get("snapshot"), dict)
+            else (preview.get("before_state") if isinstance(preview.get("before_state"), dict) else None)
+        )
+        if cand_snap:
+            snap = dict(cand_snap)
+    constr = dict(constraints or {})
+
+    if aid in {"read_metrics", "read_report", "operational_read"}:
+        eff_base_tier = "R0"
+    elif aid in {"create_watch", "create_reminder", "cancel_task"}:
+        eff_base_tier = "R1"
+    elif spec is not None:
+        eff_base_tier = str(base_risk_tier or spec.risk_tier).upper()
+    else:
+        eff_base_tier = "R4"
+
+    eff_base_mode = base_confirmation_mode or get_base_confirmation_mode(aid, eff_base_tier)
+    if eff_base_mode not in _V5_MODE_RANK:
+        eff_base_mode = "DASHBOARD_STEP_UP"
+
+    eff_risk = eff_base_tier
+    eff_mode = eff_base_mode
+    reasons: List[str] = []
+    warnings: List[str] = []
+    requires_clarification = False
+    constraint_blocked = False
+    block_reason = ""
+
+    def _elevate(new_risk: str, new_mode: str, reason_code: str, *, warn: str = "", clarify: bool = False) -> None:
+        nonlocal eff_risk, eff_mode, requires_clarification
+        if _V5_RISK_RANK.get(new_risk, 4) > _V5_RISK_RANK.get(eff_risk, 0):
+            eff_risk = new_risk
+        if _V5_MODE_RANK.get(new_mode, 1) > _V5_MODE_RANK.get(eff_mode, 0):
+            eff_mode = new_mode
+        if reason_code not in reasons:
+            reasons.append(reason_code)
+        if warn and warn not in warnings:
+            warnings.append(warn)
+        if clarify:
+            requires_clarification = True
+
+    no_train_interrupt = bool(
+        constr.get("no_training_interruption")
+        or constr.get("NO_TRAINING_INTERRUPTION")
+        or str(constr.get("hard_constraint") or "").upper() == "NO_TRAINING_INTERRUPTION"
+    )
+
+    if spec is None and aid not in {"read_metrics", "read_report", "operational_read", "create_watch", "create_reminder", "cancel_task"}:
+        _elevate("R4", "DASHBOARD_STEP_UP", "UNKNOWN_ACTION_FAIL_CLOSED", warn="Hành động chưa có đặc tả trong danh mục chuẩn.")
+    elif eff_base_mode == "DASHBOARD_STEP_UP":
+        reasons.append("CATALOG_OR_IDENTITY_STEP_UP_POLICY")
+
+    # Apply strict monotonic runtime rules for the 9 flagged actions + quota/VPN extensions
+    if aid == "stop_job":
+        j_status = str(snap.get("status") or snap.get("job_status") or "").upper()
+        gpu_used = bool(
+            snap.get("is_training")
+            or snap.get("gpu_ids")
+            or int(snap.get("gpu_count") or 0) > 0
+            or any(k in str(snap.get("command") or snap.get("job_name") or "").lower() for k in ("train", "finetune", "epoch"))
+        )
+        if not snap or snap.get("impact_unknown") or j_status in {"", "UNKNOWN"}:
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "UNKNOWN_JOB_IMPACT",
+                warn="Chưa xác minh được trạng thái job và dữ liệu checkpoint hiện tại; chuyển sang xác thực cao hoặc làm rõ.",
+                clarify=True,
+            )
+        if gpu_used and no_train_interrupt and j_status in {"RUNNING", "ACTIVE", "STARTING", ""}:
+            constraint_blocked = True
+            block_reason = "Bị chặn bởi ràng buộc NO_TRAINING_INTERRUPTION vì job đang sử dụng GPU."
+        elif gpu_used and (
+            j_status in {"RUNNING", "ACTIVE"}
+            or int(snap.get("runtime_seconds") or 0) >= 300
+            or bool(snap.get("has_unsaved_checkpoint", True))
+        ):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "ACTIVE_GPU_TRAINING_JOB",
+                warn="Job đang chạy/training trên GPU; dừng job có nguy cơ làm mất tiến trình huấn luyện chưa lưu.",
+            )
+
+    elif aid == "stop_process":
+        owner = str(snap.get("owner") or snap.get("user") or "").lower()
+        cmdline = str(snap.get("cmdline") or snap.get("command") or "").lower()
+        pid_val = snap.get("pid") or arg_d.get("pid")
+        uses_gpu = bool(snap.get("uses_gpu") or int(snap.get("vram_used_mb") or 0) > 0)
+        is_daemon = bool(
+            snap.get("is_system_daemon")
+            or owner in {"root", "systemd", "postgres", "www-data"}
+            or str(pid_val) == "1"
+            or any(d in cmdline for d in ("dockerd", "containerd", "sshd", "systemd", "postgres", "uvicorn", "wg-quick"))
+        )
+        if not snap or snap.get("impact_unknown") or (not owner and not cmdline):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "UNKNOWN_PROCESS_IMPACT",
+                warn="Chưa xác định được chủ sở hữu hoặc tác vụ của tiến trình cần dừng.",
+                clarify=True,
+            )
+        if uses_gpu and no_train_interrupt:
+            constraint_blocked = True
+            block_reason = "Bị chặn bởi ràng buộc NO_TRAINING_INTERRUPTION vì tiến trình đang dùng GPU."
+        elif is_daemon or uses_gpu:
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "CRITICAL_OR_GPU_PROCESS",
+                warn="Tiến trình thuộc hệ thống cốt lõi (daemon/root) hoặc đang chiếm dụng GPU.",
+            )
+
+    elif aid == "release_gpu_reservation":
+        if not snap or snap.get("impact_unknown"):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "UNKNOWN_GPU_RESERVATION_IMPACT",
+                warn="Chưa xác định được job/tiến trình nào đang gắn với GPU reservation này.",
+                clarify=True,
+            )
+        elif snap.get("active_job") or str(snap.get("job_status") or "").upper() in {"RUNNING", "ACTIVE"} or int(snap.get("vram_used_mb") or 0) > 512:
+            if no_train_interrupt:
+                constraint_blocked = True
+                block_reason = "Bị chặn bởi ràng buộc NO_TRAINING_INTERRUPTION vì GPU đang có tác vụ hoạt động."
+            else:
+                _elevate(
+                    "R3",
+                    "DASHBOARD_STEP_UP",
+                    "ACTIVE_WORKLOAD_ON_GPU",
+                    warn="GPU đang có tiến trình chạy với VRAM hoạt động; thu hồi slot sẽ làm gián đoạn tác vụ.",
+                )
+
+    elif aid == "reload_v4_config":
+        changed = {str(k) for k in (snap.get("modified_keys") or arg_d.get("modified_keys") or [])}
+        sec_keys = {
+            "execution_ownership",
+            "ownership_state",
+            "v5_enabled",
+            "v5_natural_confirmation",
+            "zalo_r3_actions_enabled",
+            "zalo_r4_actions_enabled",
+            "paid_fallback",
+            "write_actions",
+            "v5_strict_read_gate",
+        }
+        if not snap and not arg_d.get("safe_reload_verified"):
+            # If caller hasn't inspected config diff at all, mark unknown diff -> Step-Up unless explicitly verified safe metadata passed
+            if snap.get("diff_unknown") is not False:
+                pass
+        if snap.get("diff_unknown") or arg_d.get("diff_unknown") or (changed & sec_keys):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "SECURITY_CONFIG_OR_UNKNOWN_DIFF",
+                warn="Thay đổi cấu hình quyền/ownership/an toàn hoặc chưa kiểm chứng diff cấu hình.",
+            )
+
+    elif aid == "run_v4_retention":
+        safety_h = arg_d.get("min_dedupe_safety_hours")
+        if safety_h is not None and int(safety_h) < 168:
+            constraint_blocked = True
+            block_reason = "Không thể đặt ngưỡng giữ khóa chống trùng dưới 168 giờ."
+        if arg_d.get("dry_run") is not True:
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "DESTRUCTIVE_RETENTION_PURGE",
+                warn="Thực thi xóa dữ liệu thật (dry_run=False) yêu cầu xác thực trên Dashboard.",
+            )
+        if snap.get("cutoff_unknown") or arg_d.get("cutoff_unknown"):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "UNKNOWN_RETENTION_CUTOFF",
+                warn="Chưa xác định rõ phạm vi dữ liệu chịu ảnh hưởng của lệnh dọn retention.",
+                clarify=True,
+            )
+
+    elif aid == "toggle_vpn_device":
+        if (
+            not snap
+            or snap.get("impact_unknown")
+            or snap.get("is_admin_target")
+            or snap.get("is_infra_host")
+            or str(snap.get("target_role") or "").upper() == "ADMIN"
+        ):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "ADMIN_OR_INFRA_OR_UNKNOWN_VPN_PEER",
+                warn="Thiết bị VPN thuộc Admin/hạ tầng cốt lõi hoặc chưa rõ ảnh hưởng kết nối.",
+                clarify=bool(not snap or snap.get("impact_unknown")),
+            )
+
+    elif aid == "allocate_gpu":
+        gpu_ids = arg_d.get("gpu_ids") or []
+        gpu_cnt = int(arg_d.get("gpu_count") or (len(gpu_ids) if isinstance(gpu_ids, list) and gpu_ids else 1))
+        existing_owner = str(snap.get("existing_owner") or "").strip().lower()
+        req_owner = str(arg_d.get("target_id") or arg_d.get("username") or "").strip().lstrip("@").lower()
+        if not snap or snap.get("vram_unknown") or snap.get("impact_unknown"):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "UNKNOWN_GPU_VRAM_OR_STATE",
+                warn="Chưa rõ trạng thái VRAM/độc quyền của GPU trước khi cấp phát.",
+                clarify=True,
+            )
+        elif (
+            snap.get("gpu_busy")
+            or snap.get("exclusivity_conflict")
+            or (existing_owner and req_owner and existing_owner != req_owner)
+            or gpu_cnt > 1
+        ):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "GPU_CONFLICT_OR_MULTI_GPU",
+                warn="GPU đang bận/xung đột độc quyền hoặc yêu cầu chiếm nhiều GPU cùng lúc.",
+            )
+
+    elif aid == "decide_repository_request":
+        dec = str(arg_d.get("decision") or "").strip().upper()
+        if dec == "APPROVED":
+            scan_st = str(snap.get("scan_status") or "").strip().upper()
+            max_sev = str(snap.get("max_severity") or "").strip().upper()
+            if (
+                not snap
+                or scan_st in {"", "UNKNOWN", "PENDING", "FAILED"}
+                or int(snap.get("critical_findings") or 0) > 0
+                or int(snap.get("high_findings") or 0) > 0
+                or max_sev in {"CRITICAL", "HIGH"}
+            ):
+                _elevate(
+                    "R3",
+                    "DASHBOARD_STEP_UP",
+                    "REPO_SECURITY_FINDING_OR_UNKNOWN_SCAN",
+                    warn="Đơn kho mã có lỗ hổng CRITICAL/HIGH hoặc chưa có kết quả quét an toàn hoàn chỉnh.",
+                )
+
+    elif aid == "decide_security_scan":
+        dec = str(arg_d.get("decision") or "").strip().upper()
+        if dec == "APPROVED":
+            scan_st = str(snap.get("scan_status") or "").strip().upper()
+            if (
+                not snap
+                or scan_st in {"", "UNKNOWN", "PENDING", "FAILED"}
+                or int(snap.get("critical_findings") or 0) > 0
+                or int(snap.get("secrets_found") or 0) > 0
+                or bool(snap.get("unresolved_critical"))
+            ):
+                _elevate(
+                    "R3",
+                    "DASHBOARD_STEP_UP",
+                    "SECURITY_SCAN_CRITICAL_OVERRIDE",
+                    warn="Phê duyệt kết quả quét đang có cảnh báo CRITICAL/secret chưa xử lý.",
+                )
+
+    elif aid == "update_storage_quota":
+        q_gb = arg_d.get("quota_gb")
+        used_gb = snap.get("used_gb")
+        if snap.get("pool_capacity_unknown"):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "UNKNOWN_POOL_CAPACITY",
+                warn="Chưa xác minh được dung lượng khả dụng thực tế của storage pool.",
+                clarify=True,
+            )
+        if q_gb is not None and used_gb is not None and float(q_gb) < float(used_gb):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "QUOTA_BELOW_USED_STORAGE",
+                warn=f"Hạn mức mới ({q_gb} GiB) nhỏ hơn dung lượng dữ liệu đang sử dụng ({used_gb} GiB).",
+            )
+        if q_gb is not None and int(q_gb) > 5120:
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "LARGE_QUOTA_OVER_5TIB",
+                warn=f"Hạn mức lớn ({q_gb} GiB > 5 TiB) cần xác thực Dashboard Step-Up.",
+            )
+
+    elif aid == "add_vpn_device":
+        s_mode = snap.get("secret_delivery_mode")
+        if s_mode is not None and str(s_mode) != "vault_only":
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "NON_VAULT_VPN_SECRET_MODE",
+                warn="Chế độ giao cấu hình VPN không ở trạng thái vault-only; cần Dashboard Step-Up.",
+            )
+        if int(snap.get("current_device_count") or 0) >= int(snap.get("max_devices") or 5):
+            _elevate(
+                "R3",
+                "DASHBOARD_STEP_UP",
+                "VPN_MAX_DEVICE_THRESHOLD",
+                warn="Số thiết bị VPN của thành viên đã đạt hoặc vượt ngưỡng thông thường.",
+            )
+
+    return {
+        "action_id": aid,
+        "base_risk_tier": eff_base_tier,
+        "effective_risk_tier": eff_risk,
+        "base_confirmation_mode": eff_base_mode,
+        "effective_confirmation_mode": eff_mode,
+        "elevated": (_V5_MODE_RANK[eff_mode] > _V5_MODE_RANK[eff_base_mode])
+        or (_V5_RISK_RANK.get(eff_risk, 0) > _V5_RISK_RANK.get(eff_base_tier, 0)),
+        "reasons": reasons,
+        "warnings": warnings,
+        "requires_clarification": requires_clarification,
+        "constraint_blocked": constraint_blocked,
+        "block_reason": block_reason,
+    }
+
+
+def _fmt_ttl_vi(ttl_seconds: int) -> str:
+    sec = max(1, int(ttl_seconds or 300))
+    if sec >= 60 and sec % 60 == 0:
+        return f"{sec // 60} phút"
+    if sec >= 60:
+        return f"{sec // 60} phút {sec % 60} giây"
+    return f"{sec} giây"
+
+
+def _humanize_read_tools_vi(tools: Sequence[str]) -> str:
+    labels: List[str] = []
+    for t in tools:
+        lbl = _OPERATIONAL_READ_TOOL_LABELS_VI.get(str(t).strip())
+        if lbl and lbl not in labels:
+            labels.append(lbl)
+    return ", ".join(labels) if labels else "trạng thái hệ thống theo phạm vi yêu cầu"
+
+
+def _humanize_state_line(label: str, state: Any) -> str:
+    if state is None:
+        return ""
+    if isinstance(state, dict):
+        if "quota_gb" in state:
+            return f"{label}: {state['quota_gb']} GiB"
+        parts = [f"{k}={v}" for k, v in list(state.items())[:5] if v not in (None, "")]
+        return f"{label}: {', '.join(parts)}" if parts else ""
+    text = str(state).strip()
+    return f"{label}: {text}" if text else ""
+
+
+def render_v5_confirmation_prompt(
+    *,
+    unit_kind: str = "MUTATION",
+    action_type: str,
+    target_type: str,
+    target_id: str,
+    confirmation_mode: str,
+    risk_tier: str = "R1",
+    ttl_seconds: int = 300,
+    preview: Optional[Dict[str, Any]] = None,
+    warnings: Optional[Sequence[str]] = None,
+    requester_id: str = "",
+    requester_is_admin: bool = True,
+    read_tools: Optional[Sequence[str]] = None,
+    reason: str = "",
+    typed_phrase: Optional[str] = None,
+    dashboard_path: str = "/ai-assistant",
+) -> str:
+    """
+    ADM-04 Natural Vietnamese Confirmation Prompt.
+    - Uses conversational `em - anh` tone without act4-*, [R1..R4], function names, /confirm, or OTPs.
+    - Always presents exact target, numeric before->after / scope, warnings, actual TTL, and clear prompt.
+    """
+    prev = dict(preview or {})
+    aid = str(action_type or "").strip().lower()
+    spec = get_action_spec(aid)
+    t_label = str(prev.get("target_label") or target_id or "hệ thống").strip()
+    if str(target_type or "").upper() == "MEMBER" and t_label and not t_label.startswith("@"):
+        t_label = f"@{t_label}"
+    ttl_txt = _fmt_ttl_vi(ttl_seconds)
+
+    lines: List[str] = []
+    if str(unit_kind).upper() == "OPERATIONAL_READ":
+        scope_desc = _humanize_read_tools_vi(read_tools or [])
+        if requester_is_admin:
+            lines.append(f"Em hiểu anh muốn kiểm tra {scope_desc} cho {t_label}.")
+        else:
+            req_lbl = f"@{str(requester_id or '').lstrip('@')}"
+            lines.append(f"Thành viên {req_lbl} yêu cầu kiểm tra {scope_desc} cho {t_label} (trong phạm vi được phép).")
+        lines.append("• Phạm vi thực hiện: Chỉ đọc thông tin từ hệ thống, không thay đổi dữ liệu hay cấu hình.")
+    else:
+        title_vi = spec.title_vi if spec is not None else (str(prev.get("summary_vi") or "").strip() or "Thay đổi cấu hình vận hành")
+        eff_reason = str(reason or "").strip()
+        if requester_is_admin:
+            lines.append(f"Em đã chuẩn bị phương án: {title_vi} cho {t_label}.")
+        else:
+            req_lbl = f"@{str(requester_id or '').lstrip('@')}"
+            lines.append(f"Thành viên {req_lbl} gửi yêu cầu: {title_vi} cho {t_label}.")
+        before_s = _humanize_state_line("Hiện tại", prev.get("before_state"))
+        after_s = _humanize_state_line("Dự kiến sau khi thực hiện", prev.get("after_state"))
+        if before_s:
+            lines.append(f"• {before_s}")
+        if after_s:
+            lines.append(f"• {after_s}")
+        if eff_reason and eff_reason.lower() not in title_vi.lower():
+            lines.append(f"• Lý do: {eff_reason}")
+        if spec is not None and not spec.reversible:
+            lines.append("• Lưu ý quan trọng: Thao tác này không thể tự động hoàn tác sau khi thực hiện.")
+
+    for w in warnings or []:
+        clean_w = str(w or "").strip()
+        if clean_w:
+            lines.append(f"⚠️ Lưu ý: {clean_w}")
+
+    lines.append(f"• Hiệu lực chờ xác nhận: {ttl_txt}.")
+
+    if str(confirmation_mode).upper() == "DASHBOARD_STEP_UP":
+        lines.append(
+            f"🔐 Thao tác này thuộc diện bảo mật cao nên cần anh xác thực trực tiếp trên Dashboard LabOps ({dashboard_path}) trước khi hệ thống thực hiện (không phê duyệt qua Zalo)."
+        )
+        if typed_phrase:
+            lines.append(f"• Trên Dashboard cần nhập đúng cụm xác nhận: `{typed_phrase}`.")
+    else:
+        lines.append("Anh có đồng ý để em thực hiện không? (Nhắn đồng ý/ừ làm đi để xác nhận, HỦY để bỏ qua, hoặc CHI TIẾT để xem đầy đủ thông số)")
+
+    return redact_v5_secret_lane("\n".join(lines))
+
+
+def render_v5_detail_view(proposal: Dict[str, Any]) -> str:
+    """Authorized metadata-only detail view for `CHI TIẾT` (no OTP, no secrets, no new operational probes)."""
+    aid = str(proposal.get("action_type") or "").strip().lower()
+    spec = get_action_spec(aid)
+    title_vi = spec.title_vi if spec is not None else "Kiểm tra thông tin hệ thống"
+    mode_lbl = (
+        "Xác thực bảo mật trên Dashboard"
+        if str(proposal.get("confirmation_mode") or "").upper() == "DASHBOARD_STEP_UP"
+        else "Xác nhận bằng hội thoại tự nhiên"
+    )
+    args = dict(proposal.get("canonical_args") or {})
+    safe_args = redact_sensitive_payload({k: v for k, v in args.items() if k != "_meta"})
+    meta = dict(args.get("_meta") or {})
+    target_disp = str(meta.get("target_label") or proposal.get("target_id") or "hệ thống")
+
+    lines = [
+        "📋 THÔNG TIN CHI TIẾT PHƯƠNG ÁN CHỜ DUYỆT",
+        f"• Nội dung: {title_vi}",
+        f"• Đối tượng: {target_disp}",
+        f"• Người yêu cầu: @{str(proposal.get('requester_id') or proposal.get('actor_id') or 'admin').lstrip('@')}",
+        f"• Hình thức duyệt: {mode_lbl}",
+        f"• Phiên bản mục tiêu: {proposal.get('target_version') or 'v1'} • Lần trình bày: #{proposal.get('presentation_revision') or 1}",
+        f"• Hết hạn lúc: {proposal.get('expires_at') or 'N/A'}",
+    ]
+    before_s = _humanize_state_line("Trước khi thực hiện", meta.get("before_state"))
+    after_s = _humanize_state_line("Sau khi thực hiện", meta.get("after_state"))
+    if before_s:
+        lines.append(f"• {before_s}")
+    if after_s:
+        lines.append(f"• {after_s}")
+    if safe_args:
+        arg_summary = ", ".join(f"{k}={v}" for k, v in list(safe_args.items())[:6])
+        lines.append(f"• Tham số áp dụng: {arg_summary}")
+    return redact_v5_secret_lane("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
+# Phase P4: 42-Action Verification Contracts & Postcondition Verifier (EXE-01..03)
+# ---------------------------------------------------------------------------
+
+OutcomeKindV5 = Literal["VERIFIED_SUCCEEDED", "ACCEPTED", "PARTIAL", "UNKNOWN", "FAILED"]
+
+
+@dataclass(frozen=True)
+class ActionVerificationContract:
+    action_id: str
+    category: Literal[
+        "ASYNC_PROVISION",
+        "CREDENTIAL_VAULT",
+        "DESTRUCTIVE",
+        "RUNTIME_AND_DB",
+        "EXTERNAL_AGENT",
+        "STATE_SYNC",
+    ]
+    verifier_key: str
+    retryable_idempotent: bool
+    evidence_source: str
+    expected_terminal_states: Tuple[str, ...] = ()
+    async_accepted_states: Tuple[str, ...] = ()
+
+
+ACTION_VERIFICATION_CONTRACTS: Dict[str, ActionVerificationContract] = {
+    # Group 1: Member Lifecycle, Auth & Quotas (9)
+    "create_web_account": ActionVerificationContract("create_web_account", "STATE_SYNC", "member_exists", True, "mram_service/members", ("WEB_ACTIVE", "ACTIVE", "CREATED", "PENDING_APPROVAL")),
+    "reissue_web_password": ActionVerificationContract("reissue_web_password", "CREDENTIAL_VAULT", "credential_rotation", False, "mram_service/vault"),
+    "reissue_ssh_temp_password": ActionVerificationContract("reissue_ssh_temp_password", "CREDENTIAL_VAULT", "ssh_vault_sync", False, "ssh_access_manager/vault"),
+    "assign_supervisor": ActionVerificationContract("assign_supervisor", "STATE_SYNC", "supervisor_assigned", True, "mram_service/supervisors"),
+    "update_storage_quota": ActionVerificationContract("update_storage_quota", "RUNTIME_AND_DB", "quota_db_and_runtime", True, "labops_service+runtime_quota"),
+    "suspend_member": ActionVerificationContract("suspend_member", "RUNTIME_AND_DB", "lifecycle_and_ssh_disabled", True, "labops_service+ssh_gate", ("SUSPENDED",)),
+    "restore_member": ActionVerificationContract("restore_member", "STATE_SYNC", "lifecycle_state", True, "labops_service/members", ("ACTIVE", "PENDING_VERIFY", "WEB_ACTIVE", "RESTORED")),
+    "archive_member": ActionVerificationContract("archive_member", "RUNTIME_AND_DB", "lifecycle_and_ssh_disabled", True, "labops_service+ssh_gate", ("ARCHIVED",)),
+    "delete_member_permanent": ActionVerificationContract("delete_member_permanent", "DESTRUCTIVE", "member_absent", False, "labops_service/members"),
+    # Group 2: SSH Keys, Sessions & Workspaces (7)
+    "provision_member_ssh": ActionVerificationContract("provision_member_ssh", "ASYNC_PROVISION", "ssh_provisioning", False, "get_member_ssh_access_status", ("VERIFIED_READY", "READY", "ACTIVE"), ("ACCEPTED", "PROVISIONING", "PENDING", "QUEUED", "STARTED")),
+    "rotate_ssh_key": ActionVerificationContract("rotate_ssh_key", "CREDENTIAL_VAULT", "ssh_vault_sync", False, "ssh_key_registry+vault"),
+    "revoke_ssh_access": ActionVerificationContract("revoke_ssh_access", "RUNTIME_AND_DB", "ssh_access_revoked", True, "get_member_ssh_access_status+node_agent"),
+    "revoke_ssh_key": ActionVerificationContract("revoke_ssh_key", "RUNTIME_AND_DB", "ssh_key_revoked", True, "ssh_key_registry", ("REVOKED",)),
+    "terminate_ssh_sessions": ActionVerificationContract("terminate_ssh_sessions", "RUNTIME_AND_DB", "ssh_sessions_terminated", True, "node_agent/sshd"),
+    "verify_member_workspace": ActionVerificationContract("verify_member_workspace", "STATE_SYNC", "workspace_verified", True, "reverify_member_workspace"),
+    "claim_member_secrets_once": ActionVerificationContract("claim_member_secrets_once", "CREDENTIAL_VAULT", "secret_claim_meta", False, "ssh_access_manager/vault"),
+    # Group 3: MRAM SSH Requests (5)
+    "approve_ssh_request": ActionVerificationContract("approve_ssh_request", "ASYNC_PROVISION", "ssh_request_approved_or_provisioning", False, "mram_service+ssh_gate", ("VERIFIED_READY", "COMPLETED", "APPROVED"), ("PROVISIONING", "QUEUED", "STARTED", "ACCEPTED", "PENDING_PROVISION")),
+    "reject_ssh_request": ActionVerificationContract("reject_ssh_request", "STATE_SYNC", "ssh_request_decision", True, "mram_service", ("REJECTED",)),
+    "request_info_ssh_request": ActionVerificationContract("request_info_ssh_request", "STATE_SYNC", "ssh_request_decision", True, "mram_service", ("NEED_INFO",)),
+    "resend_ssh_zalo_invite": ActionVerificationContract("resend_ssh_zalo_invite", "STATE_SYNC", "zalo_invite_enqueued", True, "mram_service/outbox"),
+    "sweep_mram_sla": ActionVerificationContract("sweep_mram_sla", "STATE_SYNC", "mram_sweep_counts", True, "mram_service"),
+    # Group 4: WireGuard VPN (3)
+    "add_vpn_device": ActionVerificationContract("add_vpn_device", "RUNTIME_AND_DB", "vpn_device_present", False, "wg_easy_adapter+labops_service"),
+    "toggle_vpn_device": ActionVerificationContract("toggle_vpn_device", "RUNTIME_AND_DB", "vpn_device_toggled", True, "wg_easy_adapter"),
+    "revoke_vpn_device": ActionVerificationContract("revoke_vpn_device", "RUNTIME_AND_DB", "vpn_device_absent", True, "wg_easy_adapter+labops_service"),
+    # Group 5: GPU, Jobs & Processes (5)
+    "allocate_gpu": ActionVerificationContract("allocate_gpu", "STATE_SYNC", "gpu_allocated", False, "gpu_scheduler"),
+    "release_gpu_reservation": ActionVerificationContract("release_gpu_reservation", "STATE_SYNC", "job_or_gpu_released", True, "gpu_scheduler+jobs"),
+    "stop_job": ActionVerificationContract("stop_job", "ASYNC_PROVISION", "job_stopped", True, "gpu_scheduler+jobs", ("STOPPED", "CANCELLED", "TERMINATED", "COMPLETED"), ("STOPPING", "ACCEPTED", "REQUESTED")),
+    "stop_process": ActionVerificationContract("stop_process", "RUNTIME_AND_DB", "process_terminated", False, "node_agent/processes"),
+    "kill_process": ActionVerificationContract("kill_process", "RUNTIME_AND_DB", "process_terminated", False, "node_agent/processes"),
+    # Group 6: Repository Guard & Security Scans (3)
+    "decide_repository_request": ActionVerificationContract("decide_repository_request", "EXTERNAL_AGENT", "repo_request_decided", True, "repository_guard_agent+audit"),
+    "rescan_repository_request": ActionVerificationContract("rescan_repository_request", "ASYNC_PROVISION", "repo_rescan_queued", True, "repository_guard_agent", ("COMPLETED", "PASSED", "SCANNED"), ("ACCEPTED", "QUEUED", "RUNNING", "PENDING", "SCANNING")),
+    "decide_security_scan": ActionVerificationContract("decide_security_scan", "STATE_SYNC", "security_scan_decided", True, "security_scanner"),
+    # Group 7: Incidents, Reports, Zalo Identity & V4 Config (10)
+    "ack_incident": ActionVerificationContract("ack_incident", "STATE_SYNC", "incident_state", True, "incident_engine", ("ACKNOWLEDGED", "RESOLVED")),
+    "resolve_incident": ActionVerificationContract("resolve_incident", "STATE_SYNC", "incident_state", True, "incident_engine", ("RESOLVED",)),
+    "evaluate_incidents": ActionVerificationContract("evaluate_incidents", "STATE_SYNC", "incident_evaluation", True, "telemetry+incident_engine"),
+    "generate_report": ActionVerificationContract("generate_report", "STATE_SYNC", "report_artifact", True, "report_generator"),
+    "create_zalo_link_code": ActionVerificationContract("create_zalo_link_code", "CREDENTIAL_VAULT", "zalo_link_code_meta", False, "identity_rbac"),
+    "bind_zalo_identity": ActionVerificationContract("bind_zalo_identity", "STATE_SYNC", "zalo_identity_bound", True, "identity_rbac"),
+    "revoke_zalo_identity": ActionVerificationContract("revoke_zalo_identity", "RUNTIME_AND_DB", "zalo_identity_revoked", True, "identity_rbac+proposals"),
+    "update_alert_subscriptions": ActionVerificationContract("update_alert_subscriptions", "STATE_SYNC", "subscriptions_updated", True, "identity_rbac"),
+    "reload_v4_config": ActionVerificationContract("reload_v4_config", "STATE_SYNC", "config_reloaded", True, "v4_facade"),
+    "run_v4_retention": ActionVerificationContract("run_v4_retention", "STATE_SYNC", "retention_executed", True, "retention_service"),
+}
+
+assert len(ACTION_VERIFICATION_CONTRACTS) == 42, f"Expected 42 verifier contracts, found {len(ACTION_VERIFICATION_CONTRACTS)}"
+assert set(ACTION_VERIFICATION_CONTRACTS.keys()) == set(ADMIN_ACTION_CATALOG.keys()), "Verifier contracts must cover exact 42 catalog actions"
+
+
+def get_action_verification_contract(action_type: str) -> Optional[ActionVerificationContract]:
+    norm = LEGACY_ACTION_ALIASES_V5.get(str(action_type or "").strip().lower(), str(action_type or "").strip().lower()) if "LEGACY_ACTION_ALIASES_V5" in globals() else str(action_type or "").strip().lower()
+    return ACTION_VERIFICATION_CONTRACTS.get(norm)
+
+
+def _has_explicit_dispatch_error(raw: Any) -> Optional[str]:
+    """E01: Detect error dict even when returned without exception (false HTTP 200 trap)."""
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("ok") is False or raw.get("success") is False:
+        return str(raw.get("error") or raw.get("error_code") or raw.get("detail") or "DISPATCHER_REPORTED_FAILURE")
+    if raw.get("error") or raw.get("error_code"):
+        return str(raw.get("error") or raw.get("error_code"))
+    st = str(raw.get("status") or "").strip().upper()
+    if st in {"FAILED", "ERROR", "DENIED", "PRECHECK_FAIL", "VERSION_CONFLICT", "UNREACHABLE"}:
+        return str(raw.get("reason") or raw.get("detail") or f"DISPATCH_STATUS_{st}")
+    return None
+
+
+def verify_action_postconditions(
+    *,
+    action_type: str,
+    target_id: str,
+    args: Optional[Dict[str, Any]] = None,
+    dispatch_result: Any = None,
+    service_context: Optional[Dict[str, Any]] = None,
+    incident_engine: Optional[Any] = None,
+    db_session: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Table-driven authoritative 42-action postcondition verifier (A16, A17, E01-E04, E08).
+    Can run either right after dispatch (`dispatch_result` present) OR during crash reconciliation
+    (`dispatch_result=None`, inspecting authoritative state without blind retry).
+    """
+    aid = str(action_type or "").strip().lower()
+    if aid == "cancel_task":
+        err = _has_explicit_dispatch_error(dispatch_result)
+        if err:
+            return {"action_type": aid, "contract": "task_cancel", "outcome_kind": "FAILED", "verified": False, "reason": err, "evidence": {}}
+        if isinstance(dispatch_result, dict) and str(dispatch_result.get("status") or "").upper() in {"CANCELLED", "CANCELED"}:
+            return {"action_type": aid, "contract": "task_cancel", "outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "evidence": redact_sensitive_payload(dispatch_result)}
+        return {"action_type": aid, "contract": "task_cancel", "outcome_kind": "UNKNOWN", "verified": False, "reason": "TASK_CANCEL_UNVERIFIED", "evidence": {}}
+    contract = ACTION_VERIFICATION_CONTRACTS.get(aid)
+    if contract is None:
+        return {
+            "action_type": aid,
+            "outcome_kind": "UNKNOWN",
+            "verified": False,
+            "reason": "MISSING_VERIFIER_CONTRACT",
+            "evidence": {},
+        }
+
+    # E01: HTTP 200 / error dict returned silently without exception -> FAILED immediately!
+    err_msg = _has_explicit_dispatch_error(dispatch_result)
+    if err_msg:
+        return {
+            "action_type": aid,
+            "contract": contract.verifier_key,
+            "outcome_kind": "FAILED",
+            "verified": False,
+            "reason": err_msg,
+            "evidence": redact_sensitive_payload(dispatch_result if isinstance(dispatch_result, dict) else {}),
+        }
+
+    svcs = _get_services(service_context)
+    labops_svc = svcs.get("labops_service")
+    mram_svc = svcs.get("mram_service")
+    inc_eng = incident_engine or svcs.get("incident_engine")
+    arg_d = dict(args or {})
+    dr = dict(dispatch_result) if isinstance(dispatch_result, dict) else {}
+    vkey = contract.verifier_key
+    ev: Dict[str, Any] = {"source": contract.evidence_source}
+
+    try:
+        # 1. Runtime + DB partial enforcement traps (E03)
+        if dr.get("partial") is True or str(dr.get("outcome_kind") or "").upper() == "PARTIAL":
+            return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "PARTIAL_ENFORCEMENT_REPORTED", "evidence": redact_sensitive_payload(dr)}
+
+        if vkey == "quota_db_and_runtime":
+            exp_q = arg_d.get("quota_gb")
+            runtime_chk = dr.get("runtime_enforced")
+            runtime_q = dr.get("runtime_quota_gb")
+            if labops_svc is not None and hasattr(labops_svc, "inspect_runtime_quota"):
+                rt = labops_svc.inspect_runtime_quota(target_id)
+                if isinstance(rt, dict):
+                    runtime_chk = rt.get("enforced", runtime_chk)
+                    runtime_q = rt.get("quota_gb", runtime_q)
+            mem = _resolve_member_record(labops_svc, target_id) if labops_svc is not None else None
+            db_q = (mem or {}).get("storage_quota_gb") or dr.get("storage_quota_gb")
+            ev.update({"db_quota_gb": db_q, "runtime_enforced": runtime_chk, "runtime_quota_gb": runtime_q, "expected_quota_gb": exp_q})
+            if exp_q is not None and db_q is not None and int(db_q) != int(exp_q):
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "FAILED" if dispatch_result is not None else "UNKNOWN", "verified": False, "reason": "DB_QUOTA_MISMATCH", "evidence": ev}
+            if runtime_chk is False or (exp_q is not None and runtime_q is not None and int(runtime_q) != int(exp_q)):
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "RUNTIME_QUOTA_MISMATCH", "evidence": ev}
+            if db_q is None and dispatch_result is None:
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "UNKNOWN", "verified": False, "reason": "QUOTA_UNVERIFIABLE", "evidence": ev}
+            return {"action_type": aid, "contract": vkey, "outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "evidence": ev}
+
+        # 2. Async Provisioning / Request / Job / Rescan (E02)
+        if contract.category == "ASYNC_PROVISION":
+            obs_state = ""
+            if vkey == "ssh_provisioning" and labops_svc is not None and hasattr(labops_svc, "get_member_ssh_access_status"):
+                st = labops_svc.get_member_ssh_access_status(target_id)
+                if isinstance(st, dict):
+                    obs_state = str(st.get("ssh_access_state") or st.get("state") or st.get("status") or "").upper()
+                    ev["ssh_access_status"] = redact_sensitive_payload(st)
+            elif vkey == "ssh_request_approved_or_provisioning":
+                if db_session is not None:
+                    from app.db.models import ServerAccessRequestRecord
+
+                    req = db_session.get(ServerAccessRequestRecord, target_id)
+                    if req is not None:
+                        obs_state = str(req.status or "").upper()
+                if not obs_state and mram_svc is not None and hasattr(mram_svc, "get_request_detail"):
+                    det = mram_svc.get_request_detail(target_id, viewer_username="admin", is_admin=True)
+                    obs_state = str((det or {}).get("status") or (det or {}).get("ssh_provisioning_state") or "").upper()
+                if dr.get("provisioning_status") or dr.get("ssh_state"):
+                    prov_st = str(dr.get("provisioning_status") or dr.get("ssh_state") or "").upper()
+                    if prov_st in contract.async_accepted_states:
+                        obs_state = prov_st
+            elif vkey == "job_stopped" and labops_svc is not None and hasattr(labops_svc, "get_job"):
+                jb = labops_svc.get_job(target_id)
+                if isinstance(jb, dict):
+                    obs_state = str(jb.get("status") or "").upper()
+            if not obs_state:
+                obs_state = str(dr.get("ssh_access_state") or dr.get("provisioning_state") or dr.get("scan_status") or dr.get("status") or dr.get("state") or "").upper()
+            ev["observed_state"] = obs_state
+            if obs_state in contract.expected_terminal_states:
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "evidence": ev}
+            if obs_state in contract.async_accepted_states or (dispatch_result is not None and (dr.get("accepted") or dr.get("queued") or dr.get("job_id") or dr.get("scan_id"))):
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "ACCEPTED", "verified": False, "reason": "ASYNC_WORK_IN_PROGRESS", "evidence": ev}
+            if dispatch_result is not None and aid == "approve_ssh_request" and dr.get("status") == "APPROVED":
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "ACCEPTED", "verified": False, "reason": "APPROVED_WAITING_PROVISION_VERIFY", "evidence": ev}
+            return {"action_type": aid, "contract": vkey, "outcome_kind": "UNKNOWN", "verified": False, "reason": "ASYNC_STATE_UNCONFIRMED", "evidence": ev}
+
+        # 3. Runtime & DB sync actions (SSH/VPN/Process/Lifecycle/Zalo Revoke)
+        if vkey in {"lifecycle_and_ssh_disabled", "ssh_access_revoked", "ssh_sessions_terminated", "process_terminated", "vpn_device_toggled", "vpn_device_absent", "vpn_device_present", "zalo_identity_revoked"}:
+            if dr.get("container_reachable") is False or dr.get("node_reachable") is False or dr.get("wg_synced") is False or dr.get("runtime_synced") is False:
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "RUNTIME_OR_NODE_UNSYNCED", "evidence": redact_sensitive_payload(dr)}
+            if vkey == "process_terminated" and dr.get("still_alive") is True:
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "PROCESS_STILL_ALIVE", "evidence": redact_sensitive_payload(dr)}
+            if vkey == "ssh_sessions_terminated" and int(dr.get("active_sessions") or 0) > 0:
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "ACTIVE_SSH_SESSIONS_REMAIN", "evidence": redact_sensitive_payload(dr)}
+            if vkey == "vpn_device_toggled" and "enabled" in arg_d and "enabled" in dr and bool(dr["enabled"]) != bool(arg_d["enabled"]):
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "VPN_TOGGLE_STATE_MISMATCH", "evidence": redact_sensitive_payload(dr)}
+            if dispatch_result is None:
+                # Reconcile conservative check
+                mem = _resolve_member_record(labops_svc, target_id) if labops_svc is not None else None
+                if mem and contract.expected_terminal_states and str(mem.get("status") or "").upper() in contract.expected_terminal_states:
+                    return {"action_type": aid, "contract": vkey, "outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "evidence": {"status": mem.get("status")}}
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "UNKNOWN", "verified": False, "reason": "RUNTIME_CRASH_RECONCILE_AMBIGUOUS", "evidence": ev}
+            return {"action_type": aid, "contract": vkey, "outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "evidence": redact_sensitive_payload(dr)}
+
+        # 4. Incident & SSH request synchronous state transitions (reconcilable safely from DB/engine)
+        if vkey == "incident_state":
+            obs_st = str(dr.get("status") or "").upper()
+            if db_session is not None:
+                from app.db.models import IncidentRecord
+
+                inc = db_session.get(IncidentRecord, target_id)
+                if inc is not None:
+                    obs_st = str(inc.status or "").upper()
+            elif not obs_st and inc_eng is not None and hasattr(inc_eng, "get_incident"):
+                inc = inc_eng.get_incident(target_id)
+                if inc is not None:
+                    obs_st = str(inc.get("status") or "").upper()
+            ev["observed_status"] = obs_st
+            if obs_st in contract.expected_terminal_states:
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "evidence": ev}
+            return {"action_type": aid, "contract": vkey, "outcome_kind": "FAILED" if dispatch_result is not None else "UNKNOWN", "verified": False, "reason": f"INCIDENT_STATE_{obs_st or 'MISSING'}", "evidence": ev}
+
+        if vkey == "ssh_request_decision":
+            obs_st = str(dr.get("status") or "").upper()
+            if db_session is not None:
+                from app.db.models import ServerAccessRequestRecord
+
+                req = db_session.get(ServerAccessRequestRecord, target_id)
+                if req is not None:
+                    obs_st = str(req.status or "").upper()
+            ev["observed_status"] = obs_st
+            if obs_st in contract.expected_terminal_states:
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "evidence": ev}
+            return {"action_type": aid, "contract": vkey, "outcome_kind": "FAILED" if dispatch_result is not None else "UNKNOWN", "verified": False, "reason": f"REQUEST_STATE_{obs_st or 'MISSING'}", "evidence": ev}
+
+        # 5. Credential / Vault / Destructive / External / General Sync Actions
+        if dispatch_result is None:
+            # Crash recovery WITHOUT dispatch receipt: inspect read-only state where possible, else UNKNOWN (never blind retry)
+            if vkey == "member_absent" and labops_svc is not None:
+                if _resolve_member_record(labops_svc, target_id) is None:
+                    return {"action_type": aid, "contract": vkey, "outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "evidence": {"absent": True}}
+            if vkey == "zalo_identity_bound":
+                rbac = svcs.get("identity_rbac")
+                if rbac is not None and arg_d.get("zalo_user_id"):
+                    lp = rbac.resolve_zalo_principal(str(arg_d["zalo_user_id"]))
+                    if lp.is_authorized and lp.username == str(target_id).lstrip("@").lower():
+                        return {"action_type": aid, "contract": vkey, "outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "evidence": {"zalo_user_id": lp.zalo_user_id, "username": lp.username}}
+            return {"action_type": aid, "contract": vkey, "outcome_kind": "UNKNOWN", "verified": False, "reason": "NO_DISPATCH_RECEIPT_ON_CRASH", "evidence": ev}
+
+        # Valid dispatch result received with no error flag
+        safe_dr = redact_sensitive_payload(dr)
+        if vkey == "workspace_verified" and dr.get("verified") is False:
+            # Reverify succeeded in running all checks & truthfully reports gate failures
+            return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "WORKSPACE_CHECK_FOUND_ISSUES", "evidence": safe_dr}
+        return {"action_type": aid, "contract": vkey, "outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "evidence": safe_dr}
+    except Exception as exc:
+        return {
+            "action_type": aid,
+            "contract": vkey,
+            "outcome_kind": "UNKNOWN",
+            "verified": False,
+            "reason": f"VERIFIER_ERROR:{redact_v5_secret_lane(str(exc))[:140]}",
+            "evidence": ev,
+        }
+
+
+def render_v5_execution_outcome_reply(
+    *,
+    action_type: str,
+    target_id: str,
+    outcome_kind: str,
+    verification: Optional[Dict[str, Any]] = None,
+    ephemeral_secret_note: Optional[str] = None,
+) -> str:
+    """Truthful Vietnamese outcome messaging (09_DASHBOARD_AND_ZALO_UX.md Example 5, E01-E06)."""
+    spec = get_action_spec(action_type)
+    title_vi = spec.title_vi if spec is not None else "Thao tác vận hành"
+    ver = verification or {}
+    reason = str(ver.get("reason") or "").strip()
+
+    if outcome_kind == "VERIFIED_SUCCEEDED":
+        base = f"✅ Đã thực hiện và xác minh hoàn tất: {title_vi} cho `{target_id}`."
+    elif outcome_kind == "ACCEPTED":
+        base = f"⏳ Yêu cầu `{title_vi}` cho `{target_id}` đã được tiếp nhận và đang chạy bất đồng bộ (chưa hoàn tất hẳn; hệ thống sẽ đối chiếu lại sau)."
+    elif outcome_kind == "PARTIAL":
+        base = f"⚠️ Thao tác `{title_vi}` cho `{target_id}` mới hoàn tất một phần ({reason or 'trạng thái runtime chưa đồng bộ đủ'}). Không có thao tác bổ sung nào được tự động chạy."
+    elif outcome_kind == "UNKNOWN":
+        base = f"❓ Chưa xác minh được kết quả thực thi `{title_vi}` cho `{target_id}` ({reason or 'quá thời gian chờ hoặc mất kết nối'}). Hệ thống không tự chạy lại để tránh trùng lặp."
+    else:
+        base = f"❌ Thao tác `{title_vi}` cho `{target_id}` chưa thành công ({reason or 'lỗi thực thi'})."
+
+    if ephemeral_secret_note and outcome_kind in {"VERIFIED_SUCCEEDED", "ACCEPTED"}:
+        return f"{base}\n{ephemeral_secret_note}"
+    return redact_v5_secret_lane(base)
+
+

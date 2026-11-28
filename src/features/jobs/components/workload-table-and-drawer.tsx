@@ -54,7 +54,8 @@ import {
   formatMemoryMethodLabel,
   formatStateBadgeLabel,
   formatVramAttributionLabel,
-  formatWorkloadKindLabel
+  formatWorkloadKindLabel,
+  formatWorkloadMemberLabel
 } from '@/features/jobs/api/service';
 import { workloadMutations, workloadQueries } from '@/features/jobs/api/queries';
 import type { ComputeJob, ServerId } from '@/types/labops';
@@ -70,11 +71,12 @@ function stateBadgeVariant(
 
 function toLegacyComputeJobShim(w: SnapshotWorkloadItem): ComputeJob {
   const srv: ServerId = w.node_id === 'track' ? 'track' : 'workstation';
+  const cleanUser = formatWorkloadMemberLabel(w.username);
   return {
     id: w.id,
     ref: w.ref ?? `${srv}:${w.host_pid}`,
-    username: w.username || w.member_id || 'unknown',
-    fullName: w.username || w.member_id || 'unknown',
+    username: cleanUser ?? 'Chưa ánh xạ',
+    fullName: cleanUser ?? 'Chưa ánh xạ',
     serverId: srv,
     workspace: w.workspace || '',
     pid: w.host_pid,
@@ -163,7 +165,7 @@ export function WorkloadOverviewPreviewTable({
                       </Badge>
                     </div>
                   </TableCell>
-                  <TableCell>{w.username ?? w.member_id ?? 'Chưa ánh xạ'}</TableCell>
+                  <TableCell>{formatWorkloadMemberLabel(w.username) ?? 'Chưa ánh xạ'}</TableCell>
                   <TableCell className='font-mono text-muted-foreground'>
                     {w.node_id} • {w.host_pid}
                   </TableCell>
@@ -553,7 +555,9 @@ export function WorkloadDetailDrawer({
                   <span className='min-w-0 break-words'>{detail?.node_name ?? w.node_id}</span>
                   <span className='text-muted-foreground'>Thành viên:</span>
                   <span className='min-w-0 break-words'>
-                    {detail?.member_full_name ?? w.username ?? w.member_id ?? 'Chưa ánh xạ'}
+                    {detail?.member_full_name ??
+                      formatWorkloadMemberLabel(w.username) ??
+                      'Chưa ánh xạ'}
                   </span>
                   <span className='text-muted-foreground'>Nhóm:</span>
                   <span className='min-w-0 break-words'>
@@ -636,9 +640,8 @@ export function WorkloadDetailDrawer({
               </div>
 
               {isAdmin && !detail?.actions_enabled_by_flag && (
-                <p className='text-muted-foreground'>
-                  Chế độ điều khiển tiến trình V3.1 đang tắt
-                  (LABOPS_WORKLOAD_V31_ACTIONS_ENABLED=false).
+                <p className='text-xs text-muted-foreground'>
+                  Chế độ điều khiển tiến trình đang tắt theo chính sách vận hành.
                 </p>
               )}
             </div>
@@ -724,8 +727,8 @@ export function WorkloadLiveTable({
         return compareNullableSeconds(a.cpu.value_percent, b.cpu.value_percent, 'desc', a.id, b.id);
       }
       if (sortBy === 'member_asc') {
-        const ma = a.username ?? a.member_id ?? '\uffff';
-        const mb = b.username ?? b.member_id ?? '\uffff';
+        const ma = formatWorkloadMemberLabel(a.username) ?? '\uffff';
+        const mb = formatWorkloadMemberLabel(b.username) ?? '\uffff';
         return ma.localeCompare(mb) || a.id.localeCompare(b.id);
       }
       // vram_desc default
@@ -924,7 +927,9 @@ export function WorkloadLiveTable({
                       <TableCell className='font-mono'>
                         {proc.serverId} • {proc.pid}
                       </TableCell>
-                      <TableCell>{proc.username}</TableCell>
+                      <TableCell>
+                        {formatWorkloadMemberLabel(proc.username) ?? 'Chưa ánh xạ'}
+                      </TableCell>
                       <TableCell
                         className='max-w-[300px] truncate'
                         title={proc.cmdline || proc.script}
@@ -993,7 +998,7 @@ export function WorkloadLiveTable({
                         </div>
                       </TableCell>
                       <TableCell>
-                        <div>{w.username ?? w.member_id ?? 'Chưa ánh xạ'}</div>
+                        <div>{formatWorkloadMemberLabel(w.username) ?? 'Chưa ánh xạ'}</div>
                         {w.group_id && <div className='text-muted-foreground'>{w.group_id}</div>}
                       </TableCell>
                       <TableCell className='font-mono'>

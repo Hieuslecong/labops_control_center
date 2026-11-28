@@ -40,7 +40,16 @@ export default function AppSidebar() {
   const pathname = usePathname();
   const router = useRouter();
   const filteredGroups = useFilteredNavGroups();
-  const { user, role, actualRole, isPreviewMode, setPreviewRole, logout } = useAuthSession();
+  const { user, role, actualRole, memberCategory, isPreviewMode, setPreviewRole, logout } =
+    useAuthSession();
+  const roleDisplayLabel =
+    role === 'ADMIN'
+      ? 'Quản trị viên'
+      : memberCategory === 'LECTURER'
+        ? 'Giảng viên'
+        : memberCategory === 'STUDENT'
+          ? 'Sinh viên'
+          : 'Nghiên cứu viên';
 
   return (
     <Sidebar collapsible='icon'>
@@ -111,7 +120,7 @@ export default function AppSidebar() {
                               : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30'
                           }`}
                         >
-                          {role === 'ADMIN' ? 'Quản trị viên' : 'Nghiên cứu viên'}
+                          {roleDisplayLabel}
                         </Badge>
                         {isPreviewMode && (
                           <Badge

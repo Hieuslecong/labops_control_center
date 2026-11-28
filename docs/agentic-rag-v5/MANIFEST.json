@@ -1,0 +1,82 @@
+{
+  "revision": "3.0",
+  "baseline": "1f3228d9de4de6c9ee1de32e4be1158a904bb539",
+  "files": {
+    "01_ARCHITECTURE_REVIEW.md": {
+      "bytes": 13371,
+      "sha256": "cee93f02723a5d99b293f4f598cae02eb8c7e9165af11930c381e7affb5461a5"
+    },
+    "02_V5_SYSTEM_SPECIFICATION.md": {
+      "bytes": 8845,
+      "sha256": "f55815bb068fb3ce14f3d6a63e3c8017af0840bb9a614f745cd222cd3a2c3471"
+    },
+    "03_SYSTEM_INTELLIGENCE.md": {
+      "bytes": 6643,
+      "sha256": "f82efce86c47f82dc4b31fdb698fa8ef3bdf12448a0ec13a3c2ee64f175c4728"
+    },
+    "04_AGENTIC_RAG_ENGINE.md": {
+      "bytes": 8947,
+      "sha256": "8842b6fe93e14f28b6806e7551ea3f0a319432b1a15756c09c69345b068c8938"
+    },
+    "05_GOVERNED_WORKFLOW_ENGINE.md": {
+      "bytes": 14825,
+      "sha256": "e12e29c740046cc115c821040977abb1577b48f962f0b2970ef06175198c5971"
+    },
+    "06_PROACTIVE_SRE_ENGINE.md": {
+      "bytes": 4128,
+      "sha256": "11800a23a71215521a56be37eeeb055bb0446f3e3d6076ff77a4228be18f7e34"
+    },
+    "07_SECURITY_AND_POLICY.md": {
+      "bytes": 7931,
+      "sha256": "49653da4186b9308bc186fd5571b7d9c487f39816bc16b842265c5ff73792e08"
+    },
+    "08_DATABASE_AND_API_CONTRACTS.md": {
+      "bytes": 5995,
+      "sha256": "259adeb11370d7efb343bf23779182c2f928842f652ef42fa895a428801a50ee"
+    },
+    "09_DASHBOARD_AND_ZALO_UX.md": {
+      "bytes": 5558,
+      "sha256": "47b711fbb4990299c410f617985d2d821e673539a5e9c77783f9a2d735b4154c"
+    },
+    "10_V4_TO_V5_MIGRATION.md": {
+      "bytes": 4965,
+      "sha256": "8027a6d2e53f61e9bc777bcc080ff48d8f3fd05a1ba26de80cd027767d0d9d7a"
+    },
+    "11_IMPLEMENTATION_ROADMAP.md": {
+      "bytes": 7291,
+      "sha256": "cd9a7d17ff8751ea28201c2bed683faaba2080d859685c0fc4d638d5611c6701"
+    },
+    "12_TEST_AND_BENCHMARK.md": {
+      "bytes": 11017,
+      "sha256": "eef84ff3099e624ed1ed51b2c2e88b1848f71b0a950709418b9d049029c1e5e0"
+    },
+    "13_PRODUCTION_RELEASE_PLAN.md": {
+      "bytes": 3857,
+      "sha256": "37f6fb49348272ff1a4f8b2710c9995bc7d9a879947a346bf2b581e79f0fd818"
+    },
+    "14_MASTER_EXECUTION_PROMPT.md": {
+      "bytes": 9759,
+      "sha256": "077d0f427dce2d8730e9fe586e92e5e8736c3a5bffcd06fb371fef50014ea655"
+    },
+    "15_REQUIREMENTS_TRACEABILITY.csv": {
+      "bytes": 2010,
+      "sha256": "b1523e455be293f9192ccbc7774f4069599d260d216cf3eac1e6b3cdc1292dbc"
+    },
+    "README.md": {
+      "bytes": 5059,
+      "sha256": "f51a0355cd4637025df5991a95bcb3d1e0a95c2b9200907fe23e05dfff64033c"
+    },
+    "evaluation/README.md": {
+      "bytes": 1868,
+      "sha256": "26bf2187307ba8ab696e6621117c69a2fb86b0ced67495d91662fdfbf852ab6c"
+    },
+    "evaluation/seed_cases.jsonl": {
+      "bytes": 78943,
+      "sha256": "911619bdbed6467c7858dc84026a6c9a2a26c62a8672506e66ae1b7ed7e1fcf9"
+    }
+  },
+  "seed_cases": 102,
+  "requirements": 20,
+  "test_scenario_ids": 67,
+  "status": "DESIGN_ONLY_NOT_RUN"
+}

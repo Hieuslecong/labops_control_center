@@ -120,7 +120,21 @@ export function isAdminRequiredLabOpsPath(method: string, segments: string[]): b
     p.startsWith('ai-assistant/v4/retention/') ||
     p === 'ai-assistant/v4/config/reload' ||
     p.startsWith('ai-assistant/v4/config/') ||
-    (m !== 'GET' && /^ai-assistant\/v4\/approvals\/[^/]+\/confirm$/.test(p))
+    p === 'ai-assistant/v4/approvals' ||
+    (m !== 'GET' && /^ai-assistant\/v4\/approvals\/[^/]+\/confirm$/.test(p)) ||
+    p === 'ai-assistant/v5/status' ||
+    p === 'ai-assistant/v5/metrics' ||
+    p === 'ai-assistant/v5/executions' ||
+    p === 'ai-assistant/v5/audits' ||
+    p === 'ai-assistant/v5/knowledge/health' ||
+    p === 'ai-assistant/v5/knowledge/reindex' ||
+    p === 'ai-assistant/v5/approvals' ||
+    (m !== 'GET' && /^ai-assistant\/v5\/approvals\/[^/]+\/(approve|reject)$/.test(p)) ||
+    p === 'ai-assistant/v5.1/briefing' ||
+    p === 'ai-assistant/v5.1/plans' ||
+    /^ai-assistant\/v5\.1\/plans\/[^/]+$/.test(p) ||
+    (m !== 'GET' && /^ai-assistant\/v5\.1\/plans\/[^/]+\/(approve|cancel)$/.test(p)) ||
+    (m !== 'GET' && /^ai-assistant\/v5\.1\/executions\/[^/]+\/reconcile$/.test(p))
   ) {
     return true;
   }

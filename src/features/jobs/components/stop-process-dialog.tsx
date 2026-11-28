@@ -15,6 +15,7 @@ import { Badge } from '@/components/ui/badge';
 import { Icons } from '@/components/icons';
 import { ComputeJob } from '@/types/labops';
 import { useLabOpsStore } from '@/features/labops/store';
+import { formatWorkloadMemberLabel } from '@/features/jobs/api/service';
 import { toast } from 'sonner';
 
 interface StopProcessDialogProps {
@@ -89,7 +90,9 @@ export function StopProcessDialog({ job, open, onOpenChange, onSuccess }: StopPr
             <div className='flex items-center justify-between'>
               <span className='font-semibold text-muted-foreground'>Thành viên:</span>
               <span className='font-bold text-foreground'>
-                @{job.username} ({job.fullName})
+                {formatWorkloadMemberLabel(job.username)
+                  ? `@${formatWorkloadMemberLabel(job.username)} (${job.fullName})`
+                  : 'Chưa ánh xạ'}
               </span>
             </div>
             <div className='flex items-center justify-between'>

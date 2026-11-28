@@ -242,6 +242,7 @@ class HistoryWorkloadItem(StrictSchema):
     id: str = Field(min_length=1, max_length=256)
     node_id: str = Field(min_length=1, max_length=256)
     member_id: Optional[str] = Field(default=None, min_length=1, max_length=256)
+    username: Optional[str] = Field(default=None, min_length=1, max_length=256)
     group_id: Optional[str] = Field(default=None, min_length=1, max_length=256)
     first_seen_at: Optional[str] = None
     last_seen_at: Optional[str] = None

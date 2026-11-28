@@ -18,7 +18,15 @@ import { Icons } from '@/components/icons';
 
 export function UserNav() {
   const router = useRouter();
-  const { user, role, logout } = useAuthSession();
+  const { user, role, memberCategory, logout } = useAuthSession();
+  const roleBadgeLabel =
+    role === 'ADMIN'
+      ? 'Admin'
+      : memberCategory === 'LECTURER'
+        ? 'Giảng viên'
+        : memberCategory === 'STUDENT'
+          ? 'Sinh viên'
+          : 'Nghiên cứu viên';
 
   return (
     <DropdownMenu>
@@ -40,7 +48,7 @@ export function UserNav() {
               <div className='flex items-center justify-between gap-2'>
                 <p className='text-sm leading-none font-medium truncate'>{user.fullName}</p>
                 <Badge variant='outline' className='text-xs shrink-0'>
-                  {role === 'ADMIN' ? 'Admin' : 'Nghiên cứu viên'}
+                  {roleBadgeLabel}
                 </Badge>
               </div>
               <p className='text-muted-foreground text-xs leading-none truncate'>

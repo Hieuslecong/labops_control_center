@@ -7,8 +7,16 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { useAuthSession } from '@/hooks/use-auth-session';
 
 export default function ProfileViewPage() {
-  const { session, user, role, isLoading, logout } = useAuthSession();
+  const { session, user, role, memberCategory, isLoading, logout } = useAuthSession();
   const isAuthenticated = Boolean(session?.authenticated);
+  const roleLabel =
+    role === 'ADMIN'
+      ? 'Quản trị viên (ADMIN)'
+      : memberCategory === 'LECTURER'
+        ? 'Giảng viên (LECTURER)'
+        : memberCategory === 'STUDENT'
+          ? 'Sinh viên (STUDENT)'
+          : 'Nghiên cứu viên (RESEARCHER)';
 
   return (
     <div className='flex w-full max-w-4xl flex-col gap-6 p-6'>
@@ -27,7 +35,7 @@ export default function ProfileViewPage() {
               </CardTitle>
               <CardDescription className='font-mono text-xs'>
                 {user.username ? `@${user.username}` : 'Chưa có tên tài khoản'} • Vai trò:{' '}
-                {role === 'ADMIN' ? 'Quản trị viên (ADMIN)' : 'Nghiên cứu viên (RESEARCHER)'}
+                {roleLabel}
               </CardDescription>
             </div>
             <Badge
@@ -56,7 +64,9 @@ export default function ProfileViewPage() {
               <>
                 <Button
                   nativeButton={false}
-                  render={<Link href='/dashboard/users' aria-label='Quản lý quyền truy cập' />}
+                  render={
+                    <Link href='/dashboard/users' aria-label='Quản lý thành viên và truy cập' />
+                  }
                 >
                   Quản lý thành viên &amp; truy cập
                 </Button>

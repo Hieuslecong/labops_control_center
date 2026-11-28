@@ -37,6 +37,7 @@ import {
   formatEntityShortLabel,
   formatIctShort,
   formatIctTime,
+  formatWorkloadMemberLabel,
   stableEntityColor
 } from '@/features/jobs/api/service';
 
@@ -152,8 +153,9 @@ export function WorkloadOverviewPanels({ snapshot }: WorkloadOverviewPanelsProps
       { member: string; entityId: string; workloads: number; gpuCount: number; fill: string }
     >();
     for (const w of snapshot.workloads) {
-      const label = w.username || w.member_id || 'Chưa ánh xạ';
-      const eid = w.member_id || w.username || 'unmapped';
+      const cleanUser = formatWorkloadMemberLabel(w.username);
+      const label = cleanUser ?? 'Chưa ánh xạ';
+      const eid = w.member_id || cleanUser || 'unmapped';
       const prev = counts.get(eid) ?? {
         member: label,
         entityId: eid,
@@ -262,14 +264,14 @@ export function WorkloadOverviewPanels({ snapshot }: WorkloadOverviewPanelsProps
                   Không có GPU nào trong phạm vi lọc.
                 </div>
               ) : (
-                snapshot.gpus.map((g: SnapshotGpuItem) => {
+                snapshot.gpus.map((g: SnapshotGpuItem, idx: number) => {
                   const pct =
                     g.vram_used_bytes !== null && g.vram_capacity_bytes
                       ? Math.min(100, Math.round((g.vram_used_bytes / g.vram_capacity_bytes) * 100))
                       : 0;
                   return (
                     <div
-                      key={g.gpu_uuid}
+                      key={`${g.node_id}:${g.gpu_uuid}:${idx}`}
                       className='space-y-1 rounded border/60 bg-muted/20 p-2 text-xs'
                     >
                       <div className='flex items-center justify-between gap-2'>
@@ -465,7 +467,7 @@ function AnalyticsSeriesCard({ group }: { group: PivotedSeriesGroup }) {
                   stableEntityColor(sr.entity_id);
                 return (
                   <Line
-                    key={sr.entity_id}
+                    key={`${sr.metric}:${sr.entity_id}:${idx}`}
                     type='monotone'
                     dataKey={sr.entity_id}
                     name={shortLabel}
@@ -554,9 +556,10 @@ export function WorkloadAnalyticsPanels({
       }
     >();
     for (const w of snapshot.workloads) {
-      const key = w.member_id || w.username || 'unmapped';
+      const cleanUser = formatWorkloadMemberLabel(w.username);
+      const key = w.member_id || cleanUser || 'unmapped';
       const cur = map.get(key) ?? {
-        member: w.username || w.member_id || 'Chưa ánh xạ',
+        member: cleanUser ?? 'Chưa ánh xạ',
         groupId: w.group_id,
         count: 0,
         gpuCount: 0,
@@ -714,8 +717,8 @@ export function WorkloadAnalyticsPanels({
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {snapshot.gpus.map((g) => (
-                  <TableRow key={g.gpu_uuid} className='text-xs'>
+                {snapshot.gpus.map((g, idx) => (
+                  <TableRow key={`${g.node_id}:${g.gpu_uuid}:${idx}`} className='text-xs'>
                     <TableCell className='font-mono'>
                       {g.node_id} / {g.gpu_uuid}
                     </TableCell>
@@ -1040,7 +1043,7 @@ export function WorkloadHistoryAndEventsPanels({
                             {item.node_id}
                           </TableCell>
                           <TableCell className='px-2 py-1.5 whitespace-nowrap'>
-                            {item.member_id ?? '—'}
+                            {formatWorkloadMemberLabel(item.username) ?? '—'}
                           </TableCell>
                           <TableCell className='px-2 py-1.5 text-muted-foreground whitespace-nowrap'>
                             {formatIctTime(item.first_seen_at)}

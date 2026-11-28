@@ -1,4 +1,4 @@
-import { protectRoute } from '@/lib/auth-guard';
+import { requireAdmin } from '@/lib/auth-guard';
 import NotificationsPage from '@/features/notifications/components/notifications-page';
 
 export const metadata = {
@@ -6,7 +6,7 @@ export const metadata = {
 };
 
 export default async function Page() {
-  await protectRoute();
+  await requireAdmin();
 
   return <NotificationsPage />;
 }

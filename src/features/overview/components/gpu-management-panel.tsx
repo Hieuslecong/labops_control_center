@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Icons } from '@/components/icons';
 import { useLabOpsStore } from '@/features/labops/store';
+import { formatWorkloadMemberLabel } from '@/features/jobs/api/service';
 import { PhysicalGpu } from '@/types/labops';
 import Link from 'next/link';
 
@@ -235,7 +236,9 @@ function GpuCard({ gpu, onAllocate }: { gpu: PhysicalGpu; onAllocate: () => void
                   className='p-1.5 rounded border bg-background/80 text-xs flex items-center justify-between'
                 >
                   <div className='truncate flex-1 mr-1'>
-                    <span className='font-mono font-semibold text-primary'>{proc.username}</span>
+                    <span className='font-mono font-semibold text-primary'>
+                      {formatWorkloadMemberLabel(proc.username) ?? 'Chưa ánh xạ'}
+                    </span>
                     <span className='text-muted-foreground text-xs ml-1 truncate'>
                       (PID: {proc.pid})
                     </span>

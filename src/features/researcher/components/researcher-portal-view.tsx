@@ -6,7 +6,6 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { toast } from 'sonner';
 import { labopsCall } from '@/features/labops/api';
@@ -309,7 +308,9 @@ export function ResearcherPortalView({ initialTab = 'overview' }: ResearcherPort
                   </div>
                 ) : (
                   <div className='text-xs text-muted-foreground'>
-                    Nhập tên giảng viên hướng dẫn, tên đề tài và lý do sử dụng máy chủ.
+                    {authMe?.member_category === 'LECTURER'
+                      ? 'Điền tên đề tài nghiên cứu, nhu cầu tài nguyên và lý do sử dụng máy chủ.'
+                      : 'Nhập tên giảng viên hướng dẫn, tên đề tài và lý do sử dụng máy chủ.'}
                   </div>
                 )}
               </div>

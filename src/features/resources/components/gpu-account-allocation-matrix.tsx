@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Icons } from '@/components/icons';
 import { useLabOpsStore } from '@/features/labops/store';
+import { formatWorkloadMemberAtLabel } from '@/features/jobs/api/service';
 import { GpuAccountAllocation, GpuDeviceAllocationGroup, ServerId } from '@/types/labops';
 
 interface GpuAccountAllocationMatrixProps {
@@ -271,7 +272,7 @@ export function GpuAccountAllocationMatrix({
                           acc.status
                         )}`}
                       >
-                        @{acc.username}
+                        {formatWorkloadMemberAtLabel(acc.username)}
                         {acc.vramUsedGb > 0 && (
                           <span className='text-xs opacity-85'>({acc.vramUsedGb}G)</span>
                         )}
@@ -340,7 +341,7 @@ export function GpuAccountAllocationMatrix({
                         <td className='py-2.5 px-3'>
                           <div className='font-bold text-foreground'>{alloc.fullName}</div>
                           <div className='text-xs text-muted-foreground font-mono flex items-center gap-1.5'>
-                            <span>@{alloc.username}</span>
+                            <span>{formatWorkloadMemberAtLabel(alloc.username)}</span>
                             <span className='size-1 rounded-full bg-border' />
                             <span className='text-xs uppercase font-semibold text-primary'>
                               {alloc.role}

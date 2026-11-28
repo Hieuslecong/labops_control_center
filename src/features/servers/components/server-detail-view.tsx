@@ -9,6 +9,10 @@ import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Icons } from '@/components/icons';
 import { useLabOpsStore } from '@/features/labops/store';
+import {
+  formatWorkloadMemberAtLabel,
+  formatWorkloadMemberLabel
+} from '@/features/jobs/api/service';
 import { CircularGauge } from '@/features/overview/components/circular-gauge';
 import { GpuAccountAllocationMatrix } from '@/features/resources/components/gpu-account-allocation-matrix';
 import { ServerId } from '@/types/labops';
@@ -64,8 +68,9 @@ export function ServerDetailView() {
   const serverUserCounts = React.useMemo(() => {
     const map: Record<string, number> = {};
     serverJobs.forEach((j) => {
-      if (j.username) {
-        map[j.username] = (map[j.username] || 0) + 1;
+      const clean = formatWorkloadMemberLabel(j.username);
+      if (clean) {
+        map[clean] = (map[clean] || 0) + 1;
       }
     });
     return Object.entries(map).toSorted((a, b) => b[1] - a[1]);
@@ -93,7 +98,9 @@ export function ServerDetailView() {
       }
       if (jobResourceFilter === 'gpu' && !j.isGpu && j.vramUsedMb <= 0) return false;
       if (jobResourceFilter === 'cpu' && (j.isGpu || j.vramUsedMb > 0)) return false;
-      if (jobUserFilter !== 'all' && j.username !== jobUserFilter) return false;
+      if (jobUserFilter !== 'all' && formatWorkloadMemberLabel(j.username) !== jobUserFilter) {
+        return false;
+      }
       return true;
     });
   }, [serverJobs, jobSearchTerm, jobResourceFilter, jobUserFilter]);
@@ -453,7 +460,7 @@ export function ServerDetailView() {
                             >
                               <div className='truncate min-w-0 flex-1'>
                                 <span className='font-bold text-foreground font-mono'>
-                                  @{proc.username}
+                                  {formatWorkloadMemberAtLabel(proc.username)}
                                 </span>
                                 <span className='text-muted-foreground text-xs ml-1 font-mono'>
                                   (PID: {proc.pid})
@@ -840,8 +847,14 @@ export function ServerDetailView() {
                         >
                           {j.gpuId || 'CPU Only'}
                         </Badge>
-                        <span className='text-muted-foreground font-semibold'>@{j.username}</span>
-                        <span className='text-xs text-muted-foreground'>({j.fullName})</span>
+                        <span className='text-muted-foreground font-semibold'>
+                          {formatWorkloadMemberAtLabel(j.username)}
+                        </span>
+                        {j.fullName &&
+                          j.fullName !== 'Chưa ánh xạ' &&
+                          formatWorkloadMemberLabel(j.username) && (
+                            <span className='text-xs text-muted-foreground'>({j.fullName})</span>
+                          )}
                       </div>
                       <div
                         className='font-mono text-muted-foreground text-xs mt-1 truncate max-w-xl'

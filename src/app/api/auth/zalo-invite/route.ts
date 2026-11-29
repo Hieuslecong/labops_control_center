@@ -1,5 +1,6 @@
 import { cookies } from 'next/headers';
 import { NextRequest, NextResponse } from 'next/server';
+import { shouldUseSecureCookie } from '@/app/api/labops/_lib';
 import { MAX_SESSION_TTL_SECONDS } from '@/lib/session-token';
 
 function buildExternalUrl(request: NextRequest, pathWithQuery: string): URL {
@@ -91,10 +92,18 @@ export async function GET(request: NextRequest) {
 
     const accessToken = String(data.access_token);
     const maxAge = Math.max(60, Math.min(Number(data.expires_in || 3600), MAX_SESSION_TTL_SECONDS));
+    const secureCookie = shouldUseSecureCookie(request);
     const cookieStore = await cookies();
     cookieStore.set('labops_session', accessToken, {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
+      secure: secureCookie,
+      sameSite: 'lax',
+      path: '/',
+      maxAge
+    });
+    cookieStore.set('labops_zalo_invite', JSON.stringify({ requestId, token: invite }), {
+      httpOnly: true,
+      secure: secureCookie,
       sameSite: 'lax',
       path: '/',
       maxAge
@@ -103,7 +112,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(
       buildExternalUrl(
         request,
-        `/dashboard/ssh-requests/${encodeURIComponent(requestId)}/review?invite=${encodeURIComponent(invite)}&verified=1`
+        `/dashboard/ssh-requests/${encodeURIComponent(requestId)}/review?verified=1`
       ),
       { status: 303 }
     );

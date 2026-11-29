@@ -13,12 +13,13 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
@@ -28,6 +29,7 @@ if backend_dir not in sys.path:
 import app.core.config  # noqa: F401,E402
 from app.db.models import V4WorkerCursorRecord  # noqa: E402
 from app.services.assistant_v4.inbox_outbox import chunk_zalo_message  # noqa: E402
+from app.services.assistant_v5.response_intelligence import format_zalo_plain_text  # noqa: E402
 from app.services.zalo_assistant.service import zalo_assistant_service  # noqa: E402
 
 PARITY_RELEASE_ANNOUNCEMENT_KEY = "worker:release_notice:zalo_admin_parity_42_v1"
@@ -103,10 +105,271 @@ class ZaloPollingWorker:
             if c.strip() and c.strip() != "*"
         ]
         self._last_telemetry_eval_mono: float = 0.0
+        self.max_concurrent_chats = max(1, min(4, int(os.getenv("ZALO_WORKER_CHAT_CONCURRENCY", "2") or 2)))
+        self.max_inflight_chat_tasks = max(2, int(os.getenv("ZALO_WORKER_MAX_INFLIGHT", "8") or 8))
+        self._chat_concurrency_sem: Optional[asyncio.Semaphore] = None
+        self._chat_locks: Dict[str, asyncio.Lock] = {}
+        self._inflight_chat_tasks: set[asyncio.Task[Any]] = set()
 
-    async def _send_zalo_chunks(self, bot: Any, *, chat_id: str, text: str) -> List[str]:
-        """Split long outbound Zalo messages cleanly (<=1800 chars) so Zalo never drops >2000-char payloads."""
-        chunks = chunk_zalo_message(text, max_chars=1800) or ([str(text)] if str(text or "").strip() else [])
+    def _get_chat_sem(self) -> asyncio.Semaphore:
+        if self._chat_concurrency_sem is None:
+            self._chat_concurrency_sem = asyncio.Semaphore(self.max_concurrent_chats)
+        return self._chat_concurrency_sem
+
+    def _get_chat_lock(self, chat_id: str) -> asyncio.Lock:
+        key = str(chat_id or "default")
+        lk = self._chat_locks.get(key)
+        if lk is None:
+            lk = asyncio.Lock()
+            self._chat_locks[key] = lk
+        return lk
+
+    async def _consume_ingested_message(self, bot: Any, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Consume a durably ingested inbox message under per-chat ordering & bounded concurrency."""
+        v4 = getattr(self.service, "v4", None)
+        chat_id = str(item.get("chat_id") or "")
+        sender_id = str(item.get("sender_id") or chat_id)
+        sender_name = str(item.get("sender_name") or "User")
+        raw_text = str(item.get("text") or "")
+        msg_id = item.get("message_id")
+        inb_ev = item.get("inbound_event_id")
+        inb_ts = item.get("inbound_timestamp")
+        reply_to = item.get("reply_to_message_id")
+        inbox_id = item.get("inbox_id")
+
+        chat_lock = self._get_chat_lock(chat_id)
+        sem = self._get_chat_sem()
+        async with chat_lock:
+            async with sem:
+                claimed: Optional[Dict[str, Any]] = None
+                if v4 is not None and inbox_id:
+                    claimed = await asyncio.to_thread(
+                        v4.inbox.claim_inbox_message,
+                        inbox_id,
+                        worker_id=self.lease_owner_id,
+                        lease_seconds=120,
+                    )
+                    if claimed is None:
+                        return {"skipped": True, "reason": "ALREADY_CLAIMED_OR_PROCESSED", "inbox_id": inbox_id}
+                try:
+                    res = await self.process_incoming_message(
+                        bot,
+                        raw_text=raw_text,
+                        chat_id=chat_id,
+                        sender_id=sender_id,
+                        sender_name=sender_name,
+                        message_id=str(msg_id) if msg_id is not None else None,
+                        inbound_event_id=inb_ev,
+                        inbound_timestamp=inb_ts,
+                        reply_to_message_id=reply_to,
+                    )
+                    if v4 is not None and inbox_id:
+                        err_tag = str(res.get("error") or "")
+                        fin_state = (
+                            "DELIVERY_UNKNOWN"
+                            if err_tag == "DELIVERY_UNKNOWN"
+                            else ("PROCESSED" if res.get("success", True) or res.get("dropped") else "FAILED")
+                        )
+                        await asyncio.to_thread(
+                            v4.inbox.mark_processed,
+                            inbox_id,
+                            state=fin_state,
+                            error=(str(res.get("detail") or err_tag) if fin_state in {"FAILED", "DELIVERY_UNKNOWN"} else None),
+                            expected_fence=claimed["fence"] if claimed else None,
+                        )
+                    return res
+                except Exception as exc:
+                    if v4 is not None and inbox_id:
+                        try:
+                            await asyncio.to_thread(
+                                v4.inbox.mark_processed,
+                                inbox_id,
+                                state="FAILED",
+                                error=str(exc),
+                                expected_fence=claimed["fence"] if claimed else None,
+                            )
+                        except Exception:
+                            pass
+                    logger.error("Lỗi consumer xử lý inbox %s: %s", inbox_id or inb_ev, exc)
+                    return {"success": False, "error": "CONSUMER_ERROR", "detail": str(exc)[:180]}
+
+    def dispatch_chat_item(self, bot: Any, item: Dict[str, Any]) -> bool:
+        """Schedule bounded background chat consumption; returns False on backpressure."""
+        if len(self._inflight_chat_tasks) >= self.max_inflight_chat_tasks:
+            return False
+        task = asyncio.create_task(self._consume_ingested_message(bot, item))
+        self._inflight_chat_tasks.add(task)
+        task.add_done_callback(self._inflight_chat_tasks.discard)
+        return True
+
+    async def ingest_polling_updates(
+        self,
+        update_list: List[Any],
+        *,
+        bot_name: str = "default",
+        current_offset: Optional[int] = None,
+    ) -> Tuple[Optional[int], List[Dict[str, Any]]]:
+        """Durably ingest updates BEFORE advancing cursor offset; stop advancing offset on ingest failure."""
+        v4 = getattr(self.service, "v4", None)
+        next_offset = current_offset
+        dispatched_items: List[Dict[str, Any]] = []
+
+        for update in update_list:
+            if not update:
+                continue
+            update_id = getattr(update, "update_id", None)
+            candidate_offset = (update_id + 1) if update_id is not None else next_offset
+            message = getattr(update, "message", None)
+            if not message:
+                next_offset = candidate_offset
+                continue
+
+            raw_text = getattr(message, "text", "") or ""
+            chat = getattr(message, "chat", None)
+            chat_id = str(getattr(chat, "id", "")) if chat else ""
+            from_user = getattr(message, "from_user", None)
+            sender_id = str(getattr(from_user, "id", chat_id)) if from_user else chat_id
+            sender_name = str(getattr(from_user, "display_name", "User")) if from_user else "User"
+            msg_id_val = getattr(message, "message_id", None)
+            z_meta = self._extract_zalo_message_meta(message)
+            inb_ev = str(msg_id_val if msg_id_val is not None else (update_id if update_id is not None else "")) or None
+
+            v4_inbox_id: Optional[str] = None
+            if v4 is not None and getattr(v4.config, "enabled", False) and chat_id and sender_id:
+                try:
+                    ext_id = str(msg_id_val if msg_id_val is not None else (update_id if update_id is not None else uuid.uuid4().hex[:12]))
+                    inb_res = await asyncio.to_thread(
+                        v4.inbox.ingest_message,
+                        channel="zalo",
+                        bot_id=bot_name or "default",
+                        external_message_id=ext_id,
+                        chat_id=chat_id,
+                        sender_id=sender_id,
+                        text=raw_text,
+                        update_id=int(update_id) if update_id is not None else None,
+                        payload_meta={
+                            "sender_name": sender_name,
+                            "message_id": str(msg_id_val) if msg_id_val is not None else None,
+                            "inbound_event_id": inb_ev,
+                            "reply_to_message_id": z_meta.get("reply_to_message_id"),
+                        },
+                        cursor_name="zalo_polling_offset",
+                        cursor_value=str(candidate_offset) if candidate_offset is not None else None,
+                    )
+                    next_offset = candidate_offset
+                    if inb_res.get("duplicate"):
+                        continue
+                    v4_inbox_id = inb_res.get("inbox_id")
+                except Exception as inb_err:
+                    logger.warning("V4 inbox ingest failed before offset commit (offset preserved at %s): %s", next_offset, inb_err)
+                    break
+            else:
+                next_offset = candidate_offset
+
+            dispatched_items.append(
+                {
+                    "inbox_id": v4_inbox_id,
+                    "raw_text": raw_text,
+                    "text": raw_text,
+                    "chat_id": chat_id,
+                    "sender_id": sender_id,
+                    "sender_name": sender_name,
+                    "message_id": str(msg_id_val) if msg_id_val is not None else None,
+                    "inbound_event_id": inb_ev,
+                    "inbound_timestamp": z_meta.get("inbound_timestamp"),
+                    "reply_to_message_id": z_meta.get("reply_to_message_id"),
+                }
+            )
+        return next_offset, dispatched_items
+
+    async def recover_pending_inbox_items(self, bot: Any, *, limit: int = 10) -> int:
+        """Recover durably ingested RECEIVED messages or expired CLAIMED leases after worker crash."""
+        v4 = getattr(self.service, "v4", None)
+        if v4 is None or not getattr(v4.config, "enabled", False):
+            return 0
+        try:
+            items = await asyncio.to_thread(v4.inbox.list_recoverable_inbox, limit=limit)
+        except Exception:
+            return 0
+        scheduled = 0
+        for row in items:
+            payload = dict(row.get("payload") or {})
+            meta = dict(payload.get("meta") or {})
+            item = {
+                "inbox_id": row["inbox_id"],
+                "raw_text": str(payload.get("text") or ""),
+                "text": str(payload.get("text") or ""),
+                "chat_id": row["chat_id"],
+                "sender_id": row["sender_id"],
+                "sender_name": str(meta.get("sender_name") or "User"),
+                "message_id": meta.get("message_id") or row.get("external_message_id"),
+                "inbound_event_id": meta.get("inbound_event_id") or row.get("external_message_id"),
+                "reply_to_message_id": meta.get("reply_to_message_id"),
+            }
+            if not self.dispatch_chat_item(bot, item):
+                break
+            scheduled += 1
+        return scheduled
+
+    async def run_periodic_monitoring_and_outbox(self, bot: Any) -> None:
+        """Non-blocking periodic telemetry, incident detection, MRAM SLA, and outbox delivery tick."""
+        v4 = getattr(self.service, "v4", None)
+        from app.services.assistant_v4.notification_policy import resolve_notification_owner
+
+        v4_owner = resolve_notification_owner(getattr(v4, "config", None) if v4 is not None else None)
+        v4_handles_notif = v4 is not None and v4_owner == "V4_ACTIVE"
+        await self._check_repo_security_alerts(bot=bot, suppress_direct_send=v4_handles_notif)
+        await self._check_infra_telemetry_and_incidents(
+            bot=bot,
+            suppress_v2_enqueue=v4_handles_notif,
+        )
+        await self._check_mram_sla_and_expiry()
+        await self._flush_notification_outbox(bot=bot)
+        if not v4_handles_notif:
+            await self._check_daily_report_schedule(bot=bot)
+            await self._check_weekly_report_schedule(bot=bot)
+        if v4 is not None and getattr(v4.config, "enabled", False):
+            await self._run_v4_worker_step(v4, bot=bot)
+
+    async def stop_and_drain(self, timeout_s: float = 5.0) -> None:
+        self.is_running = False
+        pending = [t for t in list(self._inflight_chat_tasks) if not t.done()]
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=max(0.1, float(timeout_s)))
+            except asyncio.TimeoutError:
+                for t in pending:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _send_zalo_chunks(
+        self,
+        bot: Any,
+        *,
+        chat_id: str,
+        text: str,
+        detail_level: Optional[str] = None,
+    ) -> List[str]:
+        """Normalize outbound message to Zalo Plain Text and split cleanly (<=1800 chars) before delivery."""
+        raw_text = str(text or "")
+        low_text = raw_text.lower()
+        if detail_level in {"L1_CONCISE", "L2_OPERATIONAL", "L3_TECHNICAL_AUDIT"}:
+            detail_hint = detail_level
+        elif (
+            "thông số kỹ thuật" in low_text
+            or "thông tin kỹ thuật" in low_text
+            or bool(re.search(r"\b(?:GPU-[0-9a-f]{8}-[0-9a-f]{4}-|sshreq-[0-9a-f]{6,})\b", raw_text, re.IGNORECASE))
+        ):
+            detail_hint = "L3_TECHNICAL_AUDIT"
+        else:
+            detail_hint = "L1_CONCISE"
+        plain_text = (
+            format_zalo_plain_text(raw_text, detail_level=detail_hint)  # type: ignore[arg-type]
+            if raw_text.strip()
+            else raw_text
+        )
+        chunks = chunk_zalo_message(plain_text, max_chars=1800) or ([plain_text] if plain_text.strip() else [])
         msg_ids: List[str] = []
         for idx, chunk in enumerate(chunks):
             if idx > 0:
@@ -155,7 +418,59 @@ class ZaloPollingWorker:
         inbound_timestamp: Optional[datetime] = None,
         reply_to_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not raw_text.strip() or not str(chat_id or "").strip():
+        if not str(chat_id or "").strip():
+            return {"dropped": True, "reason": "EMPTY"}
+
+        if not raw_text.strip():
+            if sender_id and self.bot_engine.is_authorized(sender_id) and self.bot_engine.is_chat_allowed(
+                chat_id, sender_id=sender_id
+            ):
+                non_text_idemp = f"zalo-msg-{message_id}" if message_id else None
+                if non_text_idemp:
+                    existing_rec = self.quota_ledger.get_idempotency_record(sender_id, non_text_idemp)
+                    if existing_rec and existing_rec.get("status") in {"SENT", "DELIVERED", "DELIVERY_UNKNOWN"}:
+                        return {
+                            "success": True,
+                            "deduplicated": True,
+                            "non_text_guided": True,
+                            "reason": "NON_TEXT_GUIDED",
+                        }
+                principal = self.identity_rbac.resolve_zalo_principal(
+                    sender_id,
+                    fallback_authorized_users=self.bot_engine.authorized_users,
+                )
+                guide_text = (
+                    "Dạ Sếp, hiện em chỉ đọc được tin nhắn văn bản hoặc lệnh `/...`. "
+                    "Sếp gõ nội dung cần kiểm tra giúp em ạ."
+                    if principal.is_admin
+                    else "Hiện trợ lý chỉ hỗ trợ tin nhắn văn bản hoặc lệnh `/...`. Bạn vui lòng nhập nội dung dạng chữ."
+                )
+                reserved_msg_id: Optional[str] = None
+                try:
+                    if non_text_idemp:
+                        _, reserved_msg_id, _ = self.quota_ledger.reserve_outbox(
+                            sender_id,
+                            guide_text,
+                            idempotency_key=non_text_idemp,
+                            metadata={"command": "NON_TEXT_GUIDE"},
+                        )
+                    sent_ids = await self._send_zalo_chunks(bot, chat_id=chat_id, text=guide_text)
+                    if reserved_msg_id:
+                        self.quota_ledger.confirm_sent(
+                            reserved_msg_id,
+                            provider_message_id=sent_ids[0] if sent_ids else "accepted",
+                        )
+                except Exception as guide_exc:
+                    if reserved_msg_id:
+                        try:
+                            if _is_timeout_error(guide_exc):
+                                self.quota_ledger.mark_delivery_unknown(reserved_msg_id, str(guide_exc))
+                            else:
+                                self.quota_ledger.mark_delivery_failed(reserved_msg_id, str(guide_exc))
+                        except Exception:
+                            pass
+                    logger.warning("Không thể gửi hướng dẫn tin nhắn non-text tới %s: %s", chat_id, guide_exc)
+                return {"success": True, "non_text_guided": True, "reason": "NON_TEXT_GUIDED"}
             return {"dropped": True, "reason": "EMPTY"}
 
         text_stripped = raw_text.strip()
@@ -244,7 +559,12 @@ class ZaloPollingWorker:
             return {**result, "deduplicated": True}
 
         try:
-            provider_msg_ids = await self._send_zalo_chunks(bot, chat_id=chat_id, text=reply_text)
+            provider_msg_ids = await self._send_zalo_chunks(
+                bot,
+                chat_id=chat_id,
+                text=reply_text,
+                detail_level=result.get("detail_level"),
+            )
             if msg_id:
                 self.quota_ledger.confirm_sent(
                     msg_id,
@@ -263,6 +583,8 @@ class ZaloPollingWorker:
                     except Exception as dm_err:
                         logger.warning("Không thể gửi Phiếu Xác Nhận sang DM 1-1 %s: %s", dm_chat, dm_err)
             prop_meta = result.get("proposal")
+            if not isinstance(prop_meta, dict) and isinstance(result.get("plan"), dict) and result["plan"].get("plan_id"):
+                prop_meta = {"action_id": result["plan"]["plan_id"], "routed_to_dm": False}
             v4 = getattr(self.bot_engine, "v4_facade", None)
             if (
                 isinstance(prop_meta, dict)
@@ -285,6 +607,25 @@ class ZaloPollingWorker:
                         delivery_status=deliv_st,
                         increment_revision=bool(result.get("re_presented")),
                     )
+            sent_ids = provider_msg_ids or []
+            if v4 is not None and hasattr(v4, "v51_router") and hasattr(v4.v51_router, "mark_outbound_delivery_sync"):
+                try:
+                    resolved_p = self.identity_rbac.resolve_zalo_principal(
+                        sender_id,
+                        fallback_authorized_users=self.bot_engine.authorized_users,
+                    )
+                    await asyncio.to_thread(
+                        v4.v51_router.mark_outbound_delivery_sync,
+                        principal_id=resolved_p.username or resolved_p.zalo_user_id or sender_id,
+                        sender_id=sender_id,
+                        chat_id=chat_id,
+                        reply_text=reply_text,
+                        message_refs=sent_ids,
+                        expected_response_version=result.get("response_version"),
+                        delivery_failed=(len(sent_ids) == 0),
+                    )
+                except Exception:
+                    pass
             logger.info(
                 "📤 Đã gửi phản hồi (%s) tới chat %s (Dung lượng: %d chars)",
                 result.get("command"),
@@ -293,17 +634,37 @@ class ZaloPollingWorker:
             )
             return result
         except Exception as send_err:
-            if msg_id:
-                if _is_timeout_error(send_err):
+            v4 = getattr(self.bot_engine, "v4_facade", None)
+            if v4 is not None and hasattr(v4, "v51_router") and hasattr(v4.v51_router, "mark_outbound_delivery_sync"):
+                try:
+                    resolved_p = self.identity_rbac.resolve_zalo_principal(
+                        sender_id,
+                        fallback_authorized_users=self.bot_engine.authorized_users,
+                    )
+                    await asyncio.to_thread(
+                        v4.v51_router.mark_outbound_delivery_sync,
+                        principal_id=resolved_p.username or resolved_p.zalo_user_id or sender_id,
+                        sender_id=sender_id,
+                        chat_id=chat_id,
+                        reply_text=reply_text,
+                        message_refs=[],
+                        expected_response_version=result.get("response_version"),
+                        delivery_failed=True,
+                    )
+                except Exception:
+                    pass
+            if _is_timeout_error(send_err):
+                if msg_id:
                     self.quota_ledger.mark_delivery_unknown(msg_id, str(send_err))
-                    logger.warning("Timeout gửi tin Zalo %s (trạng thái DELIVERY_UNKNOWN, không hoàn quota): %s", msg_id, send_err)
-                    return {"success": False, "error": "DELIVERY_UNKNOWN", "refunded": False, "detail": str(send_err)}
+                logger.warning("Timeout gửi tin Zalo %s (trạng thái DELIVERY_UNKNOWN, không hoàn quota): %s", msg_id or "v51", send_err)
+                return {"success": False, "error": "DELIVERY_UNKNOWN", "refunded": False, "detail": str(send_err)}
+            if msg_id:
                 try:
                     self.quota_ledger.mark_delivery_failed(msg_id, str(send_err))
                 except Exception as ref_err:
                     logger.error("Không thể hoàn quota cho %s: %s", msg_id, ref_err)
             logger.error("Lỗi khi gửi tin nhắn Zalo (đã hoàn quota %s): %s", msg_id, send_err)
-            return {"success": False, "error": "DELIVERY_FAILED", "refunded": True, "detail": str(send_err)}
+            return {"success": False, "error": "DELIVERY_FAILED", "refunded": bool(msg_id), "detail": str(send_err)}
 
     def _acquire_lease(self) -> bool:
         """Database lease primary lock (with PID file diagnostics)."""
@@ -511,109 +872,47 @@ class ZaloPollingWorker:
                     break
                 self.bot_engine.reload_persisted_config()
 
+                if len(self._inflight_chat_tasks) >= self.max_inflight_chat_tasks:
+                    # Backpressure: skip polling new updates while in-flight queue saturated; still run monitoring & outbox!
+                    await self.run_periodic_monitoring_and_outbox(bot)
+                    await asyncio.sleep(0.25)
+                    continue
+
                 updates = await bot.get_update(offset=offset, timeout=15, limit=20)
                 consecutive_errors = 0
                 self._write_worker_status(True, bot_name=bot_name)
 
                 update_list = updates if isinstance(updates, list) else ([updates] if updates else [])
-                for update in update_list:
-                    if not update:
-                        continue
-                    update_id = getattr(update, "update_id", None)
-                    if update_id is not None:
-                        offset = update_id + 1
+                if update_list:
+                    offset, items = await self.ingest_polling_updates(
+                        update_list,
+                        bot_name=bot_name or "default",
+                        current_offset=offset,
+                    )
+                    for item in items:
+                        if not self.dispatch_chat_item(bot, item):
+                            logger.warning("Backpressure: giữ item %s trong durable inbox chờ lượt khôi phục.", item.get("inbox_id"))
+                            break
 
-                    message = getattr(update, "message", None)
-                    if not message:
-                        continue
-
-                    self.bot_engine.reload_persisted_config()
-                    raw_text = getattr(message, "text", "") or ""
-                    chat = getattr(message, "chat", None)
-                    chat_id = str(getattr(chat, "id", "")) if chat else ""
-                    from_user = getattr(message, "from_user", None)
-                    sender_id = str(getattr(from_user, "id", chat_id)) if from_user else chat_id
-                    sender_name = str(getattr(from_user, "display_name", "User")) if from_user else "User"
-                    msg_id_val = getattr(message, "message_id", None)
-                    v4_inbox_id: Optional[str] = None
-                    if v4 is not None and getattr(v4.config, "enabled", False) and chat_id and sender_id:
-                        try:
-                            ext_id = str(msg_id_val if msg_id_val is not None else (update_id if update_id is not None else uuid.uuid4().hex[:12]))
-                            inb_res = await asyncio.to_thread(
-                                v4.inbox.ingest_message,
-                                channel="zalo",
-                                bot_id=bot_name or "default",
-                                external_message_id=ext_id,
-                                chat_id=chat_id,
-                                sender_id=sender_id,
-                                text=raw_text,
-                                update_id=int(update_id) if update_id is not None else None,
-                                cursor_name="zalo_polling_offset",
-                                cursor_value=str(offset) if offset is not None else None,
-                            )
-                            if inb_res.get("duplicate"):
-                                continue
-                            v4_inbox_id = inb_res.get("inbox_id")
-                        except Exception as inb_err:
-                            logger.warning("V4 inbox ingest error: %s", inb_err)
-                    try:
-                        z_meta = self._extract_zalo_message_meta(message)
-                        inb_ev = str(msg_id_val if msg_id_val is not None else (update_id if update_id is not None else "")) or None
-                        await self.process_incoming_message(
-                            bot,
-                            raw_text=raw_text,
-                            chat_id=chat_id,
-                            sender_id=sender_id,
-                            sender_name=sender_name,
-                            message_id=str(msg_id_val) if msg_id_val is not None else None,
-                            inbound_event_id=inb_ev,
-                            inbound_timestamp=z_meta.get("inbound_timestamp"),
-                            reply_to_message_id=z_meta.get("reply_to_message_id"),
-                        )
-                        if v4 is not None and v4_inbox_id:
-                            await asyncio.to_thread(v4.inbox.mark_processed, v4_inbox_id, state="PROCESSED")
-                    except Exception as handle_err:
-                        if v4 is not None and v4_inbox_id:
-                            try:
-                                await asyncio.to_thread(
-                                    v4.inbox.mark_processed,
-                                    v4_inbox_id,
-                                    state="FAILED",
-                                    error=str(handle_err),
-                                )
-                            except Exception:
-                                pass
-                        logger.error("Lỗi khi xử lý phản hồi lệnh: %s", handle_err)
-
-                from app.services.assistant_v4.notification_policy import resolve_notification_owner
-
-                v4_owner = resolve_notification_owner(getattr(v4, "config", None) if v4 is not None else None)
-                v4_handles_notif = (v4 is not None and v4_owner == "V4_ACTIVE")
-                await self._check_repo_security_alerts(bot=bot, suppress_direct_send=v4_handles_notif)
-                await self._check_infra_telemetry_and_incidents(
-                    bot=bot,
-                    suppress_v2_enqueue=v4_handles_notif,
-                )
-                await self._check_mram_sla_and_expiry()
-                await self._flush_notification_outbox(bot=bot)
-                if not v4_handles_notif:
-                    await self._check_daily_report_schedule(bot=bot)
-                    await self._check_weekly_report_schedule(bot=bot)
-                if v4 is not None and getattr(v4.config, "enabled", False):
-                    await self._run_v4_worker_step(v4, bot=bot)
-
+                await self.recover_pending_inbox_items(bot, limit=5)
+                await self.run_periodic_monitoring_and_outbox(bot)
                 await asyncio.sleep(0.5)
 
             except asyncio.CancelledError:
-                logger.info("Zalo Polling Worker nhận lệnh dừng.")
+                logger.info("Zalo Polling Worker nhận lệnh dừng (cắt phiên chờ get_update nếu đang hoạt động).")
                 break
             except Exception as e:
                 consecutive_errors += 1
                 backoff = min(30, 2 ** consecutive_errors)
                 logger.warning("Lỗi polling (lần %d), thử lại sau %ds: %s", consecutive_errors, backoff, e)
                 self._write_worker_status(True, bot_name=bot_name, last_error=str(e))
+                try:
+                    await self.recover_pending_inbox_items(bot, limit=5)
+                except Exception:
+                    pass
                 await asyncio.sleep(backoff)
 
+        await self.stop_and_drain(timeout_s=5.0)
         self._write_worker_status(False, bot_name=bot_name)
         self._release_lease()
         logger.info("🛑 Zalo SRE Worker đã dừng an toàn.")
@@ -908,7 +1207,7 @@ class ZaloPollingWorker:
                     summary_msg = f"📑 {rep['title']}\n━━━━━━━━━━━━━━━━━━━━\n{rep['content'][:1200]}"
                     for target_chat in recipients:
                         self.dispatcher.enqueue(
-                            idempotency_key=f"weekly-report:{current_week_str}",
+                            idempotency_key=f"weekly-report:{current_week_str}:{target_chat}",
                             recipient_id=target_chat,
                             event_type="WEEKLY_OPERATIONAL_REPORT",
                             severity="REPORT",

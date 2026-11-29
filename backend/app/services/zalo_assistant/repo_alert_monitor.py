@@ -485,7 +485,11 @@ class RepoSecurityAlertMonitor:
             try:
                 polled_requests = self.fetch_requests_fn() or []
             except Exception as fetch_err:
-                logger.warning("Lỗi đọc requests từ Go Agent: %s", fetch_err)
+                err_txt = str(fetch_err).lower()
+                if isinstance(fetch_err, ConnectionRefusedError) or "connection refused" in err_txt or "errno 111" in err_txt:
+                    logger.debug("Go Agent hiện không chạy hoặc chưa mở cổng khi đọc requests: %s", fetch_err)
+                else:
+                    logger.warning("Lỗi đọc requests từ Go Agent: %s", fetch_err)
                 polled_requests = []
 
         # Merge event-driven queue + polled reconciliation (deduplicated by id, prefer latest)

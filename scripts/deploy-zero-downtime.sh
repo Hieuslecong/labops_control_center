@@ -103,15 +103,35 @@ if [ "$DEPLOY_FE" = true ] && [ "$SKIP_BUILD" = false ]; then
   DIST_DIR=".next-${NEW_FE_SLOT}"
   echo "📦 [1/4] Building Frontend into ${DIST_DIR} while current Web stays 100% online..."
   TSCONFIG_BACKUP="$(mktemp)"
+  NEXTENV_BACKUP=""
+  HAS_NEXTENV=false
   cp "$PROJECT_DIR/tsconfig.json" "$TSCONFIG_BACKUP"
+  if [ -f "$PROJECT_DIR/next-env.d.ts" ]; then
+    HAS_NEXTENV=true
+    NEXTENV_BACKUP="$(mktemp)"
+    cp "$PROJECT_DIR/next-env.d.ts" "$NEXTENV_BACKUP"
+  fi
+  _restore_fe_build_files() {
+    if [ -n "${TSCONFIG_BACKUP:-}" ] && [ -f "$TSCONFIG_BACKUP" ]; then
+      cp "$TSCONFIG_BACKUP" "$PROJECT_DIR/tsconfig.json" || true
+      rm -f "$TSCONFIG_BACKUP" || true
+      TSCONFIG_BACKUP=""
+    fi
+    if [ "${HAS_NEXTENV:-false}" = true ] && [ -n "${NEXTENV_BACKUP:-}" ] && [ -f "$NEXTENV_BACKUP" ]; then
+      cp "$NEXTENV_BACKUP" "$PROJECT_DIR/next-env.d.ts" || true
+      rm -f "$NEXTENV_BACKUP" || true
+      NEXTENV_BACKUP=""
+    fi
+  }
+  trap _restore_fe_build_files EXIT INT TERM
   if ! NEXT_DIST_DIR="$DIST_DIR" bun run build; then
-    cp "$TSCONFIG_BACKUP" "$PROJECT_DIR/tsconfig.json"
-    rm -f "$TSCONFIG_BACKUP"
+    _restore_fe_build_files
+    trap - EXIT INT TERM
     echo "❌ Next.js build failed — active services untouched." >&2
     exit 1
   fi
-  cp "$TSCONFIG_BACKUP" "$PROJECT_DIR/tsconfig.json"
-  rm -f "$TSCONFIG_BACKUP"
+  _restore_fe_build_files
+  trap - EXIT INT TERM
 elif [ "$DEPLOY_FE" = true ]; then
   DIST_DIR=".next-${NEW_FE_SLOT}"
   if [ ! -d "$PROJECT_DIR/$DIST_DIR/server" ]; then
@@ -144,8 +164,53 @@ kill_pid_file() {
 
 # 2. Boot standby Backend
 TARGET_BE_SLOT="$CUR_BE_SLOT"
-TARGET_BE_PORT="$(read_active_slot backendPort 8001)"
+TARGET_BE_PORT="$(read_active_slot backendPort 8002)"
 if [ "$DEPLOY_BE" = true ]; then
+  echo "🗄️  [2/4] Verifying database integrity & Alembic schema before standby boot..."
+  if ! PROJECT_DIR="$PROJECT_DIR" "$PYTHON_BIN" - <<'PY'
+import os
+import sqlite3
+import sys
+
+project_dir = os.environ["PROJECT_DIR"]
+db_url = (os.environ.get("DATABASE_URL") or "").strip()
+sqlite_path = ""
+if db_url.startswith("sqlite+aiosqlite:///"):
+    sqlite_path = db_url[len("sqlite+aiosqlite:///"):]
+elif db_url.startswith("sqlite:///"):
+    sqlite_path = db_url[len("sqlite:///"):]
+elif not db_url:
+    data_dir = os.path.abspath(os.environ.get("LABOPS_DATA_DIR") or os.path.join(project_dir, "backend", "data"))
+    sqlite_path = os.path.join(data_dir, "labops_v2.sqlite3")
+
+if sqlite_path and not sqlite_path.startswith("file:") and sqlite_path != ":memory:":
+    if not os.path.isabs(sqlite_path):
+        sqlite_path = os.path.abspath(os.path.join(project_dir, sqlite_path))
+    if os.path.exists(sqlite_path):
+        conn = sqlite3.connect(sqlite_path, timeout=15)
+        try:
+            row = conn.execute("PRAGMA integrity_check;").fetchone()
+        finally:
+            conn.close()
+        if not row or str(row[0]).lower() != "ok":
+            print(f"❌ SQLite integrity_check failed for {sqlite_path}: {row}", file=sys.stderr)
+            sys.exit(1)
+        print(f"✅ SQLite integrity_check ok: {sqlite_path}")
+    else:
+        print(f"ℹ️  SQLite DB not found yet (will be initialized): {sqlite_path}")
+PY
+  then
+    exit 1
+  fi
+
+  if [ -f "$PROJECT_DIR/backend/alembic.ini" ]; then
+    if ! (cd "$PROJECT_DIR/backend" && PYTHONPATH="$PROJECT_DIR/backend:${PYTHONPATH:-}" "$PYTHON_BIN" -m alembic -c "$PROJECT_DIR/backend/alembic.ini" upgrade head); then
+      echo "❌ Alembic migration failed; standby Backend not started." >&2
+      exit 1
+    fi
+    echo "✅ Alembic schema up-to-date."
+  fi
+
   kill_pid_file "$RUNTIME_DIR/backend-${NEW_BE_SLOT}.pid"
   echo "⚙️  [2/4] Starting standby Backend (${NEW_BE_SLOT} on 127.0.0.1:${NEW_BE_PORT})..."
   setsid env PYTHONPATH="$PROJECT_DIR/backend:${PYTHONPATH:-}" "$PYTHON_BIN" \
@@ -165,7 +230,7 @@ if [ "$DEPLOY_BE" = true ]; then
   done
   if [ "$be_ready" != true ]; then
     echo "❌ Standby Backend ${NEW_BE_SLOT} failed health check; rolling back." >&2
-    kill "$NEW_BE_PID" 2>/dev/null || true
+    kill_pid_file "$RUNTIME_DIR/backend-${NEW_BE_SLOT}.pid"
     tail -n 20 "$LOG_DIR/backend-${NEW_BE_SLOT}.log" || true
     exit 1
   fi
@@ -176,7 +241,7 @@ fi
 
 # 3. Boot standby Frontend
 TARGET_FE_SLOT="$CUR_FE_SLOT"
-TARGET_FE_PORT="$(read_active_slot frontendPort 3001)"
+TARGET_FE_PORT="$(read_active_slot frontendPort 3002)"
 if [ "$DEPLOY_FE" = true ]; then
   kill_pid_file "$RUNTIME_DIR/frontend-${NEW_FE_SLOT}.pid"
   echo "🌐 [3/4] Starting standby Frontend (${NEW_FE_SLOT} on 127.0.0.1:${NEW_FE_PORT}, dist=${DIST_DIR})..."
@@ -197,7 +262,7 @@ if [ "$DEPLOY_FE" = true ]; then
   done
   if [ "$fe_ready" != true ]; then
     echo "❌ Standby Frontend ${NEW_FE_SLOT} failed readiness check; rolling back." >&2
-    kill "$NEW_FE_PID" 2>/dev/null || true
+    kill_pid_file "$RUNTIME_DIR/frontend-${NEW_FE_SLOT}.pid"
     [ "$DEPLOY_BE" = true ] && kill_pid_file "$RUNTIME_DIR/backend-${NEW_BE_SLOT}.pid"
     tail -n 20 "$LOG_DIR/frontend-${NEW_FE_SLOT}.log" || true
     exit 1
@@ -289,6 +354,7 @@ fi
 
 # Refresh Zalo worker cleanly without duplicating systemd-managed worker (single-consumer DB lease)
 if [ "$DEPLOY_BE" = true ] && [ -n "${ZALO_BOT_TOKEN:-}" ]; then
+  PREV_ZALO_PIDS="$(ps -eo pid,cmd | awk '/(app\.services\.zalo_assistant\.worker|zalo_assistant\/worker\.py)/ {if ($0 !~ /awk/) print $1}' || true)"
   if systemctl is-enabled --quiet labops-ai-sre-worker 2>/dev/null || systemctl is-active --quiet labops-ai-sre-worker 2>/dev/null; then
     # Clean up any stray worker.py launched outside systemd previously
     pkill -TERM -f "backend/app/services/zalo_assistant/worker.py" 2>/dev/null || true
@@ -308,6 +374,39 @@ if [ "$DEPLOY_BE" = true ] && [ -n "${ZALO_BOT_TOKEN:-}" ]; then
       -m app.services.zalo_assistant.worker \
       >> "$PROJECT_DIR/backend/zalo_worker.log" 2>&1 < /dev/null &
   fi
+
+  ZALO_STATUS_FILE="$PROJECT_DIR/backend/data/zalo_worker_status.json"
+  zalo_ready=false
+  for _ in $(seq 1 60); do
+    if node -e '
+      const fs = require("fs");
+      const statusFile = process.argv[1];
+      const prevSet = new Set(String(process.argv[2] || "").split(/\s+/).filter(Boolean).map(Number));
+      try {
+        const data = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+        const pid = Number(data.pid);
+        if (!Number.isInteger(pid) || pid <= 0) process.exit(1);
+        if (prevSet.size > 0 && prevSet.has(pid)) process.exit(1);
+        if (data.is_polling !== true) process.exit(1);
+        if (data.last_error) process.exit(1);
+        const hbMs = Date.parse(String(data.last_heartbeat || ""));
+        if (!Number.isFinite(hbMs) || Date.now() - hbMs > 60000) process.exit(1);
+        process.kill(pid, 0);
+        process.exit(0);
+      } catch {
+        process.exit(1);
+      }
+    ' "$ZALO_STATUS_FILE" "$PREV_ZALO_PIDS" 2>/dev/null; then
+      zalo_ready=true
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$zalo_ready" != true ]; then
+    echo "⚠️  Zalo worker failed readiness check after 30s (check ${ZALO_STATUS_FILE} and worker logs)." >&2
+    exit 1
+  fi
+  echo "✅ Zalo worker polling healthy."
 fi
 
 echo "🎉 Deploy finished cleanly!"

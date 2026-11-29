@@ -374,14 +374,26 @@ def test_seed_035_to_040_045_046_049_050_http_one_click_and_faults(tmp_path: Pat
     )
     revoked_adm = ZaloPrincipal("z-adm", "admin", "mem-adm", "STUDENT", "Demoted", True, True)
     with pytest.raises(PermissionError, match="ADMIN_REQUIRED"):
-        approve_and_execute_v51_plan(f.db, plan_id=p_rev["plan_id"], approver_principal=revoked_adm, service_context=f.service_context)
+        approve_and_execute_v51_plan(
+            f.db,
+            plan_id=p_rev["plan_id"],
+            approver_principal=revoked_adm,
+            expected_plan_sha256=p_rev["plan_sha256"],
+            service_context=f.service_context,
+        )
 
     # SEED-045: Live target version changed before approve -> STALE_TARGET_VERSION + DB lock atomic rollback
     p_stale = f.v51_router.plan_validator.create_immutable_plan(
         principal=adm, request_id="st1", raw_steps=[{"operation": "update_storage_quota", "target_id": "tungtt", "parameters": {"quota_gb": 250}}], impact_summary="stale"
     )
     core.update_storage_quota("tungtt", 210)
-    res_st = approve_and_execute_v51_plan(f.db, plan_id=p_stale["plan_id"], approver_principal=adm, service_context=f.service_context)
+    res_st = approve_and_execute_v51_plan(
+        f.db,
+        plan_id=p_stale["plan_id"],
+        approver_principal=adm,
+        expected_plan_sha256=p_stale["plan_sha256"],
+        service_context=f.service_context,
+    )
     assert res_st["status"] == "FAILED" and "STALE_TARGET_VERSION" in str(res_st.get("error"))
 
     p_lock = f.v51_router.plan_validator.create_immutable_plan(
@@ -403,7 +415,13 @@ def test_seed_035_to_040_045_046_049_050_http_one_click_and_faults(tmp_path: Pat
 
     f.db.session_scope = _locked_scope  # type: ignore[method-assign]
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):
-        approve_and_execute_v51_plan(f.db, plan_id=p_lock["plan_id"], approver_principal=adm, service_context=f.service_context)
+        approve_and_execute_v51_plan(
+            f.db,
+            plan_id=p_lock["plan_id"],
+            approver_principal=adm,
+            expected_plan_sha256=p_lock["plan_sha256"],
+            service_context=f.service_context,
+        )
     f.db.session_scope = orig_scope  # type: ignore[method-assign]
 
     with f.db.session_scope() as s:
@@ -423,7 +441,13 @@ def test_seed_035_to_040_045_046_049_050_http_one_click_and_faults(tmp_path: Pat
         ],
         impact_summary="quota + watch",
     )
-    res_dag = approve_and_execute_v51_plan(f.db, plan_id=p_dag["plan_id"], approver_principal=adm, service_context=f.service_context)
+    res_dag = approve_and_execute_v51_plan(
+        f.db,
+        plan_id=p_dag["plan_id"],
+        approver_principal=adm,
+        expected_plan_sha256=p_dag["plan_sha256"],
+        service_context=f.service_context,
+    )
     f.tasks.create_watch = orig_create_watch
     assert res_dag["status"] == "PARTIAL"
     assert res_dag["step_results"][0]["outcome_kind"] == "VERIFIED_SUCCEEDED"

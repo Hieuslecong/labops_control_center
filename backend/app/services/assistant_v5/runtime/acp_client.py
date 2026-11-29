@@ -353,7 +353,9 @@ class StdioACPClient:
                 if isinstance(content, dict) and isinstance(content.get("text"), str):
                     streamed_chunks.append(content["text"])
 
-        rem = max(0.5, deadline_monotonic - time.monotonic())
+        rem = deadline_monotonic - time.monotonic()
+        if rem <= 0.05:
+            raise TimeoutError("DEADLINE_EXCEEDED: Ngân sách thời gian trước khi gửi ACP prompt đã hết.")
         with self._lock:
             self.start()
             if self._is_real_zeroclaw:

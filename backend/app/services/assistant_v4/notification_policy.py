@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -1449,7 +1449,10 @@ class DigestSchedulerV4:
             v2_weekly_done = (
                 session.execute(
                     select(NotificationOutboxRecord.id).where(
-                        NotificationOutboxRecord.idempotency_key == f"weekly-report:{wk_period}",
+                        or_(
+                            NotificationOutboxRecord.idempotency_key == f"weekly-report:{wk_period}",
+                            NotificationOutboxRecord.idempotency_key.like(f"weekly-report:{wk_period}:%"),
+                        ),
                         NotificationOutboxRecord.status.in_(["SENT", "DELIVERY_UNKNOWN", "PENDING", "CLAIMED"]),
                     )
                 )

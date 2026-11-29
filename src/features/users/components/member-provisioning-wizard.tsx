@@ -102,7 +102,7 @@ export function MemberProvisioningWizard({ open, onOpenChange }: MemberProvision
   const [sshKeyLabel, setSshKeyLabel] = useState('Admin-Managed Ed25519 Key');
   const [sshPublicKey, setSshPublicKey] = useState('');
   const [autoGenerateSsh, setAutoGenerateSsh] = useState(true);
-  const [requirePassphrase, setRequirePassphrase] = useState(false);
+  const [requirePassphrase, setRequirePassphrase] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [claimingBundle, setClaimingBundle] = useState(false);
@@ -168,7 +168,7 @@ export function MemberProvisioningWizard({ open, onOpenChange }: MemberProvision
     setSelectedGpu('NONE');
     setSshPublicKey('');
     setAutoGenerateSsh(true);
-    setRequirePassphrase(false);
+    setRequirePassphrase(true);
     setClaimedBundle(null);
     setClaimedSecrets(null);
     setCreated(null);
@@ -540,8 +540,8 @@ export function MemberProvisioningWizard({ open, onOpenChange }: MemberProvision
             <div>
               <DialogTitle>Tạo quyền truy cập SSH cho Thành viên (LabOps V2)</DialogTitle>
               <DialogDescription>
-                Admin tạo workspace riêng, hệ thống tự động sinh cặp khóa SSH mã hóa bằng passphrase
-                và mật khẩu tạm lần đầu.
+                Admin tạo workspace riêng, hệ thống tự động sinh cặp khóa SSH Ed25519 (mặc định bảo
+                vệ bằng Passphrase, hỗ trợ tùy chọn 1 chạm) và mật khẩu tạm lần đầu.
               </DialogDescription>
             </div>
             <Badge variant={DEMO_MODE ? 'secondary' : 'outline'}>
@@ -1071,9 +1071,10 @@ export function MemberProvisioningWizard({ open, onOpenChange }: MemberProvision
                 </p>
                 <p className='text-xs text-muted-foreground'>
                   Hệ thống tự động sinh cặp khóa <code>ssh-ed25519</code> thật bằng{' '}
-                  <code>ssh-keygen</code>, bảo vệ Private Key bằng Passphrase mạnh, cài đặt Public
-                  Key vào thư mục Workspace riêng (<code>0700</code>) và cấp{' '}
-                  <strong>Mật khẩu tạm đăng nhập lần đầu</strong> (bắt buộc đổi ngay khi đăng nhập).
+                  <code>ssh-keygen</code> (mặc định bảo vệ bằng Passphrase theo chính sách bảo mật,
+                  có thể chọn chế độ 1 chạm nếu cần), cài đặt Public Key vào thư mục Workspace riêng
+                  (<code>0700</code>) và cấp <strong>Mật khẩu tạm đăng nhập lần đầu</strong> (bắt
+                  buộc đổi ngay khi đăng nhập).
                 </p>
               </div>
             </Card>

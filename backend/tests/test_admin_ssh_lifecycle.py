@@ -237,6 +237,7 @@ class TestAdminSshLifecycle(unittest.TestCase):
             "cpu_limit_cores": 4,
             "ram_limit_gb": 8,
             "storage_quota_gb": 20,
+            "require_passphrase": True,
             "_actor_id": "admin_root",
         })
         bundle = self.svc.claim_member_key_bundle(member["id"], actor="admin_root")
@@ -276,6 +277,7 @@ class TestAdminSshLifecycle(unittest.TestCase):
             "full_name": "One Time User",
             "username": "onetime_u",
             "assigned_server": "track",
+            "require_passphrase": True,
             "_actor_id": "admin_root",
         })
         old_fp = member["ssh_fingerprint"]
@@ -390,6 +392,7 @@ class TestAdminSshLifecycle(unittest.TestCase):
             "cpu_limit_cores": 4,
             "ram_limit_gb": 8,
             "storage_quota_gb": 20,
+            "require_passphrase": True,
             "enforce_canary_runtime": True,
             "_actor_id": "admin_root",
         })
@@ -625,6 +628,89 @@ class TestAdminSshLifecycle(unittest.TestCase):
             off_prefix = f"LabOps_Access_{offline_member['username']}"
             self.assertNotIn(f"{off_prefix}/wireguard/labops.conf", off_names)
             self.assertIn(f"{off_prefix}/wireguard/WIREGUARD_PENDING.md", off_names)
+
+    def test_09_default_passphrase_policy_and_explicit_one_tap_without_duplicate_wg(self) -> None:
+        """[PASS_AUTOMATED] Mặc định cấp mới & rotate bắt buộc passphrase; hỗ trợ require_passphrase=False 1 chạm khi chỉ định và không tạo trùng peer WG."""
+        import io
+        import subprocess
+        import tempfile
+        import zipfile
+
+        wg_clients = self._attach_mock_wg_easy()
+
+        # 1. Cấp mới KHÔNG truyền require_passphrase -> mặc định PASSPHRASE_VERIFIED (bảo vệ bằng passphrase)
+        created = self.svc.provision_member_ssh_access({
+            "full_name": "Default Policy Protected User",
+            "username": "passdef_usr",
+            "assigned_server": "track",
+            "cpu_limit_cores": 2,
+            "ram_limit_gb": 4,
+            "storage_quota_gb": 10,
+            "_actor_id": "admin_root",
+        })
+        self.assertEqual(created["ssh_key_passphrase_mode"], "PASSPHRASE_VERIFIED")
+        self.assertEqual(len(created["wireguard"]["devices"]), 1)
+        self.assertEqual(len(wg_clients), 1)
+
+        secrets_def = self.svc.claim_member_secrets(created["id"], actor="admin_root")
+        self.assertTrue(bool(secrets_def["key_passphrase"]))
+
+        # 2. Rotate KHÔNG truyền require_passphrase -> giữ nguyên PASSPHRASE_VERIFIED và không tạo trùng peer WG
+        rotated_def = self.svc.rotate_member_ssh_keypair(created["id"], actor="admin_root")
+        self.assertEqual(rotated_def["ssh_key_passphrase_mode"], "PASSPHRASE_VERIFIED")
+        self.assertEqual(len(rotated_def["wireguard"]["devices"]), 1)
+        self.assertEqual(len(wg_clients), 1)
+        rot_def_secrets = self.svc.claim_member_secrets(created["id"], actor="admin_root")
+        self.assertTrue(bool(rot_def_secrets["key_passphrase"]))
+
+        # 3. Cấp mới với require_passphrase=False (tùy chọn 1 chạm rõ ràng)
+        onetap = self.svc.provision_member_ssh_access({
+            "full_name": "Explicit One Tap User",
+            "username": "onetap_def",
+            "assigned_server": "track",
+            "cpu_limit_cores": 2,
+            "ram_limit_gb": 4,
+            "storage_quota_gb": 10,
+            "require_passphrase": False,
+            "_actor_id": "admin_root",
+        })
+        self.assertEqual(onetap["ssh_key_passphrase_mode"], "NO_PASSPHRASE_SERVER_GENERATED")
+
+        secrets_pkg = self.svc.claim_member_secrets(onetap["id"], actor="admin_root")
+        self.assertEqual(secrets_pkg["key_passphrase"], "")
+
+        _, zip_1 = self.svc.claim_member_access_zip(onetap["id"], actor="admin_root")
+        prefix = f"LabOps_Access_{onetap['username']}"
+        with zipfile.ZipFile(io.BytesIO(zip_1), "r") as zf1:
+            priv_pem = zf1.read(f"{prefix}/ssh/id_ed25519_{onetap['username']}").decode("utf-8")
+            conn_info = json.loads(zf1.read(f"{prefix}/connection/connection-info.json").decode("utf-8"))
+            self.assertFalse(conn_info["has_passphrase"])
+            readme_txt = zf1.read(f"{prefix}/README.md").decode("utf-8")
+            self.assertIn("KHÔNG cần Passphrase", readme_txt)
+
+        # Kiểm chứng private key 1 chạm mở khóa không cần passphrase (ssh-keygen -y -P "")
+        with tempfile.TemporaryDirectory() as keydir:
+            kp = os.path.join(keydir, "id_ed25519")
+            with open(kp, "w", encoding="utf-8") as kf:
+                kf.write(priv_pem)
+            os.chmod(kp, 0o600)
+            res = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", kp], capture_output=True, text=True, timeout=5)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        # 4. Tải ZIP lần 2 (không còn key) -> setup script có cảnh báo rõ
+        _, zip_2 = self.svc.claim_member_access_zip(onetap["id"], actor="admin_root")
+        with zipfile.ZipFile(io.BytesIO(zip_2), "r") as zf2:
+            macos_sh = zf2.read(f"{prefix}/scripts/setup-macos.sh").decode("utf-8")
+            win_ps1 = zf2.read(f"{prefix}/scripts/setup-windows.ps1").decode("utf-8")
+            self.assertIn("Không tìm thấy khóa riêng", macos_sh)
+            self.assertIn("Không tìm thấy khóa riêng", win_ps1)
+
+        # 5. Rotate với require_passphrase=False -> NO_PASSPHRASE và không tạo trùng peer WG
+        rotated_ot = self.svc.rotate_member_ssh_keypair(onetap["id"], actor="admin_root", require_passphrase=False)
+        self.assertEqual(rotated_ot["ssh_key_passphrase_mode"], "NO_PASSPHRASE_SERVER_GENERATED")
+        self.assertEqual(len(rotated_ot["wireguard"]["devices"]), 1)
+        rot_secrets = self.svc.claim_member_secrets(onetap["id"], actor="admin_root")
+        self.assertEqual(rot_secrets["key_passphrase"], "")
 
 
 if __name__ == "__main__":

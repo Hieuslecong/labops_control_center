@@ -2325,14 +2325,90 @@ class MramService:
             ).scalars().all()
             return [self._hydrate_request_in_session(session, r) for r in rows]
 
-    def list_requests_for_admin(self, status_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_requests_for_admin(
+        self,
+        status_filter: Optional[str] = None,
+        *,
+        include_details: bool = True,
+    ) -> List[Dict[str, Any]]:
         self.expire_overdue_requests()
+        statuses = [
+            s.strip().upper()
+            for s in str(status_filter or "").split(",")
+            if s.strip() and s.strip().upper() != "ALL"
+        ]
         with self.db.session_scope() as session:
             stmt = select(ServerAccessRequestRecord).order_by(ServerAccessRequestRecord.submitted_at.desc())
-            if status_filter and status_filter.upper() != "ALL":
-                stmt = stmt.where(ServerAccessRequestRecord.status == status_filter.upper())
+            if len(statuses) == 1:
+                stmt = stmt.where(ServerAccessRequestRecord.status == statuses[0])
+            elif len(statuses) > 1:
+                stmt = stmt.where(ServerAccessRequestRecord.status.in_(statuses))
             rows = session.execute(stmt).scalars().all()
-            return [self._hydrate_request_in_session(session, r) for r in rows]
+            if not rows:
+                return []
+
+            req_ids = [r.id for r in rows]
+            member_ids = {r.member_id for r in rows if r.member_id}
+            sup_ids = {r.primary_supervisor_id for r in rows if r.primary_supervisor_id} if include_details else set()
+            all_prof_ids = list(member_ids | sup_ids)
+
+            rec_by_req: Dict[str, RequestResourceRecommendationRecord] = {}
+            apps_by_req: Dict[str, List[RequestApprovalRecord]] = {}
+            prov_by_req: Dict[str, ProvisioningOperationRecord] = {}
+            if include_details:
+                for rec in (
+                    session.execute(
+                        select(RequestResourceRecommendationRecord)
+                        .where(RequestResourceRecommendationRecord.request_id.in_(req_ids))
+                        .order_by(RequestResourceRecommendationRecord.created_at.desc())
+                    )
+                    .scalars()
+                    .all()
+                ):
+                    rec_by_req.setdefault(rec.request_id, rec)
+
+                for app_row in (
+                    session.execute(
+                        select(RequestApprovalRecord)
+                        .where(RequestApprovalRecord.request_id.in_(req_ids))
+                        .order_by(RequestApprovalRecord.decided_at.desc())
+                    )
+                    .scalars()
+                    .all()
+                ):
+                    apps_by_req.setdefault(app_row.request_id, []).append(app_row)
+
+                for prov in (
+                    session.execute(
+                        select(ProvisioningOperationRecord)
+                        .where(ProvisioningOperationRecord.request_id.in_(req_ids))
+                        .order_by(ProvisioningOperationRecord.created_at.desc())
+                    )
+                    .scalars()
+                    .all()
+                ):
+                    prov_by_req.setdefault(prov.request_id, prov)
+
+            prof_by_id: Dict[str, MemberProfileRecord] = {}
+            if all_prof_ids:
+                for p in (
+                    session.execute(select(MemberProfileRecord).where(MemberProfileRecord.member_id.in_(all_prof_ids)))
+                    .scalars()
+                    .all()
+                ):
+                    prof_by_id[p.member_id] = p
+
+            return [
+                self._serialize_request(
+                    r,
+                    rec=rec_by_req.get(r.id),
+                    approvals=apps_by_req.get(r.id, []),
+                    prof=prof_by_id.get(r.member_id),
+                    sup_prof=prof_by_id.get(r.primary_supervisor_id) if (include_details and r.primary_supervisor_id) else None,
+                    prov_op=prov_by_req.get(r.id),
+                )
+                for r in rows
+            ]
 
     def _hydrate_request_in_session(self, session: Any, r: ServerAccessRequestRecord) -> Dict[str, Any]:
         rec = session.execute(
@@ -3333,7 +3409,7 @@ class MramService:
                 "privileged": False,
                 "mount_docker_socket": False,
                 "allow_existing_member": True,
-                "require_passphrase": True,
+                "require_passphrase": bool(cfg.get("require_passphrase", True)),
             }
 
             if is_dry:
@@ -3386,14 +3462,18 @@ class MramService:
                 member["access_verified_at"] = now.isoformat()
                 member.pop("legacy_access_status", None)
 
+                req_pass = bool(cfg.get("require_passphrase", True))
                 generated = labops_service.ssh_access_manager.generate_encrypted_ed25519_keypair(
-                    username, ws_name, require_passphrase=True
+                    username, ws_name, require_passphrase=req_pass
                 )
                 pub_key = generated["public_key"]
                 fingerprint = generated["fingerprint"]
                 member["ssh_public_key"] = pub_key
                 member["ssh_public_key_preview"] = f"{pub_key[:42]}..."
                 member["ssh_fingerprint"] = fingerprint
+                member["ssh_key_passphrase_mode"] = (
+                    "PASSPHRASE_VERIFIED" if req_pass else "NO_PASSPHRASE_SERVER_GENERATED"
+                )
                 try:
                     labops_service.ssh_key_registry.register_key(
                         username=username,
@@ -3684,6 +3764,7 @@ class MramService:
             member["ssh_fingerprint"] = generated["fingerprint"]
             member["ssh_public_key_preview"] = f"{generated['public_key'][:42]}..."
             member["ssh_key_status"] = "ACTIVE"
+            member["ssh_key_passphrase_mode"] = "PASSPHRASE_VERIFIED"
             member["version"] = int(member.get("version") or 1) + 1
             member["updated_at"] = _utcnow().isoformat()
             try:
@@ -3773,8 +3854,9 @@ class MramService:
             "ssh_expires_at": _as_utc(prof.ssh_expires_at).isoformat() if prof.ssh_expires_at else None,
             "secret_already_claimed": claim is not None,
             "vault_available": bool(vault_avail.get("channel_secrets_available", True)),
+            "has_passphrase": str(member.get("ssh_key_passphrase_mode") or "").upper() == "PASSPHRASE_VERIFIED",
             "provisioning_op_id": prov_op.id if prov_op else None,
-            "ssh_command": f"ssh -p {ssh_port} {uname}@{ssh_host}",
+            "ssh_command": f"ssh -i ~/.ssh/id_ed25519_{uname} -p {ssh_port} {uname}@{ssh_host}",
             "vscode_config": vscode_snippet,
         }
 

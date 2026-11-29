@@ -175,14 +175,24 @@ def compute_thermal_early_warning(
 ) -> Dict[str, Any]:
     """
     Evaluate GPU thermal margin and sustained trend without flagging normal 100% workload as P0 (`SEED-026`).
+    NEVER treats high GPU temperatures (>= 85°C / 89-90°C) as normal training activity.
     """
-    temps = [float(s["temp_celsius"]) for s in samples if s.get("temp_celsius") is not None]
-    utils = [float(s["utilization_gpu"]) for s in samples if s.get("utilization_gpu") is not None]
+    temps = [
+        float(s["temp_celsius"])
+        for s in samples
+        if s.get("temp_celsius") is not None and math.isfinite(float(s["temp_celsius"]))
+    ]
+    utils = [
+        float(s["utilization_gpu"])
+        for s in samples
+        if s.get("utilization_gpu") is not None and math.isfinite(float(s["utilization_gpu"]))
+    ]
     throttles = [bool(s.get("thermal_throttle")) for s in samples]
     if len(temps) < min_samples:
         return {
             "status": "UNKNOWN",
             "warning_level": "NONE",
+            "is_normal_training_temp": None,
             "sample_count": len(temps),
             "reason": "INSUFFICIENT_THERMAL_SAMPLES",
         }
@@ -192,14 +202,30 @@ def compute_thermal_early_warning(
     slope = (temps[-1] - temps[0]) / max(1, len(temps) - 1)
     any_throttle = any(throttles)
 
-    if any_throttle or margin <= 2.0 or (latest_t >= vendor_limit_c - 5.0 and slope > 0.5):
+    if latest_t >= 88.0 or any_throttle or margin <= 2.0:
+        lvl = "HIGH_THERMAL_WARNING"
+        is_normal = False
+        note = (
+            f"CẢNH BÁO NHIỆT ĐỘ CAO: GPU đang ở mức {latest_t:.1f}°C "
+            f"(tiệm cận/vượt ngưỡng giới hạn {vendor_limit_c:.1f}°C, biên an toàn còn {margin:.1f}°C). "
+            "Tuyệt đối KHÔNG đánh giá là hoạt động huấn luyện bình thường; cần kiểm tra tản nhiệt và tải GPU ngay."
+        )
+    elif latest_t >= 85.0 or (latest_t >= vendor_limit_c - 5.0 and slope > 0.5):
         lvl = "EARLY_WARNING"
+        is_normal = False
+        note = (
+            f"Cảnh báo sớm nhiệt độ GPU đang ở mức {latest_t:.1f}°C (biên an toàn còn {margin:.1f}°C). "
+            "Cần theo dõi sát nhiệt độ và tản nhiệt, không xem là trạng thái nhiệt độ bình thường."
+        )
     else:
         lvl = "NORMAL"
+        is_normal = True
+        note = "Nhiệt độ GPU nằm trong ngưỡng vận hành an toàn."
 
     return {
         "status": "OK",
         "warning_level": lvl,
+        "is_normal_training_temp": is_normal,
         "latest_temp_c": latest_t,
         "median_temp_c": round(med_t, 2),
         "mad_temp_c": round(mad_t, 2),
@@ -209,7 +235,7 @@ def compute_thermal_early_warning(
         "avg_gpu_util_percent": round(sum(utils) / len(utils), 1) if utils else None,
         "thermal_throttle_observed": any_throttle,
         "sample_count": len(temps),
-        "note": "High GPU utilization alone without thermal margin breach/throttle is normal training activity.",
+        "note": note,
     }
 
 

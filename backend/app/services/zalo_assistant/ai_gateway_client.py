@@ -13,6 +13,7 @@ import os
 import random
 import re
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -40,9 +41,21 @@ def _get_active_system_prompt() -> str:
     return LABOPS_SYSTEM_PROMPT
 
 
+_RE_THINK_PAIRED = re.compile(r"<think(?::[^\s>]+)?[^>]*>.*?</think(?::[^\s>]+)?>", re.DOTALL | re.IGNORECASE)
+_RE_THINK_UNPAIRED_OPEN = re.compile(r"<think(?::[^\s>]+)?[^>]*>.*$", re.DOTALL | re.IGNORECASE)
+_RE_THINK_UNPAIRED_CLOSE = re.compile(r"</think(?::[^\s>]+)?\s*>", re.IGNORECASE)
+
+
 def _sanitize_ai_content(text: str) -> str:
-    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = _RE_THINK_PAIRED.sub("", str(text or ""))
+    # Some reasoning models emit `</think:id>` after internal draft reasoning without the opening tag.
+    m_close = None
+    for m_close in _RE_THINK_UNPAIRED_CLOSE.finditer(cleaned):
+        pass
+    if m_close is not None:
+        tail = cleaned[m_close.end() :].strip()
+        cleaned = tail if tail else _RE_THINK_UNPAIRED_CLOSE.sub("", cleaned)
+    cleaned = _RE_THINK_UNPAIRED_OPEN.sub("", cleaned)
     return cleaned.strip()
 
 
@@ -70,6 +83,86 @@ QUY TẮC CỨNG:
 7. Mơ hồ, nửa vời, điều kiện, trích dẫn hoặc không chắc chắn -> "AMBIGUOUS"."""
 
 
+class _ModelHealthTracker:
+    """Category-aware per-model health tracker avoiding blind fixed cooldowns."""
+
+    _BASE_COOLDOWNS_S: Dict[str, float] = {
+        "rate_limit": 20.0,
+        "model_unavailable": 35.0,
+        "invalid_request": 60.0,
+        "unsupported_tool_calling": 180.0,
+        "network_timeout": 12.0,
+        "transient_failure": 12.0,
+    }
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._state: Dict[str, Dict[str, Any]] = {}
+
+    def record_success(self, model_name: str, *, with_tools: bool = False) -> None:
+        with self._lock:
+            entry = self._state.setdefault(model_name, {"failures": 0, "cooldown_until": 0.0, "tool_cooldown_until": 0.0, "last_category": None})
+            entry["failures"] = 0
+            entry["cooldown_until"] = 0.0
+            entry["last_category"] = None
+            if with_tools:
+                entry["tool_cooldown_until"] = 0.0
+
+    def record_failure(
+        self,
+        model_name: str,
+        *,
+        category: str,
+        retry_after_s: Optional[float] = None,
+    ) -> float:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._state.setdefault(model_name, {"failures": 0, "cooldown_until": 0.0, "tool_cooldown_until": 0.0, "last_category": None})
+            entry["failures"] = int(entry.get("failures", 0)) + 1
+            entry["last_category"] = category
+            base = self._BASE_COOLDOWNS_S.get(category, 20.0)
+            if category == "rate_limit" and retry_after_s is not None and retry_after_s > 0:
+                cd = min(120.0, max(5.0, float(retry_after_s)))
+            else:
+                cd = min(120.0, base * (2 ** min(2, entry["failures"] - 1)))
+            if category == "unsupported_tool_calling":
+                entry["tool_cooldown_until"] = now + cd
+            else:
+                entry["cooldown_until"] = now + cd
+            return cd
+
+    def is_healthy(self, model_name: str, *, needs_tools: bool = False) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._state.get(model_name)
+            if not entry:
+                return True
+            if now < float(entry.get("cooldown_until") or 0.0):
+                return False
+            if needs_tools and now < float(entry.get("tool_cooldown_until") or 0.0):
+                return False
+            return True
+
+    def order_fallback_candidates(self, candidates: Tuple[str, ...], *, needs_tools: bool = False) -> List[str]:
+        now = time.monotonic()
+        healthy: List[str] = []
+        cooling: List[Tuple[float, str]] = []
+        with self._lock:
+            for m in candidates:
+                entry = self._state.get(m) or {}
+                until = float(entry.get("tool_cooldown_until") or 0.0) if needs_tools else 0.0
+                until = max(until, float(entry.get("cooldown_until") or 0.0))
+                if now >= until:
+                    healthy.append(m)
+                else:
+                    cooling.append((until, m))
+        # Always check healthy first; only retry cooling models if no healthy backup exists (oldest cooldown expiry first)
+        if healthy:
+            return healthy
+        cooling.sort(key=lambda item: item[0])
+        return [m for _, m in cooling]
+
+
 class AIGatewayClient:
     def __init__(
         self,
@@ -86,15 +179,17 @@ class AIGatewayClient:
         self.timeout = timeout
         self.paid_fallback = False
         self._explicit_key = api_key if api_key is not None else os.getenv("ROUTER_API_KEY")
+        self._health_tracker = _ModelHealthTracker()
+        self.last_call_telemetry: Dict[str, Any] = {}
 
     def _effective_timeout(self, deadline_monotonic: Optional[float], max_timeout: Optional[float] = None) -> float:
         base_to = float(max_timeout if max_timeout is not None else self.timeout)
         if deadline_monotonic is None:
-            return max(1.0, base_to)
+            return max(0.5, base_to)
         remaining = deadline_monotonic - time.monotonic()
         if remaining <= 0.05:
             raise TimeoutError("DEADLINE_EXCEEDED: Ngân sách thời gian xử lý AI đã hết.")
-        return max(0.5, min(base_to, remaining))
+        return max(0.05, min(base_to, remaining))
 
     _RETRYABLE_HTTP_CODES = frozenset({429, 502, 503, 504})
     _COMBO_FALLBACK_HTTP_CODES = frozenset({400, 404, 410, 429, 502, 503, 504})
@@ -164,8 +259,9 @@ class AIGatewayClient:
                 except Exception:
                     err_body = ""
                 setattr(http_err, "_gateway_body", err_body)
-                is_wrapped_upstream_rate_limit = http_err.code == 502 and any(
-                    k in err_body for k in ("[429]", "rate_limited", "FreeUsageLimitError")
+                low_body = err_body.lower()
+                is_wrapped_upstream_rate_limit = http_err.code in {429, 502, 503} and any(
+                    k in low_body for k in ("[429]", "rate_limited", "rate limit", "freeusagelimiterror", "reached this model", "too many requests")
                 )
                 is_transient_400 = (
                     http_err.code == 400
@@ -183,7 +279,10 @@ class AIGatewayClient:
                 raise
             except (urllib.error.URLError, socket.timeout, TimeoutError) as net_err:
                 last_exc = net_err
-                if isinstance(net_err, TimeoutError) and "DEADLINE_EXCEEDED" in str(net_err):
+                if isinstance(net_err, (socket.timeout, TimeoutError)) or (
+                    isinstance(net_err, urllib.error.URLError)
+                    and isinstance(getattr(net_err, "reason", None), (socket.timeout, TimeoutError))
+                ):
                     raise
                 if attempt < max_retries:
                     delay = min(2.5, base_delay_s * (2**attempt) + random.uniform(0.05, 0.2))
@@ -195,6 +294,40 @@ class AIGatewayClient:
         assert last_exc is not None
         raise last_exc
 
+    @staticmethod
+    def _infer_provider(model_name: str) -> str:
+        s = str(model_name or "").strip()
+        if "/" in s:
+            return s.split("/", 1)[0]
+        return "9router"
+
+    @staticmethod
+    def _classify_gateway_error(exc: Exception) -> Tuple[str, Optional[float]]:
+        if isinstance(exc, urllib.error.HTTPError):
+            body = str(getattr(exc, "_gateway_body", "") or "")
+            retry_after = AIGatewayClient._parse_retry_after(getattr(exc, "headers", None))
+            low = body.lower()
+            if (
+                exc.code == 429
+                or "[429]" in body
+                or "rate_limit" in low
+                or "rate limit" in low
+                or "freeusagelimiterror" in low
+                or "reached this model" in low
+                or "too many requests" in low
+            ):
+                return "rate_limit", retry_after
+            if exc.code in {404, 410, 502, 503}:
+                return "model_unavailable", retry_after
+            if exc.code == 400:
+                if "tool" in low and ("unsupported" in low or "not support" in low):
+                    return "unsupported_tool_calling", None
+                return "invalid_request", None
+            return "transient_failure", retry_after
+        if isinstance(exc, (socket.timeout, TimeoutError)):
+            return "network_timeout", None
+        return "transient_failure", None
+
     def _post_chat_completion_with_fallback(
         self,
         payload: Dict[str, Any],
@@ -203,7 +336,7 @@ class AIGatewayClient:
         deadline_monotonic: Optional[float],
         max_timeout: Optional[float] = None,
     ) -> Tuple[Dict[str, Any], int, str]:
-        """Call /chat/completions and fall back to free backup models if model_free combo hits unavailable upstreams."""
+        """Call /chat/completions and fall back to verified free backup models with category-aware health tracking."""
         def _build_req_factory(body: Dict[str, Any]) -> Callable[[], urllib.request.Request]:
             body_bytes = json.dumps(body).encode("utf-8")
             return lambda: urllib.request.Request(
@@ -214,30 +347,36 @@ class AIGatewayClient:
             )
 
         primary_model = str(payload.get("model") or self.model)
-        try:
-            res, retries = self._urlopen_json_with_retry(
-                _build_req_factory(payload),
-                deadline_monotonic=deadline_monotonic,
-                max_retries=1 if primary_model == "model_free" else 2,
-                max_timeout=max_timeout,
-            )
-            return res, retries, primary_model
-        except (urllib.error.HTTPError, urllib.error.URLError, socket.timeout, TimeoutError) as primary_exc:
-            if isinstance(primary_exc, urllib.error.HTTPError):
-                can_fallback = primary_model == "model_free" and primary_exc.code in self._COMBO_FALLBACK_HTTP_CODES
-            else:
-                can_fallback = primary_model == "model_free" and not (
-                    isinstance(primary_exc, TimeoutError) and "DEADLINE_EXCEEDED" in str(primary_exc)
-                )
-            if not can_fallback:
-                raise
-            last_exc: Exception = primary_exc
-            fallback_pool = self._FREE_TOOL_FALLBACK_MODELS if payload.get("tools") else self._FREE_COMBO_FALLBACK_MODELS
-            for backup_model in fallback_pool:
-                if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) <= 0.6:
+        needs_tools = bool(payload.get("tools"))
+        payload_bytes = len(json.dumps(payload).encode("utf-8"))
+        attempt_logs: List[Dict[str, Any]] = []
+        t_call_start = time.monotonic()
+
+        def _finalize_telemetry(res_obj: Optional[Dict[str, Any]], actual_m: str, err_cat: Optional[str] = None) -> None:
+            usage = (res_obj or {}).get("usage") if isinstance((res_obj or {}).get("usage"), dict) else {}
+            served = str((res_obj or {}).get("model") or actual_m)
+            self.last_call_telemetry = {
+                "requested_model": primary_model,
+                "actual_model": served,
+                "provider": self._infer_provider(served),
+                "request_payload_bytes": payload_bytes,
+                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                "completion_tokens": int(usage.get("completion_tokens") or 0),
+                "network_attempts": len(attempt_logs),
+                "error_category": err_cat,
+                "latency_ms": int((time.monotonic() - t_call_start) * 1000),
+                "attempts": attempt_logs,
+            }
+
+        fallback_pool = self._FREE_TOOL_FALLBACK_MODELS if needs_tools else self._FREE_COMBO_FALLBACK_MODELS
+        # Fast bypass when primary `model_free` is already cooling down AND a healthy free backup is ready.
+        if primary_model == "model_free" and not self._health_tracker.is_healthy(primary_model, needs_tools=needs_tools):
+            healthy_first = [m for m in fallback_pool if self._health_tracker.is_healthy(m, needs_tools=needs_tools)]
+            for backup_model in healthy_first:
+                if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) <= 0.4:
                     break
-                alt_payload = dict(payload)
-                alt_payload["model"] = backup_model
+                alt_payload = dict(payload, model=backup_model, paid_fallback=False)
+                t_b = time.monotonic()
                 try:
                     res, _ = self._urlopen_json_with_retry(
                         _build_req_factory(alt_payload),
@@ -245,13 +384,95 @@ class AIGatewayClient:
                         max_retries=0,
                         max_timeout=max_timeout,
                     )
+                    self._health_tracker.record_success(backup_model, with_tools=needs_tools)
+                    attempt_logs.append({"model": res.get("model") or backup_model, "ok": True, "latency_ms": int((time.monotonic() - t_b) * 1000)})
+                    _finalize_telemetry(res, backup_model, None)
+                    return res, 1, backup_model
+                except (urllib.error.HTTPError, urllib.error.URLError, socket.timeout, TimeoutError, ValueError) as exc_b:
+                    b_cat, b_ra = self._classify_gateway_error(exc_b)
+                    self._health_tracker.record_failure(backup_model, category=b_cat, retry_after_s=b_ra)
+                    attempt_logs.append({"model": backup_model, "ok": False, "error_category": b_cat, "detail": str(exc_b)[:120]})
+
+        try:
+            t_try = time.monotonic()
+            res, retries = self._urlopen_json_with_retry(
+                _build_req_factory(payload),
+                deadline_monotonic=deadline_monotonic,
+                max_retries=1 if primary_model == "model_free" else 2,
+                max_timeout=max_timeout,
+            )
+            self._health_tracker.record_success(primary_model, with_tools=needs_tools)
+            attempt_logs.append(
+                {
+                    "model": res.get("model") or primary_model,
+                    "retries": retries,
+                    "ok": True,
+                    "latency_ms": int((time.monotonic() - t_try) * 1000),
+                }
+            )
+            _finalize_telemetry(res, primary_model, None)
+            return res, retries, primary_model
+        except (urllib.error.HTTPError, urllib.error.URLError, socket.timeout, TimeoutError) as primary_exc:
+            err_cat, ra_s = self._classify_gateway_error(primary_exc)
+            attempt_logs.append(
+                {
+                    "model": primary_model,
+                    "ok": False,
+                    "error_category": err_cat,
+                    "detail": str(primary_exc)[:120],
+                }
+            )
+            self._health_tracker.record_failure(primary_model, category=err_cat, retry_after_s=ra_s)
+            if isinstance(primary_exc, urllib.error.HTTPError):
+                can_fallback = primary_model == "model_free" and primary_exc.code in self._COMBO_FALLBACK_HTTP_CODES
+            else:
+                can_fallback = primary_model == "model_free" and not (
+                    isinstance(primary_exc, TimeoutError) and "DEADLINE_EXCEEDED" in str(primary_exc)
+                )
+            if not can_fallback:
+                _finalize_telemetry(None, primary_model, err_cat)
+                raise
+            last_exc: Exception = primary_exc
+            ordered_backups = self._health_tracker.order_fallback_candidates(fallback_pool, needs_tools=needs_tools)
+            if err_cat == "network_timeout":
+                ordered_backups = [m for m in ordered_backups if self._health_tracker.is_healthy(m, needs_tools=needs_tools)][:1]
+            backup_timeout = min(float(max_timeout if max_timeout is not None else self.timeout), 8.0)
+            for backup_model in ordered_backups:
+                if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) <= 0.4:
+                    break
+                if any(a.get("model") == backup_model for a in attempt_logs):
+                    continue
+                alt_payload = dict(payload)
+                alt_payload["model"] = backup_model
+                alt_payload["paid_fallback"] = False
+                t_b = time.monotonic()
+                try:
+                    res, _ = self._urlopen_json_with_retry(
+                        _build_req_factory(alt_payload),
+                        deadline_monotonic=deadline_monotonic,
+                        max_retries=0,
+                        max_timeout=backup_timeout,
+                    )
+                    self._health_tracker.record_success(backup_model, with_tools=needs_tools)
+                    attempt_logs.append(
+                        {
+                            "model": res.get("model") or backup_model,
+                            "ok": True,
+                            "latency_ms": int((time.monotonic() - t_b) * 1000),
+                        }
+                    )
+                    _finalize_telemetry(res, backup_model, None)
                     logger.warning("model_free fallback succeeded via free model %s", backup_model)
                     return res, 1, backup_model
                 except (urllib.error.HTTPError, urllib.error.URLError, socket.timeout, TimeoutError, ValueError) as exc2:
+                    b_cat, b_ra = self._classify_gateway_error(exc2)
+                    self._health_tracker.record_failure(backup_model, category=b_cat, retry_after_s=b_ra)
+                    attempt_logs.append({"model": backup_model, "ok": False, "error_category": b_cat, "detail": str(exc2)[:120]})
                     last_exc = exc2
                     if isinstance(exc2, TimeoutError) and "DEADLINE_EXCEEDED" in str(exc2):
                         break
                     continue
+            _finalize_telemetry(None, primary_model, err_cat)
             raise last_exc
 
     @staticmethod
@@ -310,7 +531,7 @@ class AIGatewayClient:
         *,
         system_prompt: Optional[str] = None,
         temperature: float = 0.5,
-        max_tokens: int = 1000,
+        max_tokens: int = 2500,
         deadline_monotonic: Optional[float] = None,
     ) -> str:
         return await asyncio.to_thread(
@@ -328,7 +549,7 @@ class AIGatewayClient:
         *,
         system_prompt: Optional[str] = None,
         temperature: float = 0.5,
-        max_tokens: int = 1000,
+        max_tokens: int = 2500,
         deadline_monotonic: Optional[float] = None,
     ) -> str:
         if self.paid_fallback:
@@ -394,7 +615,7 @@ class AIGatewayClient:
         *,
         tools: List[Dict[str, Any]],
         temperature: float = 0.1,
-        max_tokens: int = 800,
+        max_tokens: int = 2500,
         deadline_monotonic: Optional[float] = None,
     ) -> Dict[str, Any]:
         return await asyncio.to_thread(
@@ -459,7 +680,7 @@ class AIGatewayClient:
         *,
         tools: List[Dict[str, Any]],
         temperature: float = 0.1,
-        max_tokens: int = 800,
+        max_tokens: int = 2500,
         deadline_monotonic: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Call OpenAI-compatible 9Router endpoint with schema-validated tools, retry, and deadline."""
@@ -492,6 +713,7 @@ class AIGatewayClient:
                 payload,
                 headers=headers,
                 deadline_monotonic=deadline_monotonic,
+                max_timeout=min(float(self.timeout), 12.0),
             )
             paid_err = self._validate_free_route(result, used_model)
             if paid_err:
@@ -509,9 +731,11 @@ class AIGatewayClient:
                 }
             msg = choices[0].get("message", {}) or {}
             raw_content = msg.get("content") or ""
+            finish_reason = str(choices[0].get("finish_reason") or "").strip().lower()
             return {
                 "content": _sanitize_ai_content(raw_content) if isinstance(raw_content, str) else "",
                 "tool_calls": self._normalize_tool_calls(msg.get("tool_calls")),
+                "finish_reason": finish_reason,
                 "model": result.get("model") or used_model,
                 "usage": usage,
                 "retries": retries,

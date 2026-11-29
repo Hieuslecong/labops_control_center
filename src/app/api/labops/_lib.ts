@@ -1,7 +1,43 @@
 import { auth } from '@clerk/nextjs/server';
+import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
 import { getLocalSession } from '@/lib/auth-guard';
 import { signSessionCookieToken } from '@/lib/session-token';
+
+export function shouldUseSecureCookie(request: Request): boolean {
+  const override = (process.env.LABOPS_COOKIE_SECURE || '').trim().toLowerCase();
+  if (override === 'true' || override === '1') return true;
+  if (override === 'false' || override === '0') return false;
+
+  const forwardedProto = request.headers
+    .get('x-forwarded-proto')
+    ?.split(',')[0]
+    ?.trim()
+    .toLowerCase();
+  if (forwardedProto) {
+    return forwardedProto === 'https';
+  }
+
+  const cfVisitor = request.headers.get('cf-visitor');
+  if (cfVisitor) {
+    try {
+      const parsed = JSON.parse(cfVisitor) as { scheme?: string };
+      if (parsed?.scheme) {
+        return parsed.scheme.toLowerCase() === 'https';
+      }
+    } catch {
+      if (/"scheme"\s*:\s*"https"/i.test(cfVisitor)) {
+        return true;
+      }
+    }
+  }
+
+  try {
+    return new URL(request.url).protocol === 'https:';
+  } catch {
+    return process.env.NODE_ENV === 'production';
+  }
+}
 
 /**
  * BFF LabOps V2: mọi lời gọi từ trình duyệt tới backend đi qua đây.
@@ -130,7 +166,10 @@ export function isAdminRequiredLabOpsPath(method: string, segments: string[]): b
     p === 'ai-assistant/v5/knowledge/reindex' ||
     p === 'ai-assistant/v5/approvals' ||
     (m !== 'GET' && /^ai-assistant\/v5\/approvals\/[^/]+\/(approve|reject)$/.test(p)) ||
+    p === 'ai-assistant/v5.1/status' ||
     p === 'ai-assistant/v5.1/briefing' ||
+    p === 'ai-assistant/v5.1/work-history' ||
+    p === 'ai-assistant/v5.1/pending-decisions' ||
     p === 'ai-assistant/v5.1/plans' ||
     /^ai-assistant\/v5\.1\/plans\/[^/]+$/.test(p) ||
     (m !== 'GET' && /^ai-assistant\/v5\.1\/plans\/[^/]+\/(approve|cancel)$/.test(p)) ||
@@ -179,6 +218,29 @@ export function isAdminRequiredLabOpsPath(method: string, segments: string[]): b
   return false;
 }
 
+async function readZaloInviteCookie(): Promise<{
+  requestId: string;
+  token: string;
+} | null> {
+  try {
+    const cookieStore = await cookies();
+    const raw = cookieStore.get('labops_zalo_invite')?.value;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { requestId?: unknown; token?: unknown };
+    if (
+      typeof parsed?.requestId === 'string' &&
+      parsed.requestId &&
+      typeof parsed?.token === 'string' &&
+      parsed.token
+    ) {
+      return { requestId: parsed.requestId, token: parsed.token };
+    }
+  } catch {
+    // ignore malformed cookie
+  }
+  return null;
+}
+
 export async function proxyLabOps(
   request: Request,
   segments: string[],
@@ -211,7 +273,10 @@ export async function proxyLabOps(
   if (
     !path ||
     !ALLOWED_PATH.test(path) ||
-    normalizedSegments.some((s) => s === '..' || s.includes('..'))
+    normalizedSegments.some(
+      (s) =>
+        !s || s === '.' || s === '..' || s.includes('..') || s.includes('/') || s.includes('\\')
+    )
   ) {
     return NextResponse.json({ detail: 'Đường dẫn API không hợp lệ' }, { status: 400 });
   }
@@ -261,14 +326,63 @@ export async function proxyLabOps(
   }
 
   const search = new URL(request.url).search;
+  const controller = new AbortController();
+  const timeoutTimer = setTimeout(() => controller.abort(), 30_000);
   try {
-    const body = method === 'GET' || method === 'HEAD' ? undefined : await request.text();
+    let upstreamSearch = search;
+    let body = method === 'GET' || method === 'HEAD' ? undefined : await request.text();
     const idem = request.headers.get('idempotency-key');
     const stepUpToken =
       request.headers.get('x-step-up-token') || request.headers.get('x-labops-step-up-token');
-    const response = await fetch(`${apiBase}/${path}${search}`, {
+    let usedZaloInviteCookie = false;
+
+    if (path === 'admin/approval-invitations/verify' && method === 'GET') {
+      const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+      if (!params.get('token')) {
+        const inviteCookie = await readZaloInviteCookie();
+        const targetRequestId = params.get('request_id');
+        if (inviteCookie && targetRequestId && inviteCookie.requestId === targetRequestId) {
+          params.set('token', inviteCookie.token);
+          upstreamSearch = `?${params.toString()}`;
+        }
+      }
+    }
+
+    const decisionMatch =
+      method === 'POST'
+        ? /^admin\/ssh-requests\/([^/]+)\/(approve|reject|request-info)$/.exec(path)
+        : null;
+    if (decisionMatch && !stepUpToken) {
+      let targetRequestId = decisionMatch[1];
+      try {
+        targetRequestId = decodeURIComponent(targetRequestId);
+      } catch {
+        // keep raw segment
+      }
+      const inviteCookie = await readZaloInviteCookie();
+      if (inviteCookie && inviteCookie.requestId === targetRequestId) {
+        try {
+          const parsedBody = (body ? JSON.parse(body) : {}) as Record<string, unknown>;
+          if (
+            parsedBody &&
+            typeof parsedBody === 'object' &&
+            !Array.isArray(parsedBody) &&
+            !parsedBody.invitation_token
+          ) {
+            parsedBody.invitation_token = inviteCookie.token;
+            body = JSON.stringify(parsedBody);
+            usedZaloInviteCookie = true;
+          }
+        } catch {
+          // ignore non-JSON body
+        }
+      }
+    }
+
+    const response = await fetch(`${apiBase}/${path}${upstreamSearch}`, {
       method,
       cache: 'no-store',
+      signal: controller.signal,
       headers: {
         Authorization: `Bearer ${bearerToken}`,
         ...(idem ? { 'Idempotency-Key': idem } : {}),
@@ -279,24 +393,38 @@ export async function proxyLabOps(
       },
       ...(body ? { body } : {})
     });
-    const forwardHeaders: Record<string, string> = {
+    const forwardHeaders = new Headers({
       'Content-Type': response.headers.get('Content-Type') || 'application/json',
       'Cache-Control': 'no-store, no-cache, must-revalidate'
-    };
+    });
     const contentDisp = response.headers.get('Content-Disposition');
     if (contentDisp) {
-      forwardHeaders['Content-Disposition'] = contentDisp;
+      forwardHeaders.set('Content-Disposition', contentDisp);
+    }
+    if (response.ok && usedZaloInviteCookie) {
+      const secureFlag = shouldUseSecureCookie(request) ? '; Secure' : '';
+      forwardHeaders.append(
+        'Set-Cookie',
+        `labops_zalo_invite=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secureFlag}`
+      );
     }
     return new Response(response.body, {
       status: response.status,
       headers: forwardHeaders
     });
-  } catch {
+  } catch (error) {
     const portMatch = rawBackend.match(/:(\d+)(?:\/|$)/);
     const backendPort = portMatch ? portMatch[1] : '8000';
+    const isAbort = error instanceof Error && error.name === 'AbortError';
     return NextResponse.json(
-      { detail: `Backend LabOps (cổng ${backendPort}) hiện không phản hồi` },
-      { status: 502 }
+      {
+        detail: isAbort
+          ? `Backend LabOps (cổng ${backendPort}) phản hồi quá thời gian (30s)`
+          : `Backend LabOps (cổng ${backendPort}) hiện không phản hồi`
+      },
+      { status: isAbort ? 504 : 502 }
     );
+  } finally {
+    clearTimeout(timeoutTimer);
   }
 }

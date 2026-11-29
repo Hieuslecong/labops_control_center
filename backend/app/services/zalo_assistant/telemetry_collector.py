@@ -336,15 +336,31 @@ class UnifiedTelemetryCollector:
                 clean_owner = raw_owner
             else:
                 clean_owner = "unknown"
+            raw_vram_mb = (
+                j.get("vram_used_mb")
+                if j.get("vram_used_mb") is not None
+                else (j.get("vramUsedMb") if j.get("vramUsedMb") is not None else (j.get("vram_mb") or 0))
+            )
             normalized_jobs.append(
                 {
                     "id": j.get("id") or j.get("job_id") or str(j.get("pid") or ""),
                     "owner": clean_owner,
                     "name": j.get("name") or j.get("script") or "compute-job",
+                    "script": j.get("script"),
+                    "cmdline": j.get("cmdline") or j.get("command"),
+                    "classification": j.get("classification"),
+                    "workload_kind": j.get("workload_kind"),
+                    "job_type": j.get("job_type") or j.get("kind"),
                     "status": str(j.get("status") or "UNKNOWN").upper(),
                     "host_id": j.get("server_id") or j.get("host_id") or "workstation",
                     "gpu_key": j.get("gpu_uuid") or j.get("gpu_id"),
-                    "vram_used_mb": j.get("vram_used_mb") or j.get("vram_mb") or 0,
+                    "vram_used_mb": raw_vram_mb,
+                    "is_gpu": bool(
+                        j.get("is_gpu")
+                        or j.get("isGpu")
+                        or float(raw_vram_mb or 0) > 0
+                        or str(j.get("classification") or "").upper() == "GPU_PROCESS"
+                    ),
                     "started_at": j.get("started_at"),
                     "ended_at": j.get("ended_at"),
                     "duration_seconds": j.get("duration_seconds"),

@@ -68,7 +68,10 @@ def scrub_secrets_deep(obj: Any) -> Any:
         for k, v in obj.items():
             kl = str(k).strip().lower()
             if kl in _SENSITIVE_KEYS_V51 or any(tok in kl for tok in ("secret", "password", "private_key", "passphrase", "bearer", "cookie")):
-                out[k] = "[REDACTED]" if v not in (None, "") else v
+                if isinstance(v, bool):
+                    out[k] = v
+                else:
+                    out[k] = "[REDACTED]" if v not in (None, "") else v
             elif kl == "code" and isinstance(v, str) and v.strip():
                 out[k] = "[REDACTED]"
             else:

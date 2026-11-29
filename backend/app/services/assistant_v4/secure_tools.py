@@ -16,7 +16,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
@@ -24,6 +24,7 @@ from sqlalchemy import select
 from app.db.models import (
     AgentToolAuditRecord,
     AuditEventRecord,
+    IncidentRecord,
     MemberProfileRecord,
     SupervisorAssignmentRecord,
     V4KnowledgeDocumentRecord,
@@ -166,6 +167,11 @@ PLANNING_SAFE_TOOLS = frozenset(
 
 class _EmptyArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class _PendingRequestsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    count_only: bool = False
 
 
 class _HostArgs(BaseModel):
@@ -368,7 +374,7 @@ class SecureToolExecutor:
         self._register(ToolSpecV4(name="get_container_stats", description="Thống kê CPU/RAM/OOM/storage của container theo exact ownership (không match prefix).", admin_only=False, input_model=_ContainerStatsArgs, operation="container.read", handler=self._t_get_container_stats))
         self._register(ToolSpecV4(name="get_gpu_allocations", description="Thống kê phân bổ GPU/VRAM theo thiết bị và tài khoản.", admin_only=False, input_model=_EmptyArgs, operation="gpu.alloc.read", handler=self._t_get_gpu_allocations))
         self._register(ToolSpecV4(name="get_member_info", description="Thông tin hồ sơ thành viên, port SSH và quota (Admin xem tất cả, Researcher chỉ xem của mình).", admin_only=False, input_model=_MemberArgs, operation="member.read", handler=self._t_get_member_info))
-        self._register(ToolSpecV4(name="list_pending_requests", description="Danh sách đơn xin cấp SSH đang chờ Admin duyệt.", admin_only=True, input_model=_EmptyArgs, operation="mram.read", handler=self._t_list_pending_requests))
+        self._register(ToolSpecV4(name="list_pending_requests", description="Danh sách đơn xin cấp SSH đang chờ Admin duyệt.", admin_only=True, input_model=_PendingRequestsArgs, operation="mram.read", handler=self._t_list_pending_requests))
         self._register(ToolSpecV4(name="get_request", description="Chi tiết một đơn SSH theo ID (chủ đơn hoặc Admin).", admin_only=False, input_model=_IdArgs, operation="mram.read", handler=self._t_get_request))
         self._register(ToolSpecV4(name="get_group_usage", description="Thống kê thành viên/sử dụng trong nhóm được phân công hướng dẫn.", admin_only=False, input_model=_EmptyArgs, operation="group.read", handler=self._t_get_group_usage))
         self._register(ToolSpecV4(name="get_audit_trail", description="Nhật ký kiểm toán bảo mật hệ thống (Chỉ Admin).", admin_only=True, input_model=_LimitArgs, operation="audit.read", handler=self._t_get_audit_trail))
@@ -1045,19 +1051,150 @@ class SecureToolExecutor:
         }
         return self._wrap_evidence(status="OK", source_id=source_id, data={"member": safe})
 
-    def _t_list_pending_requests(self, args: _EmptyArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
-        from app.services.mram_service import mram_service
+    def _collect_ssh_decision_context(self) -> tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Bounded shared read (1 telemetry snapshot, 1 incident query, 1 allocation map) — zero N+1 queries."""
+        snap: Dict[str, Any] = {}
+        try:
+            if self.telemetry is not None:
+                snap = self.telemetry.collect_snapshot() or {}
+        except Exception:
+            snap = {}
 
-        pending_reqs = mram_service.list_requests_for_admin(status_filter="PENDING_APPROVAL")
-        need_info_reqs = mram_service.list_requests_for_admin(status_filter="NEED_INFO")
-        all_pending = list(pending_reqs) + list(need_info_reqs)
+        incs: List[Dict[str, Any]] = []
+        try:
+            if self.incidents is not None and hasattr(self.incidents, "list_incidents"):
+                incs = list(self.incidents.list_incidents(limit=100) or [])
+            elif self.db is not None:
+                with self.db.session_scope() as s:
+                    rows = s.execute(select(IncidentRecord).limit(100)).scalars().all()
+                    incs = [
+                        {
+                            "incident_id": r.incident_id,
+                            "event_type": r.event_type,
+                            "severity": r.severity,
+                            "status": r.status,
+                            "resource_id": r.resource_id,
+                            "host_id": r.host_id,
+                            "title": r.title,
+                            "detected_at": r.detected_at.isoformat() if r.detected_at else None,
+                        }
+                        for r in rows
+                    ]
+        except Exception:
+            incs = []
+
+        allocs: List[Dict[str, Any]] = []
+        pools: List[Dict[str, Any]] = []
+        try:
+            lsvc = self._get_runtime_services().get("labops_service")
+            if lsvc is not None:
+                if hasattr(lsvc, "get_gpu_allocations_by_device"):
+                    allocs = list(lsvc.get_gpu_allocations_by_device() or [])
+                pools = list(getattr(lsvc, "storage_pools", []) or [])
+        except Exception:
+            pass
+        return snap, incs, allocs, pools
+
+    def _resolve_mram_service(self) -> Any:
+        mram_svc = self._get_runtime_services().get("mram_service")
+        if mram_svc is not None:
+            return mram_svc
+        from app.services.mram_service import MramService, mram_service as global_mram
+
+        if getattr(global_mram, "db", None) is self.db:
+            return global_mram
+        return MramService(data_dir=self.data_dir, db_manager=self.db)
+
+    @staticmethod
+    def _build_ssh_presented_items(enriched: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for idx, item in enumerate(enriched[:25], 1):
+            uname = str(item.get("username") or "")
+            fname = str(item.get("full_name") or uname or item.get("id") or "")
+            gpu_tag = "kèm GPU" if item.get("gpu_requested") else "CPU/Storage"
+            dur = f"{item['requested_duration_days']} ngày" if item.get("requested_duration_days") else ""
+            rec = dict(item.get("recommendation") or {})
+            out.append(
+                {
+                    "ordinal": idx,
+                    "display_index": idx,
+                    "entity_type": "SSH_REQUEST",
+                    "entity_id": str(item.get("id") or ""),
+                    "label": f"{fname} (@{uname}) — xin SSH ({gpu_tag}{', ' + dur if dur else ''})",
+                    "displayed_text": f"{fname} (`@{uname}`)",
+                    "actor_or_member": uname or None,
+                    "host_id": item.get("recommended_host") or rec.get("recommended_host_id"),
+                    "status": str(item.get("status") or "PENDING_APPROVAL"),
+                    "issue_category": "ssh_access_request",
+                    "group_key": "pending_decisions",
+                    "presentation_status": "SHOWN",
+                    "metadata": {
+                        "full_name": fname,
+                        "username": uname,
+                        "gpu_requested": bool(item.get("gpu_requested")),
+                        "requested_duration_days": item.get("requested_duration_days"),
+                        "review_expires_at": item.get("review_expires_at"),
+                        "recommended_host": item.get("recommended_host") or rec.get("recommended_host_id"),
+                        "recommended_gpu_devices": [rec["gpu_uuid"]] if rec.get("gpu_uuid") else [],
+                        "recommended_pool_id": item.get("recommended_pool_id") or rec.get("recommended_pool_id"),
+                        "recommended_mount_point": item.get("recommended_mount_point") or rec.get("recommended_mount_point"),
+                        "recommended_cpu_cores": rec.get("cpu_cores"),
+                        "recommended_ram_gb": rec.get("ram_gb"),
+                        "recommended_storage_gb": rec.get("storage_quota_gb"),
+                        "recommended_gpu_mode": rec.get("gpu_mode"),
+                        "recommended_gpu_vram_gb": rec.get("gpu_vram_gb"),
+                    },
+                }
+            )
+        return out
+
+    def _t_list_pending_requests(self, args: _PendingRequestsArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
+        from app.services.assistant_v5.response_intelligence import build_ssh_requests_decision_support
+
+        mram_svc = self._resolve_mram_service()
+        is_count = bool(getattr(args, "count_only", False))
+        try:
+            all_pending = list(
+                mram_svc.list_requests_for_admin(
+                    status_filter="PENDING_APPROVAL,NEED_INFO",
+                    include_details=(not is_count),
+                )
+            )
+        except TypeError:
+            all_pending = list(mram_svc.list_requests_for_admin(status_filter="PENDING_APPROVAL,NEED_INFO"))
+        if is_count:
+            lightweight_reqs = [
+                {
+                    "id": str(r.get("id") or ""),
+                    "username": r.get("username"),
+                    "full_name": r.get("full_name") or r.get("username"),
+                    "gpu_requested": bool(r.get("gpu_requested")),
+                    "status": r.get("status"),
+                    "submitted_at": r.get("submitted_at"),
+                    "review_expires_at": r.get("review_expires_at"),
+                    "remaining_review_seconds": r.get("remaining_review_seconds"),
+                    "recommendation": dict(r.get("recommendation") or {}),
+                }
+                for r in all_pending[:15]
+            ]
+            return self._wrap_evidence(
+                status="OK",
+                source_id="mram_service",
+                observed_at=datetime.now(timezone.utc).isoformat(),
+                freshness="FRESH",
+                data={
+                    "pending_count": len(all_pending),
+                    "count_only": True,
+                    "requests": lightweight_reqs,
+                },
+            )
         enriched: List[Dict[str, Any]] = []
         for r in all_pending[:15]:
             item = dict(r)
             rec = item.get("recommendation") or {}
             if not rec.get("recommended_pool_id"):
                 try:
-                    rec = mram_service.compute_resource_recommendation(
+                    rec = mram_svc.compute_resource_recommendation(
                         member_category=str(item.get("member_category") or "STUDENT"),
                         requested_duration_days=item.get("requested_duration_days"),
                         gpu_requested=bool(item.get("gpu_requested")),
@@ -1084,17 +1221,52 @@ class SecureToolExecutor:
                 f"{rec.get('storage_quota_gb', 50)}GiB, GPU={rec.get('gpu_mode', 'NONE')}"
             )
             enriched.append(item)
+
+        snap, incs, allocs, pools = self._collect_ssh_decision_context()
+        decision_support = build_ssh_requests_decision_support(
+            requests=enriched,
+            fleet_snapshot=snap,
+            active_incidents=incs,
+            gpu_allocations=allocs,
+            storage_pools=pools,
+        )
         return self._wrap_evidence(
             status="OK",
             source_id="mram_service",
-            data={"pending_count": len(all_pending), "requests": enriched},
+            observed_at=snap.get("collected_at"),
+            freshness="FRESH",
+            data={
+                "pending_count": len(all_pending),
+                "requests": enriched,
+                "decision_support": decision_support.model_dump(mode="json"),
+                "presented_items": self._build_ssh_presented_items(enriched),
+            },
         )
 
     def _t_get_request(self, args: _IdArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
-        from app.services.mram_service import mram_service
+        from app.services.assistant_v5.response_intelligence import build_ssh_requests_decision_support
 
-        detail = mram_service.get_request_detail(args.target_id, viewer_username=principal.username, is_admin=principal.is_admin)
-        return self._wrap_evidence(status="OK", source_id="mram_service", data={"request": detail})
+        mram_svc = self._resolve_mram_service()
+        detail = mram_svc.get_request_detail(args.target_id, viewer_username=principal.username, is_admin=principal.is_admin)
+        snap, incs, allocs, pools = self._collect_ssh_decision_context()
+        decision_support = build_ssh_requests_decision_support(
+            requests=[detail],
+            fleet_snapshot=snap,
+            active_incidents=incs,
+            gpu_allocations=allocs,
+            storage_pools=pools,
+        )
+        return self._wrap_evidence(
+            status="OK",
+            source_id="mram_service",
+            observed_at=snap.get("collected_at"),
+            freshness="FRESH",
+            data={
+                "request": detail,
+                "decision_support": decision_support.model_dump(mode="json"),
+                "presented_items": self._build_ssh_presented_items([detail]),
+            },
+        )
 
     def _t_get_group_usage(self, args: _EmptyArgs, principal: ZaloPrincipal) -> Dict[str, Any]:
         with self.db.session_scope() as session:

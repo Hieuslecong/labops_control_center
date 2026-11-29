@@ -1,0 +1,61 @@
+{
+  "generated_at": "2026-11-29T02:07:24.221286+00:00",
+  "production_db_untouched_note": "Read-only SQLite backup used; operations executed strictly in /tmp clone.",
+  "production_size_before": 100007936,
+  "pre_upgrade_counts": {
+    "alembic_version": "0006_labops_personal_ai_v5",
+    "incidents": 6,
+    "server_access_requests": 9,
+    "v4_assistant_tasks": 0,
+    "v4_watch_rules": 0,
+    "v4_action_proposals": 3,
+    "v4_chat_sessions": 15,
+    "v4_chat_messages": 182,
+    "v5_execution_records": 0,
+    "v5_admin_decision_audits": 2
+  },
+  "post_upgrade_counts": {
+    "alembic_version": "0006_labops_personal_ai_v5",
+    "incidents": 6,
+    "server_access_requests": 9,
+    "v4_assistant_tasks": 0,
+    "v4_watch_rules": 0,
+    "v4_action_proposals": 3,
+    "v4_chat_sessions": 15,
+    "v4_chat_messages": 182,
+    "v5_execution_records": 0,
+    "v5_admin_decision_audits": 2
+  },
+  "working_context_clone_check": {
+    "existing_session_tested": "sess4-49be802614fe",
+    "legacy_summary_preserved": true,
+    "cas_version_after": 6
+  },
+  "operations_intel_clone_counts": {
+    "pending_approvals": 2,
+    "open_incidents": 4,
+    "actionable_tasks_reminders": 0,
+    "passive_monitoring": 0,
+    "completed_admin_actions": 5,
+    "active_gpu_workloads": 0,
+    "security_findings": 1,
+    "unresolved_or_unknown_executions": 0,
+    "total_actionable": 7
+  },
+  "work_history_summary_preview": "Dạ Sếp, em tổng hợp lịch sử vận hành theo khung `today_vn` (2026-11-29 00:00+07 -> 2026-11-29 09:07+07):\n• **Hành động & quyết định đã ghi nhận:**\n  1. Tool `inspect_member_detail` (OK): {\"evidence_id\": \"evd-2fe21851\", \"",
+  "pending_decisions_summary_preview": "Dạ Sếp, các đầu việc và quyết định đang chờ Sếp xử lý:\n1. Đơn SSH chờ duyệt: @khmt1601-truonggiang (`sshreq-7662bf6a09`)\n2. Đơn SSH chờ duyệt: @nguyenvanhuy1601 (`sshreq-63654a7605`)\n3. [P1] Quét hậu kiểm repo buivanchuo",
+  "rollback_policy_check": {
+    "default_v5_1_enabled": false,
+    "default_execution_ownership": "LEGACY_ACTIVE",
+    "v5_disabled_from_v51_active_state": "ROLLBACK_RESTRICTED",
+    "v5_disabled_allows_dispatch": false
+  },
+  "alembic_roundtrip_check": {
+    "before_version": "0006_labops_personal_ai_v5",
+    "after_downgrade_1_version": "0005_labops_personal_ai_v4",
+    "after_reupgrade_head_version": "0006_labops_personal_ai_v5",
+    "incidents_preserved": true,
+    "proposals_preserved": true,
+    "sessions_preserved": true
+  }
+}

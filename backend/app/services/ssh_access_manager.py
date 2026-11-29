@@ -500,6 +500,11 @@ def _build_posix_setup_script(
             f"    cp -f \"$PKG_ROOT/ssh/id_ed25519_{username}\" \"$HOME/.ssh/id_ed25519_{username}\"",
             f"    chmod 600 \"$HOME/.ssh/id_ed25519_{username}\"",
             f"    echo \"✅ Đã cài đặt khóa SSH: ~/.ssh/id_ed25519_{username}\"",
+            f"elif [ -f \"$HOME/.ssh/id_ed25519_{username}\" ]; then",
+            f"    chmod 600 \"$HOME/.ssh/id_ed25519_{username}\"",
+            f"    echo \"⚠️  Gói ZIP này không chứa khóa riêng mới (đã tải 1 lần trước đó). Đang giữ nguyên ~/.ssh/id_ed25519_{username} hiện có.\"",
+            "else",
+            f"    echo \"❌ Không tìm thấy khóa riêng ssh/id_ed25519_{username} trong gói ZIP (gói khóa 1 lần đã được tải trước đó). Vui lòng liên hệ Admin cấp lại khóa 1 chạm và tải lại gói ZIP mới!\" >&2",
             "fi",
         ])
 
@@ -1078,8 +1083,8 @@ class SshAccessManager:
     ) -> Dict[str, str]:
         """
         Tạo cặp khóa OpenSSH Ed25519 thật bằng /usr/bin/ssh-keygen.
-        - Nếu require_passphrase = True: bảo vệ private key bằng passphrase mạnh (mã hóa bcrypt/AES-256).
-        - Nếu require_passphrase = False: bỏ qua passphrase ("") để thành viên kết nối 1 chạm không cần nhập mật khẩu.
+        - Mặc định require_passphrase = True: bảo vệ private key bằng passphrase mạnh (mã hóa bcrypt/AES-256).
+        - Chỉ tắt khi Admin chủ động chọn require_passphrase = False (1 chạm).
         """
         ssh_keygen = shutil.which("ssh-keygen") or "/usr/bin/ssh-keygen"
         if not os.path.exists(ssh_keygen):
@@ -1291,6 +1296,7 @@ class SshAccessManager:
         temporary_password: Optional[str] = None,
         temp_password_expires_at: Optional[str] = None,
         ssh_login_user: Optional[str] = None,
+        has_passphrase: Optional[bool] = None,
     ) -> bytes:
         """
         Đóng gói toàn bộ thông tin cấu hình, script cài đặt và tài liệu vào 1 file ZIP:
@@ -1324,8 +1330,16 @@ class SshAccessManager:
         host_alias = f"labops-{username}"
         effective_ssh_user = (ssh_login_user or username).strip() or username
         has_priv = bool(private_key and private_key.strip())
+        effective_has_passphrase = (
+            bool(key_passphrase) if has_passphrase is None else bool(has_passphrase)
+        )
         wg_ip = wireguard_client_ip or "CHƯA CẤP"
         wg_ep = wireguard_endpoint or "CHƯA XÁC MINH"
+        secret_channel_note = (
+            "Được Admin cấp qua kênh riêng (**Separate-Channel Delivery**, KHÔNG nhúng trong tệp ZIP này)."
+            if effective_has_passphrase
+            else "Khóa SSH dùng chế độ **1 chạm (KHÔNG cần Passphrase mở khóa file key)**; chỉ cần **Mật khẩu tạm kích hoạt Workspace lần đầu** (lấy qua kênh riêng / trang bàn giao, KHÔNG nhúng trong tệp ZIP này)."
+        )
 
         ssh_config_content = _build_ssh_config_snippet(
             username=username,
@@ -1353,7 +1367,7 @@ Dành cho thành viên: **@{username}** | Workspace: **{workspace_name}**
 - **Địa chỉ VPN WireGuard của bạn**: `{wg_ip}`
 - **Endpoint VPN Server**: `{wg_ep}`
 - **Lệnh kết nối nhanh**: `ssh {host_alias}`
-- **Passphrase & Mật khẩu kích hoạt**: Được Admin cấp qua kênh riêng (**Separate-Channel Delivery**, KHÔNG nhúng trong tệp ZIP này).
+- **Passphrase & Mật khẩu kích hoạt**: {secret_channel_note}
 
 ---
 
@@ -1437,6 +1451,10 @@ $keyDest = Join-Path $sshDir "id_ed25519_{username}"
 if (Test-Path $keySrc) {{
     Copy-Item -Path $keySrc -Destination $keyDest -Force
     Write-Host "✅ Đã cài đặt khóa SSH: $keyDest" -ForegroundColor Green
+}} elseif (Test-Path $keyDest) {{
+    Write-Host "⚠️ Gói ZIP này không chứa khóa riêng mới (đã tải 1 lần trước đó). Đang giữ nguyên $keyDest hiện có." -ForegroundColor Yellow
+}} else {{
+    Write-Host "❌ Không tìm thấy khóa riêng ssh\\id_ed25519_{username} trong gói ZIP (gói khóa 1 lần đã được tải trước đó). Vui lòng liên hệ Admin cấp lại khóa 1 chạm và tải lại gói ZIP mới!" -ForegroundColor Red
 }}
 
 $configFile = Join-Path $sshDir "config"
@@ -1474,7 +1492,7 @@ Write-Host "👉 Kết nối ngay bằng lệnh: ssh {host_alias}" -ForegroundCo
             "wireguard_client_ip": wg_ip,
             "wireguard_endpoint": wg_ep,
             "has_private_key": has_priv,
-            "has_passphrase": bool(key_passphrase),
+            "has_passphrase": effective_has_passphrase,
             "separate_channel_secrets_required": True,
             "activation_required": True,
             "generated_at": _now_iso(),

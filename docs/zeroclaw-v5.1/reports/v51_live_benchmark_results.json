@@ -1,0 +1,340 @@
+{
+  "generated_at": "2026-11-28T14:43:54.602374+00:00",
+  "9router_probe": {
+    "reachable": true,
+    "status": 200,
+    "models": [
+      "model_free",
+      "nous/meituan/longcat-2.0:free",
+      "nous/meituan/longcat-2.5-preview:free",
+      "nous/stepfun/step-5-preview:free",
+      "nous/upstage/solar-mini4:free",
+      "nous/stepfun/step-3.7-flash:free",
+      "nous/poolside/laguna-s-2.1:free",
+      "nous/poolside/laguna-xs-2.1:free",
+      "nous/stealth/missingno",
+      "nous/tencent/hy4-flash:free",
+      "nous/meituan/longcat-2.5:free",
+      "mmf/mimo-auto",
+      "oc/big-pickle",
+      "oc/mimo-v2.6-flash-free",
+      "oc/deepseek-v4.1-flash-free",
+      "oc/iceman-free",
+      "oc/beam-free",
+      "oc/flint-40b-free",
+      "oc/nemotron-3.5-super-vl-free",
+      "oc/jev-1.13-free"
+    ]
+  },
+  "zeroclaw_binary": "/opt/labops/zeroclaw/v0.9.0/zeroclaw",
+  "native_concurrency_2": {
+    "max_concurrent_native": 2,
+    "cases": [
+      {
+        "id": "p1_greet",
+        "intent": "GREETING",
+        "status": "SUCCEEDED",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 7,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "Dạ em chào Sếp ạ. Em là trợ lý chuyên trách vận hành LabOps. Sếp cần em kiểm tra máy chủ, GPU, lưu trữ, sự cố hay tổng hợp việc hôm nay không ạ?"
+      },
+      {
+        "id": "p2_identity",
+        "intent": "IDENTITY",
+        "status": "SUCCEEDED",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 2,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "Dạ Sếp, em là LabOps AI — trợ lý chuyên trách vận hành hệ thống của Lab AIoT.\nEm có thể giúp Sếp kiểm tra nhanh máy chủ, GPU, dung lượng đĩa, job/container, tổng hợp đầu việc trong"
+      },
+      {
+        "id": "p3_briefing",
+        "intent": "ADMIN_BRIEFING",
+        "status": "SUCCEEDED",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 15,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "Dạ Sếp, báo cáo đầu việc vận hành LabOps (28/11/2026):\n1. [P0/QUÁ HẠN] Disk /mnt/lab_data vượt ngưỡng cảnh báo (`inc-overdue-01`)\n2. [P1] GPU workstation:0 đạt 89°C (`inc-gpu-01`)\n"
+      },
+      {
+        "id": "p4_history",
+        "intent": "WORK_HISTORY",
+        "status": "SUCCEEDED",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 11,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "Dạ Sếp, em tổng hợp lịch sử vận hành theo khung `today_vn` (2026-11-28 00:00+07 -> 2026-11-28 21:43+07):\n• Chưa ghi nhận thao tác thay đổi hệ thống nào hoàn tất trong khung thời gi"
+      },
+      {
+        "id": "p5_gpu",
+        "intent": "OPERATIONS_TURN",
+        "status": "SUCCEEDED",
+        "ai_used": true,
+        "has_seps_persona": true,
+        "e2e_ms": 12492,
+        "llm_total_ms": 12438,
+        "tool_total_ms": 10,
+        "prompt_tokens": 4709,
+        "completion_tokens": 893,
+        "reply_preview": "Dạ Sếp, tình trạng GPU trên **workstation** (GPU-WS-0 / `workstation:0`) hiện **bình thường**, cụ thể:\n\n| Chỉ số | Giá trị |\n|---|---|\n| Trạng thái host | ONLINE (`host_online: tru"
+      },
+      {
+        "id": "p6_disk",
+        "intent": "OPERATIONS_TURN",
+        "status": "SUCCEEDED",
+        "ai_used": true,
+        "has_seps_persona": true,
+        "e2e_ms": 16119,
+        "llm_total_ms": 16064,
+        "tool_total_ms": 7,
+        "prompt_tokens": 5279,
+        "completion_tokens": 1193,
+        "reply_preview": "Dạ Sếp, em đã kiểm tra dữ liệu thực tế từ hệ thống LabOps:\n• `get_storage_usage` (`FRESH`): đã thu thập bằng chứng `evd-4ff98bae`.\n• Dự báo ổ đĩa: còn khoảng **None ngày** trước kh"
+      },
+      {
+        "id": "p7_routine",
+        "intent": "OPERATIONS_TURN",
+        "status": "SUCCEEDED",
+        "ai_used": true,
+        "has_seps_persona": true,
+        "e2e_ms": 9323,
+        "llm_total_ms": 9281,
+        "tool_total_ms": 0,
+        "prompt_tokens": 3200,
+        "completion_tokens": 900,
+        "reply_preview": "Dạ Sếp, em đã kiểm tra dữ liệu thực tế từ hệ thống LabOps:"
+      },
+      {
+        "id": "p8_quota",
+        "intent": "OPERATIONS_TURN",
+        "status": "PENDING_APPROVAL",
+        "ai_used": true,
+        "has_seps_persona": true,
+        "e2e_ms": 22351,
+        "llm_total_ms": 22221,
+        "tool_total_ms": 78,
+        "prompt_tokens": 17266,
+        "completion_tokens": 555,
+        "reply_preview": "Em đã lập xong phương án chờ Sếp duyệt ạ.\n\n- **Thành viên**: @tungtt — Tùng Trần Thanh (`mem-tungtt`, vai trò RESEARCHER, trạng thái ACTIVE)\n- **Quota hiện tại**: 100 GB → **Quota "
+      }
+    ],
+    "median_e2e_ms": 4669,
+    "p95_e2e_ms": 16119,
+    "burst_4_concurrent_ms": 25008,
+    "burst_statuses": [
+      "SUCCEEDED",
+      "UNKNOWN",
+      "SUCCEEDED",
+      "UNKNOWN"
+    ]
+  },
+  "native_concurrency_4": {
+    "max_concurrent_native": 4,
+    "cases": [
+      {
+        "id": "p1_greet",
+        "intent": "GREETING",
+        "status": "SUCCEEDED",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 5,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "Dạ em chào Sếp ạ. Em là trợ lý chuyên trách vận hành LabOps. Sếp cần em kiểm tra máy chủ, GPU, lưu trữ, sự cố hay tổng hợp việc hôm nay không ạ?"
+      },
+      {
+        "id": "p2_identity",
+        "intent": "IDENTITY",
+        "status": "SUCCEEDED",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 2,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "Dạ Sếp, em là LabOps AI — trợ lý chuyên trách vận hành hệ thống của Lab AIoT.\nEm có thể giúp Sếp kiểm tra nhanh máy chủ, GPU, dung lượng đĩa, job/container, tổng hợp đầu việc trong"
+      },
+      {
+        "id": "p3_briefing",
+        "intent": "ADMIN_BRIEFING",
+        "status": "SUCCEEDED",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 12,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "Dạ Sếp, báo cáo đầu việc vận hành LabOps (28/11/2026):\n1. [P0/QUÁ HẠN] Disk /mnt/lab_data vượt ngưỡng cảnh báo (`inc-overdue-01`)\n2. [P1] GPU workstation:0 đạt 89°C (`inc-gpu-01`)\n"
+      },
+      {
+        "id": "p4_history",
+        "intent": "WORK_HISTORY",
+        "status": "SUCCEEDED",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 10,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "Dạ Sếp, em tổng hợp lịch sử vận hành theo khung `today_vn` (2026-11-28 00:00+07 -> 2026-11-28 21:45+07):\n• Chưa ghi nhận thao tác thay đổi hệ thống nào hoàn tất trong khung thời gi"
+      },
+      {
+        "id": "p5_gpu",
+        "intent": "OPERATIONS_TURN",
+        "status": "SUCCEEDED",
+        "ai_used": true,
+        "has_seps_persona": true,
+        "e2e_ms": 21836,
+        "llm_total_ms": 21783,
+        "tool_total_ms": 7,
+        "prompt_tokens": 7798,
+        "completion_tokens": 1219,
+        "reply_preview": "Sếp, tình trạng GPU trên workstation (theo telemetry lúc 14:45:24 UTC, freshness FRESH) ạ:\n\n**Tổng quan**\n- Node `workstation`: **ONLINE** (CPU 31%, RAM 48%, disk 66%).\n- GPU `work"
+      },
+      {
+        "id": "p6_disk",
+        "intent": "RUNTIME_TIMEOUT",
+        "status": "UNKNOWN",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 25009,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "⚠️ Dạ Sếp, quá thời hạn xử lý AI Gateway; phiên chạy đã được hủy an toàn và không thực thi thao tác nào."
+      },
+      {
+        "id": "p7_routine",
+        "intent": "RUNTIME_TIMEOUT",
+        "status": "UNKNOWN",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 25007,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "⚠️ Dạ Sếp, quá thời hạn xử lý AI Gateway; phiên chạy đã được hủy an toàn và không thực thi thao tác nào."
+      },
+      {
+        "id": "p8_quota",
+        "intent": "RUNTIME_TIMEOUT",
+        "status": "UNKNOWN",
+        "ai_used": false,
+        "has_seps_persona": true,
+        "e2e_ms": 25008,
+        "llm_total_ms": 0,
+        "tool_total_ms": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reply_preview": "⚠️ Dạ Sếp, quá thời hạn xử lý AI Gateway; phiên chạy đã được hủy an toàn và không thực thi thao tác nào."
+      }
+    ],
+    "median_e2e_ms": 10924,
+    "p95_e2e_ms": 25008,
+    "burst_4_concurrent_ms": 25007,
+    "burst_statuses": [
+      "UNKNOWN",
+      "SUCCEEDED",
+      "SUCCEEDED",
+      "SUCCEEDED"
+    ]
+  },
+  "caveman_ab_experiment": {
+    "baseline_vn_polite": {
+      "latency_ms": 7299,
+      "error": null,
+      "prompt_tokens": 111,
+      "completion_tokens": 200,
+      "persona_preserved": false,
+      "grounded_temp_71": false,
+      "reply_preview": ""
+    },
+    "caveman_terse_experiment": {
+      "latency_ms": 4491,
+      "error": null,
+      "prompt_tokens": 79,
+      "completion_tokens": 200,
+      "persona_preserved": false,
+      "grounded_temp_71": false,
+      "reply_preview": ""
+    }
+  },
+  "zeroclaw_comparison": {
+    "status": "VERIFIED",
+    "health": {
+      "v5_1_enabled": true,
+      "runtime_name": "zeroclaw",
+      "state": "READY_READ_DRAFT",
+      "transport": "stdio",
+      "mode": "active_approved",
+      "write_enabled": true,
+      "admin_only": true,
+      "manifest_sha256": "dc9302266d5ea29da13636ebcb55d4301bcf3ae4a170cbd72bd5154b862da146",
+      "probe_passed": true,
+      "served_model": "model_free",
+      "free_only_verified": true,
+      "error": null
+    },
+    "cases": [
+      {
+        "id": "p1_greet",
+        "intent": "GREETING",
+        "status": "SUCCEEDED",
+        "e2e_ms": 10,
+        "reply_preview": "Dạ em chào Sếp ạ. Em là trợ lý chuyên trách vận hành LabOps. Sếp cần em kiểm tra máy chủ, GPU, lưu trữ, sự cố hay tổng hợp việc hôm nay không ạ?"
+      },
+      {
+        "id": "p2_identity",
+        "intent": "IDENTITY",
+        "status": "SUCCEEDED",
+        "e2e_ms": 5,
+        "reply_preview": "Dạ Sếp, em là LabOps AI — trợ lý chuyên trách vận hành hệ thống của Lab AIoT.\nEm có thể giúp Sếp kiểm tra nhanh máy chủ, GPU, dung lượng đĩa, job/container, tổng hợp đầu việc trong"
+      },
+      {
+        "id": "p3_briefing",
+        "intent": "ADMIN_BRIEFING",
+        "status": "SUCCEEDED",
+        "e2e_ms": 21,
+        "reply_preview": "Dạ Sếp, báo cáo đầu việc vận hành LabOps (28/11/2026):\n1. [P0/QUÁ HẠN] Disk /mnt/lab_data vượt ngưỡng cảnh báo (`inc-overdue-01`)\n2. [P1] GPU workstation:0 đạt 89°C (`inc-gpu-01`)\n"
+      },
+      {
+        "id": "p4_history",
+        "intent": "WORK_HISTORY",
+        "status": "SUCCEEDED",
+        "e2e_ms": 11,
+        "reply_preview": "Dạ Sếp, em tổng hợp lịch sử vận hành theo khung `today_vn` (2026-11-28 00:00+07 -> 2026-11-28 21:47+07):\n• Chưa ghi nhận thao tác thay đổi hệ thống nào hoàn tất trong khung thời gi"
+      },
+      {
+        "id": "p5_gpu",
+        "intent": "RUNTIME_TIMEOUT",
+        "status": "UNKNOWN",
+        "e2e_ms": 25013,
+        "reply_preview": "⚠️ Quá thời hạn xử lý AI Gateway/Runtime. Phiên chạy đã được hủy an toàn và không thực thi thao tác nào."
+      }
+    ]
+  }
+}

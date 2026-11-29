@@ -8,7 +8,9 @@ import {
   extractV4ErrorMessage,
   formatAssistantRouteLabel,
   formatV4Scalar,
-  normalizeOutboxSummary
+  normalizeOutboxSummary,
+  requiresDashboardStepUp,
+  requiresTypedPhrase
 } from '../features/ai-assistant/components/assistant-v4-panel';
 
 describe('Assistant V4 Panel Safe Serialization & Outbox Normalization', () => {
@@ -98,5 +100,54 @@ describe('Assistant V4 Panel Safe Serialization & Outbox Normalization', () => {
     assert.equal(formatAssistantRouteLabel('v5_1_shadow'), 'LabOps Operations V5.1 (Shadow)');
     assert.equal(formatAssistantRouteLabel('v4'), 'LabOps Personal AI V4');
     assert.equal(formatAssistantRouteLabel(undefined), 'LabOps AI Assistant');
+  });
+
+  it('requires Step-Up and typed phrase consistently for V5.1 PLAN_V51 R3/R4 as well as V4/V5 proposals', () => {
+    assert.equal(
+      requiresDashboardStepUp({
+        policy_revision: 'v5.1',
+        unit_kind: 'PLAN_V51',
+        risk_tier: 'R2',
+        confirmation_mode: 'DASHBOARD_ONE_CLICK'
+      }),
+      false
+    );
+    assert.equal(
+      requiresDashboardStepUp({
+        policy_revision: 'v5.1',
+        unit_kind: 'PLAN_V51',
+        risk_tier: 'R3',
+        confirmation_mode: 'DASHBOARD_STEP_UP'
+      }),
+      true
+    );
+    assert.equal(
+      requiresDashboardStepUp({
+        policy_revision: 'v5.1',
+        unit_kind: 'PLAN_V51',
+        risk_tier: 'R4',
+        confirmation_mode: 'DASHBOARD_STEP_UP',
+        typed_phrase_required: 'CONFIRM DELETE tungtt'
+      }),
+      true
+    );
+    assert.equal(
+      requiresTypedPhrase({
+        policy_revision: 'v5.1',
+        unit_kind: 'PLAN_V51',
+        risk_tier: 'R4',
+        typed_phrase_required: 'CONFIRM DELETE tungtt'
+      }),
+      true
+    );
+    assert.equal(
+      requiresTypedPhrase({
+        policy_revision: 'v5.1',
+        unit_kind: 'PLAN_V51',
+        risk_tier: 'R3',
+        typed_phrase_required: null
+      }),
+      false
+    );
   });
 });

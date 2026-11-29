@@ -251,13 +251,17 @@ class AssistantV4Facade:
                 "error": "OWNERSHIP_FAIL_CLOSED",
                 "ownership": ownership,
             }
-        if getattr(self.config, "v5_1_enabled", False):
+        if getattr(self.config, "v5_1_enabled", False) or ownership in {"V51_SHADOW", "V51_STAGING", "V51_ACTIVE"}:
             return self.v51_router.handle_message(
                 text=text,
                 principal=principal,
                 channel=channel,
                 chat_id=chat_id or principal.zalo_user_id or principal.username,
+                bot_id=bot_id,
                 request_id=inbound_event_id,
+                inbound_event_id=inbound_event_id,
+                inbound_timestamp=inbound_timestamp,
+                reply_to_message_id=reply_to_message_id,
             )
         if ownership in {"V5_ACTIVE", "V5_SHADOW"}:
             return self.handle_natural_message_v5(
@@ -760,13 +764,17 @@ class AssistantV4Facade:
                 "ownership": ownership,
             }
 
-        if getattr(self.config, "v5_1_enabled", False):
+        if getattr(self.config, "v5_1_enabled", False) or ownership in {"V51_SHADOW", "V51_STAGING", "V51_ACTIVE"}:
             return self.v51_router.handle_message(
                 text=text,
                 principal=principal,
                 channel=channel,
                 chat_id=chat_id or principal.zalo_user_id or principal.username,
+                bot_id=bot_id,
                 request_id=inbound_event_id,
+                inbound_event_id=inbound_event_id,
+                inbound_timestamp=inbound_timestamp,
+                reply_to_message_id=reply_to_message_id,
             )
 
         clean = redact_text(str(text or "")).strip()

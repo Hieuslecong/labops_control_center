@@ -1183,6 +1183,8 @@ async def list_v5_decision_audits(
 class V51PlanApproveRequest(BaseModel):
     expected_plan_sha256: Optional[str] = None
     reason: str = "Approved via Dashboard one-click confirmation"
+    step_up_token: Optional[str] = None
+    typed_confirmation: Optional[str] = None
 
 
 class V51PlanCancelRequest(BaseModel):
@@ -1214,6 +1216,44 @@ async def get_v51_briefing(principal: Principal = Depends(require_admin)):
         incident_engine=v4.incidents,
         task_service=v4.tasks,
         service_context=v4.service_context,
+    )
+
+
+@router.get("/v5.1/work-history", summary="Lịch sử công việc vận hành theo khung thời gian (Chỉ Admin)")
+async def get_v51_work_history(
+    time_scope: str = Query(default="today_vn"),
+    principal: Principal = Depends(require_admin),
+):
+    from app.services.assistant_v5.operations_intel import get_admin_work_history
+
+    v4 = _require_v4()
+    return await asyncio.to_thread(
+        get_admin_work_history,
+        db_manager=v4.db,
+        telemetry_collector=v4.v51_router.telemetry,
+        incident_engine=v4.incidents,
+        task_service=v4.tasks,
+        service_context=v4.service_context,
+        time_scope=time_scope,
+    )
+
+
+@router.get("/v5.1/pending-decisions", summary="Đầu việc và quyết định chờ Admin xử lý (Chỉ Admin)")
+async def get_v51_pending_decisions(
+    time_scope: str = Query(default="today_vn"),
+    principal: Principal = Depends(require_admin),
+):
+    from app.services.assistant_v5.operations_intel import get_admin_pending_decisions
+
+    v4 = _require_v4()
+    return await asyncio.to_thread(
+        get_admin_pending_decisions,
+        db_manager=v4.db,
+        telemetry_collector=v4.v51_router.telemetry,
+        incident_engine=v4.incidents,
+        task_service=v4.tasks,
+        service_context=v4.service_context,
+        time_scope=time_scope,
     )
 
 
@@ -1249,10 +1289,12 @@ async def reject_get_v51_approve(plan_id: str, principal: Principal = Depends(re
     )
 
 
-@router.post("/v5.1/plans/{plan_id}/approve", summary="Xác nhận 1 lần qua Dashboard POST (Không cần OTP thủ công)")
+@router.post("/v5.1/plans/{plan_id}/approve", summary="Xác nhận 1 lần qua Dashboard POST (Không cần OTP thủ công; R3/R4 bắt buộc Step-Up)")
 async def approve_v51_action_plan(
     plan_id: str,
     payload: Optional[V51PlanApproveRequest] = None,
+    x_labops_step_up_token: Optional[str] = Header(default=None, alias="X-LabOps-Step-Up-Token"),
+    x_step_up_token: Optional[str] = Header(default=None, alias="X-Step-Up-Token"),
     principal: Principal = Depends(require_admin),
 ):
     from app.services.assistant_v5.plan_and_execution import approve_and_execute_v51_plan
@@ -1260,6 +1302,7 @@ async def approve_v51_action_plan(
     v4 = _require_v4()
     zp = _principal_to_zalo(principal)
     body = payload or V51PlanApproveRequest()
+    raw_step_up = (x_labops_step_up_token or x_step_up_token or body.step_up_token or "").strip() or None
     try:
         return await asyncio.to_thread(
             approve_and_execute_v51_plan,
@@ -1267,8 +1310,11 @@ async def approve_v51_action_plan(
             plan_id=plan_id,
             approver_principal=zp,
             expected_plan_sha256=body.expected_plan_sha256,
+            step_up_token=raw_step_up,
+            typed_confirmation=body.typed_confirmation or "",
             service_context=v4.service_context,
             incident_engine=v4.incidents,
+            broker=v4.v51_router.broker,
             mode=v4.v51_router.effective_mode(),
             write_enabled=bool(getattr(v4.config, "agent_write_enabled", False)),
             http_method="POST",

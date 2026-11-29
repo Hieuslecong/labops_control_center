@@ -438,6 +438,7 @@ class ZaloBotEngine:
                         }
             return {"success": True, "reply": self._cmd_v4_cancel(arg, principal), "command": "/cancel", "control": True}
 
+        is_v51 = bool(self.v4_facade is not None and getattr(self.v4_facade.config, "v5_1_enabled", False))
         if not text.startswith("/"):
             norm = self._strip_accents_lower(re.sub(r"[,.!?;:]+", " ", text))
             if norm in {"huy", "huy bo", "cancel", "/huy"} and principal.is_admin and self.v4_facade is not None:
@@ -445,6 +446,8 @@ class ZaloBotEngine:
                     principal.username,
                     chat_id=eff_chat if src == "dashboard" else str(principal.zalo_user_id or eff_chat),
                 )
+                if is_v51 and any(str(p.get("unit_kind") or "").upper() == "PLAN_V51" for p in pending_here):
+                    return None
                 if len(pending_here) > 1:
                     return {
                         "success": True,
@@ -475,18 +478,41 @@ class ZaloBotEngine:
                 )
                 if len(pending_here) == 1:
                     prop = pending_here[0]
-                    detail_txt = (
-                        self.v4_facade.approvals.render_v5_detail_view(prop)
-                        if hasattr(self.v4_facade.approvals, "render_v5_detail_view")
-                        else (
-                            "🔍 THÔNG SỐ KỸ THUẬT CHI TIẾT:\n"
-                            f"• Mã phiếu: {prop.get('action_id')}\n"
-                            f"• Hành động: {prop.get('action_type')} ({prop.get('risk_tier')})\n"
-                            f"• Đối tượng: {prop.get('target_type')} / {prop.get('target_id')}\n"
-                            f"• Trạng thái: {prop.get('state')} (v{prop.get('version')})\n"
-                            f"• Hết hạn: {prop.get('expires_at')}"
+                    if str(prop.get("unit_kind") or "").upper() == "PLAN_V51":
+                        plan_dict = prop.get("canonical_args") if isinstance(prop.get("canonical_args"), dict) else {}
+                        steps = plan_dict.get("steps") if isinstance(plan_dict.get("steps"), list) else []
+                        step_lines = [
+                            f"  {idx}. `{st.get('op')}` -> `{st.get('target_id')}`"
+                            for idx, st in enumerate(steps[:8], 1)
+                            if isinstance(st, dict)
+                        ]
+                        detail_parts = [
+                            "📋 CHI TIẾT PHƯƠNG ÁN V5.1 CHỜ DUYỆT",
+                            f"• Mã phương án: `{prop.get('action_id')}`",
+                            f"• Hành động chính: {prop.get('action_type')} ({prop.get('risk_tier')}) trên `{prop.get('target_id')}`",
+                            f"• Hình thức duyệt: {prop.get('confirmation_mode')}",
+                            f"• Hết hạn lúc: {prop.get('expires_at') or 'N/A'}",
+                        ]
+                        if plan_dict.get("impact_summary"):
+                            detail_parts.append(f"• Tác động: {plan_dict['impact_summary']}")
+                        if step_lines:
+                            detail_parts.append("• Các bước thực thi:\n" + "\n".join(step_lines))
+                        if prop.get("typed_phrase_required"):
+                            detail_parts.append(f"• Yêu cầu xác nhận R4 trên Dashboard: `{prop['typed_phrase_required']}`")
+                        detail_txt = "\n".join(detail_parts)
+                    else:
+                        detail_txt = (
+                            self.v4_facade.approvals.render_v5_detail_view(prop)
+                            if hasattr(self.v4_facade.approvals, "render_v5_detail_view")
+                            else (
+                                "🔍 THÔNG SỐ KỸ THUẬT CHI TIẾT:\n"
+                                f"• Mã phiếu: {prop.get('action_id')}\n"
+                                f"• Hành động: {prop.get('action_type')} ({prop.get('risk_tier')})\n"
+                                f"• Đối tượng: {prop.get('target_type')} / {prop.get('target_id')}\n"
+                                f"• Trạng thái: {prop.get('state')} (v{prop.get('version')})\n"
+                                f"• Hết hạn: {prop.get('expires_at')}"
+                            )
                         )
-                    )
                     return {
                         "success": True,
                         "reply": detail_txt,
@@ -745,7 +771,7 @@ class ZaloBotEngine:
                 ),
             }
 
-        if ownership == "V5_SHADOW":
+        if ownership in {"V5_SHADOW", "V51_SHADOW"}:
             ctrl_res = self._handle_exact_control_v5(
                 text=text,
                 cmd=cmd,
@@ -771,8 +797,8 @@ class ZaloBotEngine:
                 "command": cmd or "/ask",
                 "reply": str(res.get("reply") or ""),
                 "ai_used": bool(res.get("ai_used", False)),
-                "route": "v5_shadow",
-                "v4_route": "v5_shadow",
+                "route": "v5_1_shadow" if ownership == "V51_SHADOW" else "v5_shadow",
+                "v4_route": "v5_1_shadow" if ownership == "V51_SHADOW" else "v5_shadow",
                 "shadow_only": True,
                 "suppress_outbound": True,
                 "proposal": None,
@@ -782,7 +808,7 @@ class ZaloBotEngine:
                 "v4_session_id": res.get("session_id"),
             }
 
-        if ownership == "V5_ACTIVE":
+        if ownership in {"V5_ACTIVE", "V51_STAGING", "V51_ACTIVE"}:
             ctrl_res = self._handle_exact_control_v5(
                 text=text,
                 cmd=cmd,
@@ -816,22 +842,18 @@ class ZaloBotEngine:
             }
             if cmd in operational_slashes:
                 if getattr(self.v4_facade.config, "v5_1_enabled", False):
-                    res = self.v4_facade.handle_natural_message_v5(
-                        text=text,
+                    return self._dispatch_v5_message(
+                        nl_input=text,
+                        cmd=cmd,
                         principal=principal,
-                        channel=src,
-                        chat_id=eff_chat,
+                        sender_id=sender_id,
+                        src=src,
+                        eff_chat=eff_chat,
                         inbound_event_id=inbound_event_id,
                         inbound_timestamp=inbound_timestamp,
                         reply_to_message_id=reply_to_message_id,
+                        include_meta=True,
                     )
-                    return {
-                        "success": True,
-                        "command": cmd or "/ask",
-                        "reply": str(res.get("reply") or ""),
-                        "ai_used": bool(res.get("ai_used", False)),
-                        "meta": res,
-                    }
                 return self._create_operational_slash_proposal_v5(
                     cmd=cmd,
                     arg=arg,
@@ -852,57 +874,18 @@ class ZaloBotEngine:
                     "reply": "ℹ️ Thay đổi cài đặt trong V5 cần được xử lý qua quy trình xác nhận.",
                 }
 
-            if not self._check_ask_rate_limit(sender_id, limit=50 if principal.is_admin else 10):
-                return {
-                    "success": False,
-                    "error": "RATE_LIMITED",
-                    "suppress_outbound": True,
-                    "reply": "⏳ Bạn đã gửi quá nhiều yêu cầu AI. Vui lòng thử lại sau 1 phút.",
-                    "command": cmd or "/ask",
-                }
-
-            nl_input = arg if cmd == "/ask" else text
-            res = self.v4_facade.handle_natural_message_v5(
-                text=nl_input,
+            return self._dispatch_v5_message(
+                nl_input=arg if cmd == "/ask" else text,
+                cmd=cmd,
                 principal=principal,
-                channel=src,
-                chat_id=eff_chat,
+                sender_id=sender_id,
+                src=src,
+                eff_chat=eff_chat,
                 inbound_event_id=inbound_event_id,
                 inbound_timestamp=inbound_timestamp,
                 reply_to_message_id=reply_to_message_id,
+                include_meta=False,
             )
-            if res.get("ai_used"):
-                self.quota_ledger.record_ai_request()
-            if res.get("error") == "FORBIDDEN" or res.get("forbidden"):
-                return {
-                    "success": False,
-                    "error": "FORBIDDEN",
-                    "suppress_outbound": src != "zalo",
-                    "reply": str(res.get("reply") or "⛔ Không có quyền thực hiện."),
-                    "command": cmd or "/ask",
-                }
-            route_val = res.get("route", "v5")
-            intent_val = res.get("intent")
-            sess_val = res.get("session_id")
-            return {
-                "success": True,
-                "command": cmd or "/ask",
-                "reply": str(res.get("reply") or ""),
-                "ai_used": bool(res.get("ai_used", False)),
-                "route": route_val,
-                "v4_route": route_val,
-                "intent": intent_val,
-                "v4_intent": intent_val,
-                "session_id": sess_val,
-                "v4_session_id": sess_val,
-                "tool_traces": res.get("tool_traces", []),
-                "outcome_kind": res.get("outcome_kind"),
-                "outcome_verified": bool(res.get("outcome_verified", False)),
-                "read_bundle_executed": bool(res.get("read_bundle_executed", False)),
-                "proposal": res.get("proposal"),
-                "dm_notifications": res.get("dm_notifications") or [],
-                "re_presented": bool(res.get("re_presented", False)),
-            }
 
         known_cmds = {
             "/start",
@@ -1212,16 +1195,138 @@ class ZaloBotEngine:
 
     # ---------------- Command Handlers ----------------
 
+    def _dispatch_v5_message(
+        self,
+        *,
+        nl_input: str,
+        cmd: str,
+        principal: ZaloPrincipal,
+        sender_id: str,
+        src: str,
+        eff_chat: str,
+        inbound_event_id: Optional[str],
+        inbound_timestamp: Optional[datetime],
+        reply_to_message_id: Optional[str],
+        include_meta: bool = False,
+    ) -> Dict[str, Any]:
+        """Unified V5/V5.1 dispatch preserving rate limit, quota accounting, RBAC errors, and plan/proposal metadata."""
+        if not self._check_ask_rate_limit(sender_id, limit=50 if principal.is_admin else 10):
+            return {
+                "success": False,
+                "error": "RATE_LIMITED",
+                "suppress_outbound": True,
+                "reply": "⏳ Bạn đã gửi quá nhiều yêu cầu AI. Vui lòng thử lại sau 1 phút.",
+                "command": cmd or "/ask",
+            }
+
+        res = self.v4_facade.handle_natural_message_v5(
+            text=nl_input,
+            principal=principal,
+            channel=src,
+            chat_id=eff_chat,
+            inbound_event_id=inbound_event_id,
+            inbound_timestamp=inbound_timestamp,
+            reply_to_message_id=reply_to_message_id,
+        )
+        if res.get("ai_used"):
+            self.quota_ledger.record_ai_request()
+        if res.get("error") == "FORBIDDEN" or res.get("forbidden"):
+            return {
+                "success": False,
+                "error": "FORBIDDEN",
+                "suppress_outbound": src != "zalo",
+                "reply": str(res.get("reply") or "⛔ Không có quyền thực hiện."),
+                "command": cmd or "/ask",
+            }
+
+        plan_obj = res.get("plan") if isinstance(res.get("plan"), dict) else None
+        prop_meta = res.get("proposal") if isinstance(res.get("proposal"), dict) else None
+        plan_aid = str((plan_obj or {}).get("plan_id") or res.get("proposal_id") or "").strip()
+        if prop_meta is None and plan_obj is not None and plan_aid:
+            inner_plan = plan_obj.get("plan") if isinstance(plan_obj.get("plan"), dict) else {}
+            steps = inner_plan.get("steps") if isinstance(inner_plan.get("steps"), list) else []
+            first_target = next(
+                (str(st.get("target_id") or "") for st in steps if isinstance(st, dict) and st.get("target_id")),
+                "",
+            )
+            prop_meta = {
+                "action_id": plan_aid,
+                "unit_kind": "PLAN_V51",
+                "risk_tier": plan_obj.get("risk_tier") or "R2",
+                "confirmation_mode": plan_obj.get("confirmation_mode") or "DASHBOARD_ONE_CLICK",
+                "target_id": first_target,
+                "routed_to_dm": False,
+            }
+
+        route_val = res.get("route", "v5")
+        intent_val = res.get("intent")
+        sess_val = res.get("session_id")
+        task_result = res.get("task_result") if isinstance(res.get("task_result"), dict) else {}
+        goal_ledger = res.get("goal_ledger") or task_result.get("goals") or []
+
+        out: Dict[str, Any] = {
+            "success": True,
+            "command": cmd or "/ask",
+            "reply": str(res.get("reply") or ""),
+            "ai_used": bool(res.get("ai_used", False)),
+            "route": route_val,
+            "v4_route": route_val,
+            "intent": intent_val,
+            "v4_intent": intent_val,
+            "session_id": sess_val,
+            "v4_session_id": sess_val,
+            "tool_traces": res.get("tool_traces", []),
+            "outcome_kind": res.get("outcome_kind"),
+            "outcome_verified": bool(res.get("outcome_verified", False)),
+            "read_bundle_executed": bool(res.get("read_bundle_executed", False)),
+            "proposal": prop_meta,
+            "proposal_id": res.get("proposal_id") or (prop_meta.get("action_id") if isinstance(prop_meta, dict) else None),
+            "plan": plan_obj,
+            "plans": res.get("plans"),
+            "goal_ledger": goal_ledger,
+            "routine_executions": res.get("routine_executions") or [],
+            "dm_notifications": res.get("dm_notifications") or [],
+            "re_presented": bool(res.get("re_presented", False)),
+            "suppress_outbound": bool(res.get("suppress_outbound", False)),
+            "response_version": res.get("response_version"),
+            "detail_level": res.get("detail_level"),
+        }
+        if include_meta:
+            out["meta"] = res
+        return out
+
     def _cmd_start(self, principal: ZaloPrincipal) -> str:
         ownership = self._resolve_v5_ownership()
         is_v4 = self.v4_facade is not None and getattr(self.v4_facade.config, "enabled", False)
-        if ownership == "V5_ACTIVE":
+        if ownership in {"V51_STAGING", "V51_ACTIVE"}:
+            ver_label = "LabOps Personal AI Agent V5.1 (Adaptive Contextual Operations)"
+            if principal.is_admin:
+                return (
+                    f"🚀 Chào mừng Sếp (@{principal.username}) đến với {ver_label}!\n\n"
+                    "Em là trợ lý vận hành hệ thống của Lab AIoT — hỗ trợ kiểm tra nhanh máy chủ, GPU, dung lượng đĩa, "
+                    "job/container, sự cố, báo cáo công việc ngày và lập phương án quản trị để Sếp xác nhận một lần trên Dashboard (không dùng OTP).\n"
+                    "Sếp gõ `/help` để xem danh sách lệnh chi tiết ạ."
+                )
+            return (
+                f"🚀 Xin chào @{principal.username} ({principal.role}) đến với {ver_label}.\n\n"
+                "Trợ lý chỉ phục vụ vận hành hệ thống LabOps trong phạm vi quyền được cấp. "
+                "Gõ `/help` để xem danh sách lệnh phù hợp."
+            )
+        if ownership == "V51_SHADOW":
+            ver_label = "LabOps Personal AI Agent V5.1 (Shadow Mode)"
+            if principal.is_admin:
+                return (
+                    f"🚀 Chào mừng Sếp (@{principal.username}) đến với {ver_label}!\n\n"
+                    "Em đang chạy ở chế độ quan sát V5.1 Shadow (chỉ đọc & mô phỏng đề xuất, không tự động thực thi thay đổi hệ thống).\n"
+                    "Sếp gõ `/help` để xem danh sách lệnh chi tiết ạ."
+                )
+        if ownership in {"V5_ACTIVE", "V51_STAGING", "V51_ACTIVE"}:
             ver_label = "LabOps Personal AI Agent V5 (System-Aware Governed Agentic RAG)"
             extra = (
                 " Hỗ trợ truy xuất tri thức RAG có bằng chứng, xác nhận thao tác bằng tiếng Việt tự nhiên qua DM 1-1 "
                 "(không cần OTP / `/confirm`) và Dashboard Step-Up cho thao tác rủi ro cao."
             )
-        elif ownership == "V5_SHADOW":
+        elif ownership in {"V5_SHADOW", "V51_SHADOW"}:
             ver_label = "LabOps Personal AI Agent V5 (Shadow Mode)"
             extra = " Đang chạy chế độ quan sát V5 Shadow (không thực thi tự động)."
         else:
@@ -1239,9 +1344,12 @@ class ZaloBotEngine:
 
     def _cmd_help(self, principal: ZaloPrincipal) -> str:
         ownership = self._resolve_v5_ownership()
-        is_v5 = ownership in {"V5_ACTIVE", "V5_SHADOW"}
+        is_v51 = ownership in {"V51_SHADOW", "V51_STAGING", "V51_ACTIVE"}
+        is_v5 = ownership in {"V5_ACTIVE", "V5_SHADOW"} or is_v51
         is_v4 = self.v4_facade is not None and getattr(self.v4_facade.config, "enabled", False)
-        if is_v5:
+        if is_v51:
+            title = f"📖 DANH SÁCH LỆNH LABOPS PERSONAL AI V5.1 ({principal.role}):"
+        elif is_v5:
             title = f"📖 DANH SÁCH LỆNH LABOPS PERSONAL AI V5 ({principal.role}):"
         elif is_v4:
             title = f"📖 DANH SÁCH LỆNH LABOPS PERSONAL AI V4 ({principal.role}):"
@@ -1254,7 +1362,15 @@ class ZaloBotEngine:
             if c in {"/security", "/requests", "/who"} and not principal.is_admin:
                 continue
             lines.append(f"• {c}: {desc}")
-        if is_v5:
+        if is_v51:
+            if principal.is_admin:
+                lines.append(
+                    "\nDạ trong V5.1, Sếp chỉ cần nhắn tiếng Việt tự nhiên cho em để kiểm tra hoặc lập phương án, "
+                    "rồi xác nhận 1 lần trên Dashboard (không dùng OTP hay `/confirm`); thao tác R3/R4 xác thực Step-Up trên Dashboard ạ."
+                )
+            else:
+                lines.append("\nQuyền dữ liệu được kiểm soát chặt tại backend theo vai trò tài khoản LabOps.")
+        elif is_v5:
             lines.append(
                 "\nTrong V5, anh/chị chỉ cần nhắn tiếng Việt tự nhiên để xác nhận/hủy đề xuất (không cần mã OTP hay `/confirm`); "
                 "thao tác rủi ro cao xác thực qua Dashboard Step-Up."

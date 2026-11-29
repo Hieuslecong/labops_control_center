@@ -151,6 +151,9 @@ ExecutionOwnershipState = Literal[
     "LEGACY_ACTIVE",
     "V5_SHADOW",
     "V5_ACTIVE",
+    "V51_SHADOW",
+    "V51_STAGING",
+    "V51_ACTIVE",
     "MIGRATION_IN_PROGRESS",
     "EMERGENCY_DISABLED",
     "ROLLBACK_RESTRICTED",
@@ -241,7 +244,7 @@ class AssistantV4Config(BaseModel):
     def effective_zeroclaw_mode(self) -> Literal["off", "shadow", "read_only", "proposal_only", "active_approved"]:
         if not self.zeroclaw_enabled or self.agent_runtime != "zeroclaw":
             return "off"
-        if self.enforce_v5_ownership_policy() == "V5_SHADOW":
+        if self.enforce_v5_ownership_policy() in {"V5_SHADOW", "V51_SHADOW"}:
             return "shadow"
         return self.zeroclaw_mode
 
@@ -259,6 +262,9 @@ class AssistantV4Config(BaseModel):
             "LEGACY_ACTIVE",
             "V5_SHADOW",
             "V5_ACTIVE",
+            "V51_SHADOW",
+            "V51_STAGING",
+            "V51_ACTIVE",
             "MIGRATION_IN_PROGRESS",
             "EMERGENCY_DISABLED",
             "ROLLBACK_RESTRICTED",
@@ -273,16 +279,23 @@ class AssistantV4Config(BaseModel):
             self.v5_ever_activated = True
             if self.v5_shadow_mode is not None:
                 eff_shadow = bool(self.v5_shadow_mode)
-            elif state == "V5_ACTIVE":
+            elif state in {"V5_ACTIVE", "V51_STAGING", "V51_ACTIVE"}:
                 eff_shadow = False
             else:
                 eff_shadow = bool(self.shadow_mode)
-            if eff_shadow or state == "V5_SHADOW":
+            if state in {"V51_SHADOW", "V51_STAGING", "V51_ACTIVE"}:
+                if eff_shadow or state == "V51_SHADOW":
+                    self.execution_ownership = "V51_SHADOW"
+                elif state == "V51_STAGING":
+                    self.execution_ownership = "V51_STAGING"
+                else:
+                    self.execution_ownership = "V51_ACTIVE"
+            elif eff_shadow or state == "V5_SHADOW":
                 self.execution_ownership = "V5_SHADOW"
             else:
                 self.execution_ownership = "V5_ACTIVE"
-        elif state in {"V5_ACTIVE", "V5_SHADOW"}:
-            # v5_enabled was turned OFF while ownership previously moved to V5 -> restrict fallback
+        elif state in {"V5_ACTIVE", "V5_SHADOW", "V51_SHADOW", "V51_STAGING", "V51_ACTIVE"}:
+            # v5_enabled was turned OFF while ownership previously moved to V5/V5.1 -> restrict fallback
             self.v5_ever_activated = True
             self.execution_ownership = "ROLLBACK_RESTRICTED"
         elif self.v5_ever_activated and state == "LEGACY_ACTIVE":
@@ -291,11 +304,11 @@ class AssistantV4Config(BaseModel):
 
     def is_v5_runtime_active(self) -> bool:
         eff = self.enforce_v5_ownership_policy()
-        return eff == "V5_ACTIVE" and bool(self.v5_enabled)
+        return eff in {"V5_ACTIVE", "V51_STAGING", "V51_ACTIVE"} and bool(self.v5_enabled)
 
     def allows_ai_operational_dispatch(self) -> bool:
         eff = self.enforce_v5_ownership_policy()
-        return eff in {"LEGACY_ACTIVE", "V5_ACTIVE"}
+        return eff in {"LEGACY_ACTIVE", "V5_ACTIVE", "V51_STAGING", "V51_ACTIVE"}
 
 
 def _env_bool(name: str) -> Optional[bool]:
@@ -377,14 +390,17 @@ def load_assistant_v4_config(config_path: Optional[str] = None) -> AssistantV4Co
             "LEGACY_ACTIVE",
             "V5_SHADOW",
             "V5_ACTIVE",
+            "V51_SHADOW",
+            "V51_STAGING",
+            "V51_ACTIVE",
             "MIGRATION_IN_PROGRESS",
             "EMERGENCY_DISABLED",
             "ROLLBACK_RESTRICTED",
         }:
             raise ValueError(f"Unsupported ASSISTANT_V5_EXECUTION_OWNERSHIP: {ownership_env!r}")
         cfg.execution_ownership = ownership_env  # type: ignore[assignment]
-        # Explicit V5_ACTIVE ownership env is not hijacked by legacy V4 shadow_mode unless V5 shadow is explicitly requested
-        if ownership_env == "V5_ACTIVE" and v5_sh_env is None and cfg.v5_shadow_mode is None:
+        # Explicit active ownership env is not hijacked by legacy V4 shadow_mode unless V5 shadow is explicitly requested
+        if ownership_env in {"V5_ACTIVE", "V51_STAGING", "V51_ACTIVE"} and v5_sh_env is None and cfg.v5_shadow_mode is None:
             cfg.v5_shadow_mode = False
 
     zc_mode = (os.getenv("LABOPS_ZEROCLAW_MODE") or "").strip().lower()

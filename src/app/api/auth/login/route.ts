@@ -1,7 +1,7 @@
 import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
 import { timingSafeEqual } from 'node:crypto';
-import { validateSameOriginMutation } from '@/app/api/labops/_lib';
+import { shouldUseSecureCookie, validateSameOriginMutation } from '@/app/api/labops/_lib';
 import { MAX_SESSION_TTL_SECONDS, signSessionCookieToken } from '@/lib/session-token';
 
 export async function POST(request: Request) {
@@ -96,7 +96,7 @@ export async function POST(request: Request) {
       const cookieStore = await cookies();
       cookieStore.set('labops_session', accessToken, {
         httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
+        secure: shouldUseSecureCookie(request),
         sameSite: 'lax',
         path: '/',
         maxAge
@@ -154,7 +154,7 @@ export async function POST(request: Request) {
     const cookieStore = await cookies();
     cookieStore.set('labops_session', sessionToken, {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
+      secure: shouldUseSecureCookie(request),
       sameSite: 'lax',
       path: '/',
       maxAge: MAX_SESSION_TTL_SECONDS

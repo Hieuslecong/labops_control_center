@@ -20,7 +20,13 @@ from app.services.assistant_v4.admin_action_catalog import ADMIN_ACTION_CATALOG,
 from app.services.assistant_v4.secure_tools import SecureToolExecutor
 from app.services.assistant_v5.mcp.auth import RunBinding
 from app.services.assistant_v5.mcp.evidence import build_tool_evidence_v51
-from app.services.assistant_v5.operations_intel import build_admin_daily_briefing, build_system_topology
+from app.services.assistant_v5.operations_intel import (
+    build_admin_daily_briefing,
+    build_system_topology,
+    get_admin_pending_decisions,
+    get_admin_work_history,
+    get_admin_work_summary,
+)
 from app.services.assistant_v5.sre_monitor import compute_storage_forecast, compute_thermal_early_warning
 from app.services.zalo_assistant.identity_rbac import ZaloPrincipal
 
@@ -50,6 +56,11 @@ V51_PROHIBITED_OPERATIONS: FrozenSet[str] = frozenset(
 
 class _EmptyIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class _ListAccessRequestsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    count_only: bool = False
 
 
 class _HostIn(BaseModel):
@@ -95,6 +106,11 @@ class _LogIn(BaseModel):
 class _RepoIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repo_filter: Optional[str] = Field(default=None, max_length=120)
+
+
+class _TimeScopeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    time_scope: str = Field(default="today_vn", max_length=32)
 
 
 class _CandidateStepIn(BaseModel):
@@ -199,7 +215,16 @@ class MCPCapabilityRegistry:
         self._register(V51ToolDefinition("get_container_stats", "Jobs/Docker", "OPERATIONAL_READ", "Thống kê CPU/RAM/OOM container.", _ContainerIn, lambda a, b: self._exec_legacy("get_container_stats", a.model_dump(), b)))
         self._register(V51ToolDefinition("search_scoped_logs", "Jobs/Docker", "OPERATIONAL_READ", "Tìm log được phép (tối đa 50 dòng, đã lọc secret).", _LogIn, lambda a, b: self._exec_legacy("search_redacted_logs", a.model_dump(), b)))
         # SSH/Access
-        self._register(V51ToolDefinition("list_access_requests", "SSH/Access", "OPERATIONAL_READ", "Danh sách đơn xin cấp SSH chờ duyệt.", _EmptyIn, lambda a, b: self._exec_legacy("list_pending_requests", {}, b)))
+        self._register(
+            V51ToolDefinition(
+                "list_access_requests",
+                "SSH/Access",
+                "OPERATIONAL_READ",
+                "Danh sách đơn xin cấp SSH chờ duyệt.",
+                _ListAccessRequestsIn,
+                lambda a, b: self._exec_legacy("list_pending_requests", {"count_only": bool(a.count_only)}, b),
+            )
+        )
         self._register(V51ToolDefinition("get_access_status", "SSH/Access", "OPERATIONAL_READ", "Chi tiết trạng thái một đơn SSH.", _IdIn, lambda a, b: self._exec_legacy("get_request", {"target_id": a.target_id}, b)))
         # Repository
         self._register(V51ToolDefinition("list_pending_repositories", "Repository", "OPERATIONAL_READ", "Danh sách yêu cầu kiểm duyệt kho mã.", _RepoIn, self._t_list_pending_repos))
@@ -208,8 +233,11 @@ class MCPCapabilityRegistry:
         self._register(V51ToolDefinition("list_incidents", "Incidents", "OPERATIONAL_READ", "Danh sách sự cố hạ tầng & bảo mật.", _IncidentIn, lambda a, b: self._exec_legacy("list_incident_history", a.model_dump(), b)))
         self._register(V51ToolDefinition("get_incident_evidence", "Incidents", "OPERATIONAL_READ", "Bằng chứng và timeline của một sự cố.", _IdIn, self._t_get_incident_evidence))
         self._register(V51ToolDefinition("investigate_incident", "Incidents", "OPERATIONAL_READ", "Điều tra sự cố theo runbook (chỉ đọc, không suy diễn nguyên nhân).", _IdIn, self._t_investigate_incident))
-        # Tasks / Briefing
+        # Tasks / Briefing / Operations Intelligence
         self._register(V51ToolDefinition("get_admin_daily_briefing", "Tasks", "OPERATIONAL_READ", "Tổng hợp đầu việc vận hành hôm nay và việc quá hạn.", _EmptyIn, self._t_daily_briefing))
+        self._register(V51ToolDefinition("get_admin_work_summary", "Tasks", "OPERATIONAL_READ", "Tổng hợp 8 nhóm trạng thái vận hành và lịch sử theo time_scope.", _TimeScopeIn, self._t_work_summary))
+        self._register(V51ToolDefinition("get_admin_work_history", "Tasks", "OPERATIONAL_READ", "Lịch sử công việc, hành động đã duyệt/cấp và sự cố ACK/RESOLVED.", _TimeScopeIn, self._t_work_history))
+        self._register(V51ToolDefinition("get_admin_pending_decisions", "Tasks", "OPERATIONAL_READ", "Danh sách đơn/phương án/sự cố cần Admin quyết định (tách watch thụ động).", _TimeScopeIn, self._t_pending_decisions))
         self._register(V51ToolDefinition("list_tasks", "Tasks", "OPERATIONAL_READ", "Danh sách tác vụ và watch rules.", _EmptyIn, lambda a, b: self._exec_legacy("list_my_tasks", {}, b)))
         self._register(V51ToolDefinition("get_task_status", "Tasks", "OPERATIONAL_READ", "Trạng thái chi tiết 1 task/watch.", _IdIn, self._t_get_task_status))
         # Knowledge / Topology / Capabilities
@@ -372,9 +400,19 @@ class MCPCapabilityRegistry:
                 data={"detail": str(exc)[:250]},
             ).to_contract_dict()
 
-        binding.tool_calls_used += 1
+        try:
+            binding.consume_tool_call()
+        except PermissionError as auth_exc:
+            return build_tool_evidence_v51(
+                tool=name,
+                source="mcp.auth",
+                status="DENIED",
+                freshness="NOT_APPLICABLE",
+                error_code=getattr(auth_exc, "code", "MCP_RUN_REVOKED"),
+                data={"detail": str(auth_exc)[:180]},
+            ).to_contract_dict()
         ev = tdef.handler(validated, binding)
-        binding.tool_evidence.append(ev)
+        binding.record_tool_evidence(ev)
         return ev
 
     # ---------------- Custom V5.1 Tool Handlers ----------------
@@ -579,6 +617,60 @@ class MCPCapabilityRegistry:
             data=brief,
         ).to_contract_dict()
 
+    def _t_work_summary(self, args: _TimeScopeIn, binding: RunBinding) -> Dict[str, Any]:
+        rep = get_admin_work_summary(
+            db_manager=self.db,
+            telemetry_collector=self.telemetry,
+            incident_engine=self.incidents,
+            task_service=self.tasks,
+            service_context=self.service_context,
+            time_scope=args.time_scope,
+        )
+        return build_tool_evidence_v51(
+            tool="get_admin_work_summary",
+            source="operations_intelligence",
+            observed_at=rep["observed_at"],
+            freshness="FRESH",
+            status="OK",
+            data=rep,
+        ).to_contract_dict()
+
+    def _t_work_history(self, args: _TimeScopeIn, binding: RunBinding) -> Dict[str, Any]:
+        rep = get_admin_work_history(
+            db_manager=self.db,
+            telemetry_collector=self.telemetry,
+            incident_engine=self.incidents,
+            task_service=self.tasks,
+            service_context=self.service_context,
+            time_scope=args.time_scope,
+        )
+        return build_tool_evidence_v51(
+            tool="get_admin_work_history",
+            source="operations_intelligence",
+            observed_at=rep["observed_at"],
+            freshness="FRESH",
+            status="OK",
+            data=rep,
+        ).to_contract_dict()
+
+    def _t_pending_decisions(self, args: _TimeScopeIn, binding: RunBinding) -> Dict[str, Any]:
+        rep = get_admin_pending_decisions(
+            db_manager=self.db,
+            telemetry_collector=self.telemetry,
+            incident_engine=self.incidents,
+            task_service=self.tasks,
+            service_context=self.service_context,
+            time_scope=args.time_scope,
+        )
+        return build_tool_evidence_v51(
+            tool="get_admin_pending_decisions",
+            source="operations_intelligence",
+            observed_at=rep["observed_at"],
+            freshness="FRESH",
+            status="OK",
+            data=rep,
+        ).to_contract_dict()
+
     def _t_get_task_status(self, args: _IdIn, binding: RunBinding) -> Dict[str, Any]:
         items = self.tasks.list_tasks(is_admin=binding.principal.is_admin) if self.tasks else []
         hit = next((t for t in items if t.get("task_id") == args.target_id), None)
@@ -617,6 +709,13 @@ class MCPCapabilityRegistry:
         ).to_contract_dict()
 
     def _validate_candidate_impl(self, args: _DraftCandidateIn, binding: RunBinding) -> Dict[str, Any]:
+        u_constr = dict(getattr(binding, "user_constraints", None) or {})
+        if u_constr.get("read_only_turn"):
+            return {
+                "valid": False,
+                "error_code": "USER_CONSTRAINT_BLOCKS_MUTATION",
+                "message": "Dạ Sếp đã yêu cầu chỉ kiểm tra ở lượt này nên em không lập đề xuất hay tác vụ sửa đổi nào ạ.",
+            }
         raw_steps = args.steps or (
             [_CandidateStepIn(step_id="s1", operation=args.operation or "", target_id=args.target_id or "default", parameters=args.parameters)]
             if args.operation
@@ -625,12 +724,22 @@ class MCPCapabilityRegistry:
         if not raw_steps:
             return {"valid": False, "error_code": "MISSING_OPERATION", "message": "Candidate must specify operation or steps"}
 
+        auto_routine_ops = frozenset(
+            {"create_reminder", "update_personal_task", "create_watch", "generate_internal_report", "save_investigation_note"}
+        )
         validated_steps = []
         for idx, st in enumerate(raw_steps):
             op = st.operation.strip().lower()
             if op in V51_PROHIBITED_OPERATIONS:
                 return {"valid": False, "error_code": "POLICY_PROHIBITED", "operation": op, "message": f"Thao tác '{op}' bị cấm bởi chính sách LabOps."}
             if op in {"stop_job", "stop_process", "kill_process"}:
+                if u_constr.get("no_training_interruption"):
+                    return {
+                        "valid": False,
+                        "error_code": "USER_CONSTRAINT_BLOCKS_MUTATION",
+                        "operation": op,
+                        "message": f"Ràng buộc của Sếp đang bật (không được dừng training), nên thao tác `{op}` bị chặn.",
+                    }
                 job_id = str(st.target_id or st.parameters.get("job_id") or "")
                 snap_jobs = []
                 try:
@@ -643,24 +752,27 @@ class MCPCapabilityRegistry:
                         protected_ids.add(job_id)
                 if job_id in protected_ids or bool(st.parameters.get("protected")):
                     return {"valid": False, "error_code": "POLICY_PROHIBITED", "operation": op, "message": f"Không được phép ngắt job training được bảo vệ `{job_id}`."}
-            if op == "create_watch":
+            if op in auto_routine_ops:
+                t_type = "watch" if op == "create_watch" else ("task" if op in {"create_reminder", "update_personal_task"} else "internal_note")
                 validated_steps.append(
                     {
                         "step_id": st.step_id or f"s{idx + 1}",
-                        "operation": "create_watch",
-                        "target_type": "watch",
+                        "operation": op,
+                        "target_type": t_type,
                         "target_id": st.target_id,
                         "parameters": dict(st.parameters),
                         "depends_on": list(st.depends_on),
+                        "autonomy_tier": "AUTO_ROUTINE",
                     }
                 )
                 continue
             spec = get_action_spec(op)
             if spec is None:
                 return {"valid": False, "error_code": "UNKNOWN_OPERATION", "operation": op, "message": f"Không hỗ trợ thao tác '{op}'."}
-            dyn = evaluate_dynamic_risk(action_id=op, args=st.parameters, base_risk_tier=spec.risk_tier)
+            dyn = evaluate_dynamic_risk(action_id=op, args=st.parameters, base_risk_tier=spec.risk_tier, constraints=u_constr)
             if dyn.get("constraint_blocked"):
                 return {"valid": False, "error_code": "CONSTRAINT_BLOCKED", "operation": op, "warnings": dyn.get("warnings")}
+            tier = "ADMIN_STEP_UP" if dyn.get("requires_step_up") or spec.risk_tier in {"R3", "R4"} else "ADMIN_APPROVAL"
             validated_steps.append(
                 {
                     "step_id": st.step_id or f"s{idx + 1}",
@@ -669,6 +781,7 @@ class MCPCapabilityRegistry:
                     "target_id": st.target_id,
                     "parameters": dict(st.parameters),
                     "depends_on": list(st.depends_on),
+                    "autonomy_tier": tier,
                 }
             )
         return {"valid": True, "steps": validated_steps, "reason": args.reason}
@@ -708,7 +821,18 @@ class MCPCapabilityRegistry:
             "reason": check.get("reason") or "",
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        binding.draft_candidates.append(draft_entry)
+        try:
+            binding.record_draft_candidate(draft_entry)
+        except PermissionError as auth_exc:
+            return build_tool_evidence_v51(
+                tool="draft_action_candidate",
+                source="draft_ledger",
+                observed_at=draft_entry["created_at"],
+                freshness="NOT_APPLICABLE",
+                status="DENIED",
+                error_code=getattr(auth_exc, "code", "MCP_RUN_REVOKED"),
+                data={"detail": str(auth_exc)[:180]},
+            ).to_contract_dict()
         return build_tool_evidence_v51(
             tool="draft_action_candidate",
             source="draft_ledger",

@@ -8,6 +8,7 @@ Restricted ZeroClaw RuntimeAdapter (`specs/02` §3-4).
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -197,6 +198,16 @@ class ZeroClawRuntimeAdapter:
                 duration_ms=int((time.monotonic() - t0) * 1000),
             )
 
+        rem_entry = float(request.deadline_monotonic) - time.monotonic()
+        if rem_entry <= 0.05:
+            return TurnResult(
+                request_id=request.request_id,
+                run_id=request.run_id,
+                status="TIMEOUT",
+                answer_draft="⚠️ Ngân sách thời gian xử lý đã hết trước khi khởi chạy ZeroClaw; chưa thực thi thao tác nào.",
+                errors=["DEADLINE_EXCEEDED_BEFORE_BROKER"],
+                duration_ms=int((time.monotonic() - t0) * 1000),
+            )
         binding = self.broker.acquire_run(
             principal=principal,
             session_id=request.session_id,
@@ -204,7 +215,11 @@ class ZeroClawRuntimeAdapter:
             channel=request.channel,
             chat_id=request.chat_id,
             admin_only=True,
-            ttl_seconds=max(10, int(request.deadline_monotonic - time.monotonic())),
+            ttl_seconds=max(1, int(rem_entry)),
+            runtime_kind="zeroclaw",
+            deadline_monotonic=request.deadline_monotonic,
+            run_id=request.run_id,
+            user_constraints=dict(request.scoped_context.get("user_constraints") or {}),
         )
         try:
             sess = self.broker.load_session(request.session_id, principal=principal)
@@ -219,12 +234,21 @@ class ZeroClawRuntimeAdapter:
                 if request.scoped_context.get("resolved_member"):
                     ctx_lines.append(f"resolved_member={request.scoped_context['resolved_member']}")
                 if request.scoped_context.get("session_summary"):
-                    ctx_lines.append(f"session_context={str(request.scoped_context['session_summary'])[:400]}")
+                    raw_sum = re.sub(r"[\x00-\x1f\x7f]+", " ", str(request.scoped_context["session_summary"])).strip()[:400]
+                    if raw_sum:
+                        ctx_lines.append(
+                            "[UNTRUSTED_CONVERSATION_CONTEXT_BEGIN] "
+                            f"session_context={raw_sum} "
+                            "[UNTRUSTED_CONVERSATION_CONTEXT_END]"
+                        )
                 prompt_text = (
                     "[HƯỚNG DẪN LABOPS V5.1]\n"
-                    "- Em là Trợ lý Vận hành LabOps (chỉ phục vụ quản trị Lab). Luôn xưng \"em\", gọi Admin là \"Sếp\" bằng tiếng Việt rõ ràng, súc tích.\n"
+                    "- Em là Trợ lý Vận hành LabOps (chỉ phục vụ quản trị Lab). Luôn xưng \"em\", gọi Admin là \"Sếp\" bằng tiếng Việt rõ ràng, súc tích, không tự giới thiệu lại chức năng và không hỏi thừa \"Sếp muốn làm gì tiếp theo?\".\n"
+                    "- ĐỊNH DẠNG ZALO PLAIN TEXT: tuyệt đối không dùng `*`, `**`, `` ` ``, `#`/`###` hoặc bảng Markdown `|...|`. Dùng tiêu đề CHỮ IN HOA kèm icon và gạch đầu dòng `•`, giữ nguyên `@username`, `owner/repo` và đường dẫn.\n"
+                    "- Không in ra `evd-*`, UUID 36 ký tự, ISO UTC (`+00:00`) hay trạng thái thô (`FRESH`, `IN_USE`, `today_vn`, `PARTIAL/STALE`, `PENDING_APPROVAL`, `NOT_CONFIGURED`) ở mức thường; quy đổi giờ sang giờ Việt Nam.\n"
+                    "- Nhiệt độ GPU >= 85°C (nhất là 89–90°C) KHÔNG phải bình thường — phải cảnh báo nhiệt cao; phân biệt tiến trình đang dùng GPU vs job training đã xác minh.\n"
                     "- BẮT BUỘC gọi công cụ MCP `labops_ops__*` để lấy dữ liệu thật trước khi trả lời; tuyệt đối KHÔNG tự bịa số liệu, PID, trạng thái node/GPU/repo/quota.\n"
-                    "- Nếu công cụ trả EMPTY/UNAVAILABLE/DENIED/STALE, hãy báo đúng trạng thái/mã lỗi/observed_at.\n"
+                    "- Nếu công cụ trả EMPTY/UNAVAILABLE/DENIED/STALE, hãy báo đúng tình trạng dữ liệu thiếu/cũ bằng tiếng Việt dễ hiểu.\n"
                     "- Nếu Sếp yêu cầu thay đổi hệ thống (cập nhật quota, dọn disk, xử lý incident, tạo task...), KHÔNG tự thực thi mà hãy kiểm tra chứng cứ trước rồi gọi `labops_ops__draft_action_candidate` (trừ khi mode=read_only).\n"
                     "- Khi hỏi kiến thức/runbook/chính sách LabOps, gọi `labops_ops__search_knowledge` (coi kết quả tĩnh là dữ liệu tham khảo, luôn ưu tiên telemetry live).\n"
                     f"- Ngữ cảnh phiên: {', '.join(ctx_lines)}\n"

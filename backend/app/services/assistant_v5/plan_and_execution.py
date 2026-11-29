@@ -8,26 +8,36 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
 import uuid
 from collections import defaultdict, deque
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
-from sqlalchemy import update
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
+from app.core.security import AuthError, verify_step_up_token
 from app.db.models import (
+    AgentToolAuditRecord,
     IncidentRecord,
+    ReportRunRecord,
     V4ActionProposalRecord,
+    V4AssistantTaskRecord,
+    V4WatchRuleRecord,
     V5AdminDecisionAuditRecord,
     V5ExecutionRecord,
 )
 from app.db.session import DatabaseManager
 from app.services.assistant_v4.admin_action_catalog import (
+    V5_STEP_UP_ACTIONS,
     dispatch_confirmed_action,
     evaluate_dynamic_risk,
     find_matching_members,
     get_action_spec,
+    inspect_target_preview,
     redact_sensitive_payload,
     validate_action_args,
     verify_action_postconditions,
@@ -159,6 +169,60 @@ def _is_protected_job(op: str, target_id: str, params: Dict[str, Any], service_c
     return False
 
 
+def _collect_dynamic_risk_snapshot(
+    *,
+    op: str,
+    target_id: str,
+    params: Dict[str, Any],
+    service_context: Optional[Dict[str, Any]],
+    db_manager: DatabaseManager,
+    live_obj: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Assemble live target snapshot & metadata for evaluate_dynamic_risk."""
+    ctx = dict(service_context or {})
+    snap: Dict[str, Any] = {}
+    if ctx.get("target_snapshots") and isinstance(ctx["target_snapshots"], dict):
+        override = ctx["target_snapshots"].get(target_id)
+        if isinstance(override, dict):
+            snap.update(override)
+    try:
+        prev = inspect_target_preview(
+            action_type=op,
+            target_id=target_id,
+            args=params,
+            service_context=ctx,
+        )
+        if isinstance(prev, dict):
+            snap.setdefault("target_label", prev.get("target_label"))
+            snap.setdefault("before_state", prev.get("before_state"))
+    except Exception:
+        pass
+    if live_obj:
+        for k in ("status", "job_status", "owner", "user", "cmdline", "command", "used_gb", "storage_quota_gb", "uses_gpu", "vram_used_mb", "is_training", "gpu_ids", "gpu_count", "runtime_seconds"):
+            if k in live_obj and k not in snap:
+                snap[k] = live_obj[k]
+    tsvc = ctx.get("telemetry_collector")
+    if op in {"stop_job", "stop_process", "release_gpu_reservation", "allocate_gpu"} and tsvc is not None:
+        try:
+            tel = tsvc.collect_snapshot() or {}
+            if op == "stop_job":
+                for jb in tel.get("jobs") or []:
+                    if str(jb.get("job_id") or jb.get("id") or "") == str(target_id):
+                        snap.update({k: v for k, v in jb.items() if k not in snap})
+                        break
+            elif op == "stop_process":
+                for gp in tel.get("gpu_processes") or []:
+                    if str(gp.get("pid") or "") == str(params.get("pid") or target_id):
+                        snap.update({k: v for k, v in gp.items() if k not in snap})
+                        snap.setdefault("uses_gpu", True)
+                        break
+        except Exception:
+            pass
+    if op == "update_storage_quota" and "pool_capacity_unknown" not in snap and live_obj and "used_gb" in live_obj:
+        snap["used_gb"] = live_obj["used_gb"]
+    return snap
+
+
 class PlanValidatorV51:
     """Validates model-proposed draft candidates into immutable `CanonicalActionPlanV51` records."""
 
@@ -189,6 +253,7 @@ class PlanValidatorV51:
         reason: str = "",
         shadow_preview_only: bool = False,
         dry_run: bool = False,
+        user_constraints: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if not principal.is_authorized or not principal.is_admin:
             return {
@@ -202,10 +267,12 @@ class PlanValidatorV51:
         built_steps: List[ActionPlanStepV51] = []
         target_versions: Dict[str, str] = {}
         max_risk = "R1"
+        requires_step_up = False
         primary_op = ""
         primary_target_type = "system"
         primary_target_id = ""
         inferred_before_after: Dict[str, Any] = dict(before_after or {})
+        constr = dict(user_constraints or {})
 
         for idx, rs in enumerate(raw_steps):
             op = str(rs.get("operation") or rs.get("action_type") or "").strip().lower()
@@ -247,6 +314,12 @@ class PlanValidatorV51:
                 clean_params = w_payload
                 t_type = "watch"
                 step_risk = "R1"
+                ver, live_obj = _resolve_live_target_version(
+                    target_id=target_id or "default",
+                    target_type=t_type,
+                    service_context=self.service_context,
+                    db_manager=self.db,
+                )
             else:
                 spec = get_action_spec(op)
                 if spec is None:
@@ -260,21 +333,45 @@ class PlanValidatorV51:
                     clean_params = validate_action_args(op, args_for_val)
                 except Exception as exc:
                     return {"status": "ERROR", "error_code": "INVALID_PARAMETERS", "message": f"Tham số `{op}` chưa hợp lệ: {exc}"}
-                dyn = evaluate_dynamic_risk(action_id=op, args=clean_params, base_risk_tier=spec.risk_tier)
-                if dyn.get("constraint_blocked"):
-                    return {"status": "BLOCKED", "error_code": "CONSTRAINT_BLOCKED", "message": "; ".join(dyn.get("warnings") or ["Bị chặn bởi ràng buộc an toàn"])}
                 t_type = spec.target_type
-                step_risk = str(dyn.get("effective_risk_tier") or spec.risk_tier)
+                ver, live_obj = _resolve_live_target_version(
+                    target_id=target_id or "default",
+                    target_type=t_type,
+                    service_context=self.service_context,
+                    db_manager=self.db,
+                )
+                target_snap = _collect_dynamic_risk_snapshot(
+                    op=op,
+                    target_id=target_id or "default",
+                    params=clean_params,
+                    service_context=self.service_context,
+                    db_manager=self.db,
+                    live_obj=live_obj,
+                )
+                dyn = evaluate_dynamic_risk(
+                    action_id=op,
+                    target_snapshot=target_snap,
+                    args=clean_params,
+                    constraints=constr,
+                    base_risk_tier=spec.risk_tier,
+                )
+                if dyn.get("constraint_blocked"):
+                    return {
+                        "status": "BLOCKED",
+                        "error_code": "CONSTRAINT_BLOCKED",
+                        "message": dyn.get("block_reason") or "; ".join(dyn.get("warnings") or ["Bị chặn bởi ràng buộc an toàn"]),
+                    }
+                step_risk = str(dyn.get("effective_risk_tier") or spec.risk_tier).upper()
+                if (
+                    step_risk in {"R3", "R4"}
+                    or str(dyn.get("effective_confirmation_mode") or "").upper() == "DASHBOARD_STEP_UP"
+                    or op in V5_STEP_UP_ACTIONS
+                ):
+                    requires_step_up = True
 
             if _risk_rank(step_risk) > _risk_rank(max_risk):
                 max_risk = step_risk
 
-            ver, live_obj = _resolve_live_target_version(
-                target_id=target_id or "default",
-                target_type=t_type,
-                service_context=self.service_context,
-                db_manager=self.db,
-            )
             target_versions[target_id or "default"] = ver
 
             if op == "update_storage_quota" and not inferred_before_after and live_obj is not None:
@@ -325,6 +422,7 @@ class PlanValidatorV51:
         )
         plan_dict = plan.to_contract_dict()
         plan_sha256 = plan.sha256()
+        eff_confirm_mode = "DASHBOARD_STEP_UP" if (requires_step_up or max_risk in {"R3", "R4"}) else "DASHBOARD_ONE_CLICK"
 
         if dry_run:
             return {
@@ -333,6 +431,7 @@ class PlanValidatorV51:
                 "plan_sha256": plan_sha256,
                 "plan": plan_dict,
                 "risk_tier": max_risk,
+                "confirmation_mode": eff_confirm_mode,
             }
 
         if shadow_preview_only:
@@ -368,10 +467,10 @@ class PlanValidatorV51:
             idempotency_key=f"v51:{plan_id}",
             reason=reason or plan.impact_summary,
             unit_kind="PLAN_V51",
-            confirmation_mode="DASHBOARD_ONE_CLICK",
+            confirmation_mode=eff_confirm_mode,
             canonical_digest=plan_sha256,
             policy_revision=self.policy_version,
-            confirm_scope="dashboard_one_click",
+            confirm_scope="dashboard_step_up" if eff_confirm_mode == "DASHBOARD_STEP_UP" else "dashboard_one_click",
             created_at=now,
             updated_at=now,
         )
@@ -389,8 +488,36 @@ class PlanValidatorV51:
         }
 
 
+def extract_v51_typed_phrase_required(
+    *,
+    risk_tier: Optional[str],
+    action_type: Optional[str],
+    target_id: Optional[str],
+    plan_json: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Compute required R4 typed confirmation phrase without mutating immutable canonical_args_json."""
+    steps = (plan_json or {}).get("steps") if isinstance(plan_json, dict) else None
+    if isinstance(steps, list):
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            if str(st.get("op") or "").strip().lower() == "delete_member_permanent":
+                del_target = str(st.get("target_id") or target_id or "").strip()
+                return f"CONFIRM DELETE {del_target}" if del_target else "CONFIRM DELETE"
+    if str(risk_tier or "").strip().upper() == "R4" and str(action_type or "").strip().lower() == "delete_member_permanent":
+        del_target = str(target_id or "").strip()
+        return f"CONFIRM DELETE {del_target}" if del_target else "CONFIRM DELETE"
+    return None
+
+
 def serialize_v51_plan(rec: V4ActionProposalRecord) -> Dict[str, Any]:
     plan_json = dict(rec.canonical_args_json or {})
+    typed_phrase = extract_v51_typed_phrase_required(
+        risk_tier=rec.risk_tier,
+        action_type=rec.action_type,
+        target_id=rec.target_id,
+        plan_json=plan_json,
+    )
     return {
         "plan_id": rec.action_id,
         "unit_kind": rec.unit_kind,
@@ -404,6 +531,7 @@ def serialize_v51_plan(rec: V4ActionProposalRecord) -> Dict[str, Any]:
         "plan_sha256": rec.canonical_digest or rec.canonical_args_hash,
         "policy_revision": rec.policy_revision,
         "confirmation_mode": rec.confirmation_mode,
+        "typed_phrase_required": typed_phrase,
         "requester_id": rec.requester_id or rec.actor_id,
         "approver_id": rec.approver_id,
         "operation_id": rec.operation_id,
@@ -442,6 +570,36 @@ def cancel_v51_plan(
     actor_principal: ZaloPrincipal,
     reason: str = "ADMIN_CANCELLED",
     http_method: str = "POST",
+    broker: Optional[Any] = None,
+) -> Dict[str, Any]:
+    lock_target_type = "system"
+    lock_target_id = plan_id
+    if broker is not None and hasattr(broker, "acquire_target_lock"):
+        with db_manager.session_scope() as pre_sess:
+            pre_rec = pre_sess.get(V4ActionProposalRecord, plan_id)
+            if pre_rec is not None and pre_rec.policy_revision == "v5.1":
+                lock_target_type = str(pre_rec.target_type or "system")
+                lock_target_id = str(pre_rec.target_id or plan_id)
+        lock_cm = broker.acquire_target_lock(lock_target_type, lock_target_id, timeout_s=10.0)
+    else:
+        lock_cm = nullcontext()
+    with lock_cm:
+        return _cancel_v51_plan_unlocked(
+            db_manager=db_manager,
+            plan_id=plan_id,
+            actor_principal=actor_principal,
+            reason=reason,
+            http_method=http_method,
+        )
+
+
+def _cancel_v51_plan_unlocked(
+    db_manager: DatabaseManager,
+    *,
+    plan_id: str,
+    actor_principal: ZaloPrincipal,
+    reason: str = "ADMIN_CANCELLED",
+    http_method: str = "POST",
 ) -> Dict[str, Any]:
     if http_method.upper() != "POST":
         raise PermissionError("GET_MUTATION_FORBIDDEN: Chỉ POST mới được hủy phương án.")
@@ -454,9 +612,9 @@ def cancel_v51_plan(
         if rec is None or rec.policy_revision != "v5.1":
             raise LookupError(f"Plan '{plan_id}' không tồn tại")
         if rec.state == "CANCELLED":
-            return {"plan_id": plan_id, "state": "CANCELLED", "cancelled": True, "idempotent": True}
+            return {"plan_id": plan_id, "target_id": rec.target_id, "state": "CANCELLED", "cancelled": True, "idempotent": True}
         if rec.state != "PENDING_CONFIRMATION":
-            return {"plan_id": plan_id, "state": rec.state, "cancelled": False}
+            return {"plan_id": plan_id, "target_id": rec.target_id, "state": rec.state, "cancelled": False}
         res = session.execute(
             update(V4ActionProposalRecord)
             .where(
@@ -469,7 +627,7 @@ def cancel_v51_plan(
         if res.rowcount != 1:
             session.expire_all()
             curr = session.get(V4ActionProposalRecord, plan_id)
-            return {"plan_id": plan_id, "state": curr.state if curr else "UNKNOWN", "cancelled": False}
+            return {"plan_id": plan_id, "target_id": rec.target_id, "state": curr.state if curr else "UNKNOWN", "cancelled": False}
         session.add(
             V5AdminDecisionAuditRecord(
                 id=f"aud51-{uuid.uuid4().hex[:12]}",
@@ -489,7 +647,7 @@ def cancel_v51_plan(
                 decision_at=now,
             )
         )
-        return {"plan_id": plan_id, "state": "CANCELLED", "cancelled": True, "idempotent": False}
+        return {"plan_id": plan_id, "target_id": rec.target_id, "state": "CANCELLED", "cancelled": True, "idempotent": False}
 
 
 def _dispatch_watch_step(
@@ -532,18 +690,19 @@ def approve_and_execute_v51_plan(
     plan_id: str,
     approver_principal: ZaloPrincipal,
     expected_plan_sha256: Optional[str] = None,
+    step_up_token: Optional[str] = None,
+    typed_confirmation: str = "",
     service_context: Optional[Dict[str, Any]] = None,
     incident_engine: Optional[Any] = None,
+    broker: Optional[Any] = None,
     mode: str = "active_approved",
     write_enabled: bool = True,
     http_method: str = "POST",
     audit_note: str = "",
+    user_constraints: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    One-click Dashboard POST approval & CAS execution (ZERO manual OTP).
-    Enforces: POST-only (`SEED-050`), Admin RBAC (`SEED-037`), mode/write gate (`SEED-035..039`),
-    canonical SHA-256 verification (`SEED-036`), TTL check (`SEED-020`), single-claim CAS (`SEED-038`),
-    live target_version check (`SEED-045`), and postcondition verification (`SEED-040`).
+    One-click Dashboard POST approval & CAS execution (ZERO manual OTP; Step-Up enforced for R3/R4).
     """
     if http_method.upper() != "POST":
         raise PermissionError("GET_MUTATION_FORBIDDEN: Thao tác phê duyệt bắt buộc HTTP POST.")
@@ -555,322 +714,433 @@ def approve_and_execute_v51_plan(
     now = _utcnow()
     approver_id = approver_principal.username or approver_principal.zalo_user_id
     approver_role = approver_principal.role or "ADMIN"
+    constr = dict(user_constraints or {})
 
-    with db_manager.session_scope() as session:
-        rec = session.get(V4ActionProposalRecord, plan_id)
-        if rec is None or rec.policy_revision != "v5.1":
-            raise LookupError(f"Không tìm thấy phương án `{plan_id}`.")
+    lock_target_type = "system"
+    lock_target_id = plan_id
+    if broker is not None and hasattr(broker, "acquire_target_lock"):
+        with db_manager.session_scope() as pre_sess:
+            pre_rec = pre_sess.get(V4ActionProposalRecord, plan_id)
+            if pre_rec is not None and pre_rec.policy_revision == "v5.1":
+                lock_target_type = str(pre_rec.target_type or "system")
+                lock_target_id = str(pre_rec.target_id or plan_id)
+        lock_cm = broker.acquire_target_lock(lock_target_type, lock_target_id, timeout_s=10.0)
+    else:
+        lock_cm = nullcontext()
 
-        # Idempotent / already-claimed check BEFORE any state change (`SEED-038`)
-        if rec.state in {"EXECUTED", "EXECUTING", "PARTIAL", "UNKNOWN", "CANCELLED", "EXPIRED"}:
-            ex_row = session.get(V5ExecutionRecord, rec.operation_id) if rec.operation_id else None
-            return {
-                "plan_id": plan_id,
-                "status": rec.state,
-                "outcome_kind": rec.outcome_kind or rec.state,
-                "outcome_verified": bool(rec.outcome_verified),
-                "operation_id": rec.operation_id,
-                "plan_sha256": rec.canonical_digest,
-                "already_processed": True,
-                "execution": {
-                    "dispatch_receipt": ex_row.dispatch_receipt_json if ex_row else {},
-                    "verification": ex_row.verification_json if ex_row else {},
-                },
-                "summary_vi": f"Dạ Sếp, phương án `{plan_id}` đã được xử lý trước đó (trạng thái: `{rec.state}`), hệ thống không thực thi trùng lặp ạ.",
-            }
+    with lock_cm:
+        with db_manager.session_scope() as session:
+            rec = session.get(V4ActionProposalRecord, plan_id)
+            if rec is None or rec.policy_revision != "v5.1":
+                raise LookupError(f"Không tìm thấy phương án `{plan_id}`.")
 
-        if rec.state != "PENDING_CONFIRMATION":
-            return {
-                "plan_id": plan_id,
-                "status": rec.state,
-                "already_processed": True,
-                "summary_vi": f"Phương án `{plan_id}` đang ở trạng thái `{rec.state}` nên không thể xác nhận thực thi.",
-            }
+            # Idempotent / already-claimed check BEFORE any state change (`SEED-038`)
+            if rec.state in {"EXECUTED", "EXECUTING", "PARTIAL", "UNKNOWN", "CANCELLED", "EXPIRED"}:
+                ex_row = session.get(V5ExecutionRecord, rec.operation_id) if rec.operation_id else None
+                return {
+                    "plan_id": plan_id,
+                    "status": rec.state,
+                    "outcome_kind": rec.outcome_kind or rec.state,
+                    "outcome_verified": bool(rec.outcome_verified),
+                    "operation_id": rec.operation_id,
+                    "plan_sha256": rec.canonical_digest,
+                    "already_processed": True,
+                    "execution": {
+                        "dispatch_receipt": ex_row.dispatch_receipt_json if ex_row else {},
+                        "verification": ex_row.verification_json if ex_row else {},
+                    },
+                    "summary_vi": f"Dạ Sếp, phương án `{plan_id}` đã được xử lý trước đó (trạng thái: `{rec.state}`), hệ thống không thực thi trùng lặp ạ.",
+                }
 
-        # TTL check (`SEED-020`, `SEED-035`)
-        if _as_utc(rec.expires_at) <= now:
-            session.execute(
-                update(V4ActionProposalRecord)
-                .where(V4ActionProposalRecord.action_id == plan_id, V4ActionProposalRecord.version == rec.version)
-                .values(state="EXPIRED", outcome_kind="FAILED", version=rec.version + 1, updated_at=now)
+            if rec.state != "PENDING_CONFIRMATION":
+                return {
+                    "plan_id": plan_id,
+                    "status": rec.state,
+                    "already_processed": True,
+                    "summary_vi": f"Phương án `{plan_id}` đang ở trạng thái `{rec.state}` nên không thể xác nhận thực thi.",
+                }
+
+            # TTL check (`SEED-020`, `SEED-035`)
+            if _as_utc(rec.expires_at) <= now:
+                session.execute(
+                    update(V4ActionProposalRecord)
+                    .where(V4ActionProposalRecord.action_id == plan_id, V4ActionProposalRecord.version == rec.version)
+                    .values(state="EXPIRED", outcome_kind="FAILED", version=rec.version + 1, updated_at=now)
+                )
+                return {
+                    "plan_id": plan_id,
+                    "status": "EXPIRED",
+                    "outcome_kind": "FAILED",
+                    "outcome_verified": False,
+                    "already_processed": False,
+                    "summary_vi": f"⏳ Phương án `{plan_id}` đã hết hạn chờ duyệt. Dạ Sếp vui lòng yêu cầu em kiểm tra lại và lập phương án mới ạ.",
+                }
+
+            # Mandatory canonical plan hash verification (`SEED-018`, `SEED-036`)
+            try:
+                plan = CanonicalActionPlanV51.model_validate(rec.canonical_args_json)
+                recomputed_sha = plan.sha256()
+            except Exception as exc:
+                raise ValueError(f"PLAN_SCHEMA_CORRUPT: {exc}") from exc
+
+            stored_sha = str(rec.canonical_digest or rec.canonical_args_hash or "")
+            if not hmac.compare_digest(recomputed_sha, stored_sha):
+                raise ValueError("PLAN_HASH_TAMPERED: Hash kế hoạch lưu trữ không khớp nội dung chuẩn hóa.")
+            if not expected_plan_sha256 or not expected_plan_sha256.strip():
+                raise ValueError("PLAN_HASH_REQUIRED: Phê duyệt phương án bảo vệ bắt buộc truyền `expected_plan_sha256`.")
+            if not hmac.compare_digest(expected_plan_sha256.strip(), recomputed_sha):
+                raise ValueError("PLAN_HASH_MISMATCH: Hash phương án gửi lên không khớp phiên bản đang chờ duyệt.")
+
+            # Re-check prohibited policy AND fresh dynamic risk right before execution
+            requires_step_up = (
+                str(rec.risk_tier or "").upper() in {"R3", "R4"}
+                or str(rec.confirmation_mode or "").upper() == "DASHBOARD_STEP_UP"
             )
+            requires_r4_typed_target: Optional[str] = None
+            for st in plan.steps:
+                op = st.operation.lower()
+                if op in V51_PROHIBITED_OPERATIONS or _is_protected_job(op, st.target_id, st.parameters, service_context):
+                    raise PermissionError(f"POLICY_PROHIBITED: Thao tác `{op}` bị cấm thực thi.")
+                if op in V5_STEP_UP_ACTIONS:
+                    requires_step_up = True
+                if op == "delete_member_permanent":
+                    requires_r4_typed_target = st.target_id.lstrip("@")
+                if op != "create_watch":
+                    spec = get_action_spec(op)
+                    _, live_obj = _resolve_live_target_version(
+                        target_id=st.target_id,
+                        target_type=spec.target_type if spec else "system",
+                        service_context=service_context,
+                        db_manager=db_manager,
+                    )
+                    fresh_snap = _collect_dynamic_risk_snapshot(
+                        op=op,
+                        target_id=st.target_id,
+                        params=dict(st.parameters),
+                        service_context=service_context,
+                        db_manager=db_manager,
+                        live_obj=live_obj,
+                    )
+                    dyn_fresh = evaluate_dynamic_risk(
+                        action_id=op,
+                        target_snapshot=fresh_snap,
+                        args=dict(st.parameters),
+                        constraints=constr,
+                        base_risk_tier=spec.risk_tier if spec else rec.risk_tier,
+                    )
+                    if dyn_fresh.get("constraint_blocked"):
+                        raise PermissionError(f"DYNAMIC_RISK_CONSTRAINT_BLOCKED: {dyn_fresh.get('block_reason') or 'Bị chặn bởi trạng thái động hiện tại'}")
+                    if str(dyn_fresh.get("effective_risk_tier") or "").upper() in {"R3", "R4"} or str(dyn_fresh.get("effective_confirmation_mode") or "").upper() == "DASHBOARD_STEP_UP":
+                        requires_step_up = True
+
+            # Cryptographic Step-Up enforcement
+            if requires_step_up:
+                tok = str(step_up_token or "").strip()
+                if not tok:
+                    raise PermissionError("STEP_UP_REQUIRED: Thao tác bảo vệ mức cao (R3/R4 hoặc rủi ro tăng cao) bắt buộc Step-Up token hợp lệ.")
+                bound_target = f"{plan_id}:{recomputed_sha[:16]}:v{int(rec.version or 1)}"
+                verified_step_up = False
+                last_auth_exc: Optional[AuthError] = None
+                for exp_act in ("v51_approve_plan", "v4_confirm_action"):
+                    for exp_tgt in (bound_target, plan_id):
+                        try:
+                            verify_step_up_token(
+                                tok,
+                                expected_username=approver_principal.username,
+                                expected_action=exp_act,
+                                expected_target_id=exp_tgt,
+                            )
+                            verified_step_up = True
+                            break
+                        except AuthError as a_exc:
+                            last_auth_exc = a_exc
+                            if "STEP_UP_TARGET_MISMATCH" in str(a_exc.detail):
+                                continue
+                            break
+                    if verified_step_up:
+                        break
+                if not verified_step_up:
+                    raise PermissionError(last_auth_exc.detail if last_auth_exc else "STEP_UP_INVALID: Xác thực Step-Up thất bại.")
+
+            if requires_r4_typed_target:
+                expected_phrase = f"CONFIRM DELETE {requires_r4_typed_target}"
+                if str(typed_confirmation or "").strip() != expected_phrase:
+                    raise PermissionError(f"TYPED_CONFIRMATION_REQUIRED: Bắt buộc nhập chính xác `{expected_phrase}`.")
+
+            # Atomic Single-Claim CAS (`SEED-038`)
+            op_id = f"op51-{uuid.uuid4().hex[:12]}"
+            claim_res = session.execute(
+                update(V4ActionProposalRecord)
+                .where(
+                    V4ActionProposalRecord.action_id == plan_id,
+                    V4ActionProposalRecord.version == rec.version,
+                    V4ActionProposalRecord.state == "PENDING_CONFIRMATION",
+                )
+                .values(
+                    state="EXECUTING",
+                    approver_id=approver_id,
+                    approver_role=approver_role,
+                    confirmed_at=now,
+                    operation_id=op_id,
+                    version=rec.version + 1,
+                    updated_at=now,
+                )
+            )
+            if claim_res.rowcount != 1:
+                session.expire_all()
+                curr = session.get(V4ActionProposalRecord, plan_id)
+                return {
+                    "plan_id": plan_id,
+                    "status": curr.state if curr else "CONFLICT",
+                    "operation_id": curr.operation_id if curr else None,
+                    "already_processed": True,
+                    "summary_vi": "Phương án đã có luồng khác tiếp nhận trước đó; tránh thực thi trùng lặp.",
+                }
+
+            session.add(
+                V5ExecutionRecord(
+                    operation_id=op_id,
+                    approval_unit_id=plan_id,
+                    claimed_at=now,
+                    owner_fence=f"dashboard:{approver_id}:{uuid.uuid4().hex[:8]}",
+                    dispatch_receipt_json={"plan_sha256": recomputed_sha, "steps": []},
+                    status="EXECUTING",
+                    verification_json={"steps": []},
+                )
+            )
+            session.add(
+                V5AdminDecisionAuditRecord(
+                    id=f"aud51-{uuid.uuid4().hex[:12]}",
+                    provider="dashboard",
+                    bot_id="v5.1",
+                    inbound_event_id=f"approve:{plan_id}:{op_id}",
+                    requester_id=rec.requester_id or rec.actor_id,
+                    approver_id=approver_id,
+                    unit_id=plan_id,
+                    unit_version=rec.version + 1,
+                    canonical_digest=recomputed_sha,
+                    policy_revision="v5.1",
+                    semantic_decision="APPROVE",
+                    evidence_quote_redacted=(audit_note or ("Step-Up Dashboard confirmation" if requires_step_up else "One-click Dashboard confirmation"))[:250],
+                    model_route="dashboard_step_up" if requires_step_up else "dashboard_one_click",
+                    validation_result="CLAIMED_EXECUTING",
+                    decision_at=now,
+                )
+            )
+
+        # Dispatch outside CAS transaction (`SEED-039`, `SEED-040`, `SEED-045`)
+        ordered_steps = _topological_sort_steps(plan.steps)
+        step_receipts: List[Dict[str, Any]] = []
+        step_verifications: List[Dict[str, Any]] = []
+        verified_succeeded_step_ids: Set[str] = set()
+        failed_step_ids: Set[str] = set()
+        blocked_dependency_ids: Set[str] = set()
+        unknown_detected = False
+        stale_error: Optional[str] = None
+
+        # Live target_version check before step dispatch (`SEED-045`)
+        for tid, pinned_ver in plan.target_versions.items():
+            first_step_for_t = next((s for s in ordered_steps if s.target_id == tid), ordered_steps[0])
+            spec = get_action_spec(first_step_for_t.operation)
+            t_type = spec.target_type if spec else "watch"
+            live_ver, _ = _resolve_live_target_version(
+                target_id=tid,
+                target_type=t_type,
+                service_context=service_context,
+                db_manager=db_manager,
+            )
+            if live_ver != pinned_ver:
+                stale_error = f"STALE_TARGET_VERSION: Đối tượng `{tid}` đã thay đổi trạng thái ({pinned_ver} -> {live_ver}) sau khi lập phương án."
+                break
+
+        if stale_error:
+            fin_now = _utcnow()
+            with db_manager.session_scope() as session:
+                session.execute(
+                    update(V4ActionProposalRecord)
+                    .where(V4ActionProposalRecord.action_id == plan_id)
+                    .values(state="FAILED", outcome_kind="FAILED", outcome_verified=False, error_detail=stale_error, updated_at=fin_now)
+                )
+                session.execute(
+                    update(V5ExecutionRecord)
+                    .where(V5ExecutionRecord.operation_id == op_id)
+                    .values(status="FAILED", verification_json={"error": stale_error}, reconciled_at=fin_now)
+                )
             return {
                 "plan_id": plan_id,
-                "status": "EXPIRED",
+                "status": "FAILED",
                 "outcome_kind": "FAILED",
                 "outcome_verified": False,
+                "operation_id": op_id,
+                "plan_sha256": recomputed_sha,
+                "error": stale_error,
                 "already_processed": False,
-                "summary_vi": f"⏳ Phương án `{plan_id}` đã hết hạn chờ duyệt. Dạ Sếp vui lòng yêu cầu em kiểm tra lại và lập phương án mới ạ.",
+                "summary_vi": f"⚠️ {stale_error} Sếp vui lòng cho em kiểm tra lại và lập phương án mới ạ.",
             }
 
-        # Canonical plan hash verification (`SEED-018`, `SEED-036`)
-        try:
-            plan = CanonicalActionPlanV51.model_validate(rec.canonical_args_json)
-            recomputed_sha = plan.sha256()
-        except Exception as exc:
-            raise ValueError(f"PLAN_SCHEMA_CORRUPT: {exc}") from exc
+        for st in ordered_steps:
+            unmet_deps = [dep for dep in st.depends_on if dep not in verified_succeeded_step_ids]
+            if unmet_deps or failed_step_ids or unknown_detected or blocked_dependency_ids:
+                reason_skip = (
+                    f"Chờ/chặn do bước phụ thuộc ({', '.join(unmet_deps)}) chưa đạt VERIFIED_SUCCEEDED."
+                    if unmet_deps and not failed_step_ids and not unknown_detected
+                    else "Bỏ qua do bước trước thất bại hoặc chưa rõ kết quả."
+                )
+                if unmet_deps:
+                    blocked_dependency_ids.add(st.step_id)
+                else:
+                    failed_step_ids.add(st.step_id)
+                step_receipts.append({"step_id": st.step_id, "operation": st.operation, "status": "BLOCKED_PENDING_POSTCONDITION" if unmet_deps else "SKIPPED_UPSTREAM_FAILED"})
+                step_verifications.append(
+                    {
+                        "step_id": st.step_id,
+                        "action_type": st.operation,
+                        "outcome_kind": "BLOCKED_PENDING_POSTCONDITION" if unmet_deps else "FAILED",
+                        "verified": False,
+                        "reason": reason_skip,
+                    }
+                )
+                continue
 
-        stored_sha = str(rec.canonical_digest or rec.canonical_args_hash or "")
-        if recomputed_sha != stored_sha:
-            raise ValueError("PLAN_HASH_TAMPERED: Hash kế hoạch lưu trữ không khớp nội dung chuẩn hóa.")
-        if expected_plan_sha256 and expected_plan_sha256.strip() != recomputed_sha:
-            raise ValueError("PLAN_HASH_MISMATCH: Hash phương án gửi lên không khớp phiên bản đang chờ duyệt.")
+            try:
+                if st.operation == "create_watch":
+                    disp = _dispatch_watch_step(step=st, actor=approver_id, role=approver_role, service_context=service_context)
+                    ver = {
+                        "action_type": "create_watch",
+                        "outcome_kind": "VERIFIED_SUCCEEDED",
+                        "verified": True,
+                        "reason": "Watch rule persisted",
+                        "evidence": disp.get("raw_result") or {},
+                    }
+                else:
+                    disp = dispatch_confirmed_action(
+                        action_type=st.operation,
+                        target_id=st.target_id,
+                        args=dict(st.parameters),
+                        actor=approver_id,
+                        role=approver_role,
+                        service_context=service_context,
+                        incident_engine=incident_engine,
+                        secret_delivery_mode="vault_only",
+                        is_dm_1_on_1=False,
+                    )
+                    with db_manager.session_scope() as session:
+                        ver = verify_action_postconditions(
+                            action_type=st.operation,
+                            target_id=st.target_id,
+                            args=dict(st.parameters),
+                            dispatch_result=disp.get("raw_result"),
+                            service_context=service_context,
+                            incident_engine=incident_engine,
+                            db_session=session,
+                        )
 
-        # Re-check prohibited policy dynamically
-        for st in plan.steps:
-            op = st.operation.lower()
-            if op in V51_PROHIBITED_OPERATIONS or _is_protected_job(op, st.target_id, st.parameters, service_context):
-                raise PermissionError(f"POLICY_PROHIBITED: Thao tác `{op}` bị cấm thực thi.")
+                step_receipts.append(
+                    {
+                        "step_id": st.step_id,
+                        "operation": st.operation,
+                        "target_id": st.target_id,
+                        "raw_result": scrub_secrets_deep(disp.get("raw_result") or {}),
+                        "summary": disp.get("summary_reply"),
+                        "status": "DISPATCHED",
+                    }
+                )
+                ok_kind = str(ver.get("outcome_kind") or "ACCEPTED").upper()
+                ver["outcome_kind"] = ok_kind
+                step_verifications.append({"step_id": st.step_id, **scrub_secrets_deep(ver)})
+                if ok_kind == "UNKNOWN":
+                    unknown_detected = True
+                elif ok_kind == "VERIFIED_SUCCEEDED" and bool(ver.get("verified")):
+                    verified_succeeded_step_ids.add(st.step_id)
+                elif ok_kind == "ACCEPTED":
+                    pass
+                else:
+                    failed_step_ids.add(st.step_id)
+            except TimeoutError as exc:
+                unknown_detected = True
+                step_receipts.append({"step_id": st.step_id, "operation": st.operation, "status": "UNKNOWN_TIMEOUT", "error": str(exc)[:200]})
+                step_verifications.append({"step_id": st.step_id, "action_type": st.operation, "outcome_kind": "UNKNOWN", "verified": False, "reason": f"Timeout trong lúc gửi lệnh: {exc}"})
+            except Exception as exc:
+                err_msg = str(exc)
+                if "unknown" in err_msg.lower() or "timeout" in err_msg.lower() or "ambiguous" in err_msg.lower():
+                    unknown_detected = True
+                    step_receipts.append({"step_id": st.step_id, "operation": st.operation, "status": "UNKNOWN_ERROR", "error": err_msg[:200]})
+                    step_verifications.append({"step_id": st.step_id, "action_type": st.operation, "outcome_kind": "UNKNOWN", "verified": False, "reason": err_msg[:200]})
+                else:
+                    failed_step_ids.add(st.step_id)
+                    step_receipts.append({"step_id": st.step_id, "operation": st.operation, "status": "FAILED", "error": err_msg[:200]})
+                    step_verifications.append({"step_id": st.step_id, "action_type": st.operation, "outcome_kind": "FAILED", "verified": False, "reason": err_msg[:200]})
 
-        # Atomic Single-Claim CAS (`SEED-038`)
-        op_id = f"op51-{uuid.uuid4().hex[:12]}"
-        claim_res = session.execute(
-            update(V4ActionProposalRecord)
-            .where(
-                V4ActionProposalRecord.action_id == plan_id,
-                V4ActionProposalRecord.version == rec.version,
-                V4ActionProposalRecord.state == "PENDING_CONFIRMATION",
-            )
-            .values(
-                state="EXECUTING",
-                approver_id=approver_id,
-                approver_role=approver_role,
-                confirmed_at=now,
-                operation_id=op_id,
-                version=rec.version + 1,
-                updated_at=now,
-            )
-        )
-        if claim_res.rowcount != 1:
-            session.expire_all()
-            curr = session.get(V4ActionProposalRecord, plan_id)
-            return {
-                "plan_id": plan_id,
-                "status": curr.state if curr else "CONFLICT",
-                "operation_id": curr.operation_id if curr else None,
-                "already_processed": True,
-                "summary_vi": "Phương án đã có luồng khác tiếp nhận trước đó; tránh thực thi trùng lặp.",
-            }
+        succeeded_count = sum(1 for v in step_verifications if v.get("outcome_kind") in {"VERIFIED_SUCCEEDED", "ACCEPTED"})
+        total_count = len(ordered_steps)
 
-        session.add(
-            V5ExecutionRecord(
-                operation_id=op_id,
-                approval_unit_id=plan_id,
-                claimed_at=now,
-                owner_fence=f"dashboard:{approver_id}:{uuid.uuid4().hex[:8]}",
-                dispatch_receipt_json={"plan_sha256": recomputed_sha, "steps": []},
-                status="EXECUTING",
-                verification_json={"steps": []},
-            )
-        )
-        session.add(
-            V5AdminDecisionAuditRecord(
-                id=f"aud51-{uuid.uuid4().hex[:12]}",
-                provider="dashboard",
-                bot_id="v5.1",
-                inbound_event_id=f"approve:{plan_id}:{op_id}",
-                requester_id=rec.requester_id or rec.actor_id,
-                approver_id=approver_id,
-                unit_id=plan_id,
-                unit_version=rec.version + 1,
-                canonical_digest=recomputed_sha,
-                policy_revision="v5.1",
-                semantic_decision="APPROVE",
-                evidence_quote_redacted=(audit_note or "One-click Dashboard confirmation")[:250],
-                model_route="dashboard_one_click",
-                validation_result="CLAIMED_EXECUTING",
-                decision_at=now,
-            )
-        )
+        if unknown_detected:
+            final_state = "UNKNOWN"
+            outcome_kind = "UNKNOWN"
+            verified_all = False
+        elif succeeded_count == total_count and not blocked_dependency_ids:
+            final_state = "EXECUTED"
+            verified_all = all(v.get("outcome_kind") == "VERIFIED_SUCCEEDED" and bool(v.get("verified")) for v in step_verifications)
+            outcome_kind = "VERIFIED_SUCCEEDED" if verified_all else "ACCEPTED"
+        elif succeeded_count > 0:
+            final_state = "PARTIAL"
+            outcome_kind = "PARTIAL"
+            verified_all = False
+        else:
+            final_state = "FAILED"
+            outcome_kind = "FAILED"
+            verified_all = False
 
-    # Dispatch outside CAS transaction (`SEED-039`, `SEED-040`, `SEED-045`)
-    ordered_steps = _topological_sort_steps(plan.steps)
-    step_receipts: List[Dict[str, Any]] = []
-    step_verifications: List[Dict[str, Any]] = []
-    failed_step_ids: set[str] = set()
-    unknown_detected = False
-    stale_error: Optional[str] = None
-
-    # Live target_version check before step dispatch (`SEED-045`)
-    for tid, pinned_ver in plan.target_versions.items():
-        first_step_for_t = next((s for s in ordered_steps if s.target_id == tid), ordered_steps[0])
-        spec = get_action_spec(first_step_for_t.operation)
-        t_type = spec.target_type if spec else "watch"
-        live_ver, _ = _resolve_live_target_version(
-            target_id=tid,
-            target_type=t_type,
-            service_context=service_context,
-            db_manager=db_manager,
-        )
-        if live_ver != pinned_ver:
-            stale_error = f"STALE_TARGET_VERSION: Đối tượng `{tid}` đã thay đổi trạng thái ({pinned_ver} -> {live_ver}) sau khi lập phương án."
-            break
-
-    if stale_error:
         fin_now = _utcnow()
+        receipt_doc = {"plan_sha256": recomputed_sha, "steps": step_receipts}
+        verif_doc = {"outcome_kind": outcome_kind, "verified": verified_all, "steps": step_verifications}
+
         with db_manager.session_scope() as session:
             session.execute(
                 update(V4ActionProposalRecord)
                 .where(V4ActionProposalRecord.action_id == plan_id)
-                .values(state="FAILED", outcome_kind="FAILED", outcome_verified=False, error_detail=stale_error, updated_at=fin_now)
+                .values(
+                    state=final_state,
+                    outcome_kind=outcome_kind,
+                    outcome_verified=verified_all,
+                    core_result_ref=json.dumps({"steps": [r.get("status") for r in step_receipts]}),
+                    executed_at=fin_now if succeeded_count > 0 else None,
+                    updated_at=fin_now,
+                )
             )
             session.execute(
                 update(V5ExecutionRecord)
                 .where(V5ExecutionRecord.operation_id == op_id)
-                .values(status="FAILED", verification_json={"error": stale_error}, reconciled_at=fin_now)
+                .values(
+                    status=final_state,
+                    dispatch_receipt_json=receipt_doc,
+                    verification_json=verif_doc,
+                    reconciled_at=fin_now if final_state != "UNKNOWN" else None,
+                )
             )
+
+        if final_state == "EXECUTED":
+            summary_vi = f"✅ Dạ Sếp, phương án `{plan_id}` đã thực thi và hậu kiểm thành công ({succeeded_count}/{total_count} bước)."
+        elif final_state == "PARTIAL":
+            summary_vi = f"⚠️ Dạ Sếp, phương án `{plan_id}` chỉ hoàn tất một phần ({succeeded_count}/{total_count} bước); các bước sau đã dừng an toàn để tránh sai lệch dữ liệu."
+        elif final_state == "UNKNOWN":
+            summary_vi = f"⚠️ Dạ Sếp, trạng thái thực thi phương án `{plan_id}` chưa xác định (`UNKNOWN`). Hệ thống không tự gửi lại lệnh; Sếp dùng nút Đối chiếu (Reconcile) để kiểm tra kết quả thực tế ạ."
+        else:
+            summary_vi = f"❌ Dạ Sếp, phương án `{plan_id}` thực thi không thành công ({step_verifications[0].get('reason') if step_verifications else 'FAILED'})."
+
         return {
             "plan_id": plan_id,
-            "status": "FAILED",
-            "outcome_kind": "FAILED",
-            "outcome_verified": False,
+            "status": final_state,
+            "outcome_kind": outcome_kind,
+            "outcome_verified": verified_all,
             "operation_id": op_id,
             "plan_sha256": recomputed_sha,
-            "error": stale_error,
             "already_processed": False,
-            "summary_vi": f"⚠️ {stale_error} Sếp vui lòng cho em kiểm tra lại và lập phương án mới ạ.",
+            "step_results": step_verifications,
+            "dispatch_receipt": receipt_doc,
+            "execution": {"dispatch_receipt": receipt_doc, "verification": verif_doc},
+            "summary_vi": summary_vi,
         }
-
-    for st in ordered_steps:
-        if any(dep in failed_step_ids for dep in st.depends_on) or failed_step_ids or unknown_detected:
-            failed_step_ids.add(st.step_id)
-            step_receipts.append({"step_id": st.step_id, "operation": st.operation, "status": "SKIPPED_UPSTREAM_FAILED"})
-            step_verifications.append({"step_id": st.step_id, "outcome_kind": "FAILED", "verified": False, "reason": "Bỏ qua do bước trước thất bại hoặc chưa rõ kết quả."})
-            continue
-
-        try:
-            if st.operation == "create_watch":
-                disp = _dispatch_watch_step(step=st, actor=approver_id, role=approver_role, service_context=service_context)
-                ver = {
-                    "action_type": "create_watch",
-                    "outcome_kind": "VERIFIED_SUCCEEDED",
-                    "verified": True,
-                    "reason": "Watch rule persisted",
-                    "evidence": disp.get("raw_result") or {},
-                }
-            else:
-                disp = dispatch_confirmed_action(
-                    action_type=st.operation,
-                    target_id=st.target_id,
-                    args=dict(st.parameters),
-                    actor=approver_id,
-                    role=approver_role,
-                    service_context=service_context,
-                    incident_engine=incident_engine,
-                    secret_delivery_mode="vault_only",
-                    is_dm_1_on_1=False,
-                )
-                with db_manager.session_scope() as session:
-                    ver = verify_action_postconditions(
-                        action_type=st.operation,
-                        target_id=st.target_id,
-                        args=dict(st.parameters),
-                        dispatch_result=disp.get("raw_result"),
-                        service_context=service_context,
-                        incident_engine=incident_engine,
-                        db_session=session,
-                    )
-
-            step_receipts.append(
-                {
-                    "step_id": st.step_id,
-                    "operation": st.operation,
-                    "target_id": st.target_id,
-                    "raw_result": scrub_secrets_deep(disp.get("raw_result") or {}),
-                    "summary": disp.get("summary_reply"),
-                    "status": "DISPATCHED",
-                }
-            )
-            ok_kind = str(ver.get("outcome_kind") or "ACCEPTED")
-            step_verifications.append({"step_id": st.step_id, **scrub_secrets_deep(ver)})
-            if ok_kind == "UNKNOWN":
-                unknown_detected = True
-            elif ok_kind in {"FAILED", "PARTIAL"} or (not ver.get("verified") and ok_kind == "FAILED"):
-                failed_step_ids.add(st.step_id)
-        except TimeoutError as exc:
-            unknown_detected = True
-            step_receipts.append({"step_id": st.step_id, "operation": st.operation, "status": "UNKNOWN_TIMEOUT", "error": str(exc)[:200]})
-            step_verifications.append({"step_id": st.step_id, "action_type": st.operation, "outcome_kind": "UNKNOWN", "verified": False, "reason": f"Timeout trong lúc gửi lệnh: {exc}"})
-        except Exception as exc:
-            err_msg = str(exc)
-            if "unknown" in err_msg.lower() or "timeout" in err_msg.lower() or "ambiguous" in err_msg.lower():
-                unknown_detected = True
-                step_receipts.append({"step_id": st.step_id, "operation": st.operation, "status": "UNKNOWN_ERROR", "error": err_msg[:200]})
-                step_verifications.append({"step_id": st.step_id, "action_type": st.operation, "outcome_kind": "UNKNOWN", "verified": False, "reason": err_msg[:200]})
-            else:
-                failed_step_ids.add(st.step_id)
-                step_receipts.append({"step_id": st.step_id, "operation": st.operation, "status": "FAILED", "error": err_msg[:200]})
-                step_verifications.append({"step_id": st.step_id, "action_type": st.operation, "outcome_kind": "FAILED", "verified": False, "reason": err_msg[:200]})
-
-    succeeded_count = sum(1 for v in step_verifications if v.get("outcome_kind") in {"VERIFIED_SUCCEEDED", "ACCEPTED"})
-    total_count = len(ordered_steps)
-
-    if unknown_detected:
-        final_state = "UNKNOWN"
-        outcome_kind = "UNKNOWN"
-        verified_all = False
-    elif succeeded_count == total_count:
-        final_state = "EXECUTED"
-        outcome_kind = "VERIFIED_SUCCEEDED" if all(v.get("verified") for v in step_verifications) else "ACCEPTED"
-        verified_all = all(bool(v.get("verified")) for v in step_verifications)
-    elif succeeded_count > 0:
-        final_state = "PARTIAL"
-        outcome_kind = "PARTIAL"
-        verified_all = False
-    else:
-        final_state = "FAILED"
-        outcome_kind = "FAILED"
-        verified_all = False
-
-    fin_now = _utcnow()
-    receipt_doc = {"plan_sha256": recomputed_sha, "steps": step_receipts}
-    verif_doc = {"outcome_kind": outcome_kind, "verified": verified_all, "steps": step_verifications}
-
-    with db_manager.session_scope() as session:
-        session.execute(
-            update(V4ActionProposalRecord)
-            .where(V4ActionProposalRecord.action_id == plan_id)
-            .values(
-                state=final_state,
-                outcome_kind=outcome_kind,
-                outcome_verified=verified_all,
-                core_result_ref=json.dumps({"steps": [r.get("status") for r in step_receipts]}),
-                executed_at=fin_now if succeeded_count > 0 else None,
-                updated_at=fin_now,
-            )
-        )
-        session.execute(
-            update(V5ExecutionRecord)
-            .where(V5ExecutionRecord.operation_id == op_id)
-            .values(
-                status=final_state,
-                dispatch_receipt_json=receipt_doc,
-                verification_json=verif_doc,
-                reconciled_at=fin_now if final_state != "UNKNOWN" else None,
-            )
-        )
-
-    if final_state == "EXECUTED":
-        summary_vi = f"✅ Dạ Sếp, phương án `{plan_id}` đã thực thi và hậu kiểm thành công ({succeeded_count}/{total_count} bước)."
-    elif final_state == "PARTIAL":
-        summary_vi = f"⚠️ Dạ Sếp, phương án `{plan_id}` chỉ hoàn tất một phần ({succeeded_count}/{total_count} bước); các bước sau đã dừng an toàn để tránh sai lệch dữ liệu."
-    elif final_state == "UNKNOWN":
-        summary_vi = f"⚠️ Dạ Sếp, trạng thái thực thi phương án `{plan_id}` chưa xác định (`UNKNOWN`). Hệ thống không tự gửi lại lệnh; Sếp dùng nút Đối chiếu (Reconcile) để kiểm tra kết quả thực tế ạ."
-    else:
-        summary_vi = f"❌ Dạ Sếp, phương án `{plan_id}` thực thi không thành công ({step_verifications[0].get('reason') if step_verifications else 'FAILED'})."
-
-    return {
-        "plan_id": plan_id,
-        "status": final_state,
-        "outcome_kind": outcome_kind,
-        "outcome_verified": verified_all,
-        "operation_id": op_id,
-        "plan_sha256": recomputed_sha,
-        "already_processed": False,
-        "step_results": step_verifications,
-        "dispatch_receipt": receipt_doc,
-        "summary_vi": summary_vi,
-    }
 
 
 def reconcile_v51_execution(
@@ -956,3 +1226,531 @@ def reconcile_v51_execution(
                 else f"⚠️ Sau đối chiếu `{operation_id}`, kết quả thực tế là `{new_state}`."
             ),
         }
+
+
+AUTO_ROUTINE_ALLOWLIST = frozenset(
+    {
+        "create_reminder",
+        "update_personal_task",
+        "create_watch",
+        "generate_internal_report",
+        "save_investigation_note",
+    }
+)
+
+
+def classify_autonomy_tier(
+    operation: str,
+    *,
+    risk_tier: Optional[str] = None,
+    confirmation_mode: Optional[str] = None,
+) -> Literal["AUTO_READ", "AUTO_ROUTINE", "ADMIN_APPROVAL", "ADMIN_STEP_UP", "FORBIDDEN"]:
+    op = str(operation or "").strip().lower()
+    if op in V51_PROHIBITED_OPERATIONS:
+        return "FORBIDDEN"
+    if op.startswith(("get_", "list_", "search_", "read_")) or op in {
+        "investigate_incident",
+        "get_admin_daily_briefing",
+        "get_admin_work_summary",
+        "get_admin_work_history",
+        "get_admin_pending_decisions",
+    }:
+        return "AUTO_READ"
+    if op in AUTO_ROUTINE_ALLOWLIST:
+        return "AUTO_ROUTINE"
+    rt = str(risk_tier or "").strip().upper()
+    cm = str(confirmation_mode or "").strip().upper()
+    if rt in {"R3", "R4"} or cm == "DASHBOARD_STEP_UP" or op in V5_STEP_UP_ACTIONS:
+        return "ADMIN_STEP_UP"
+    spec = get_action_spec(op)
+    if spec is None:
+        return "FORBIDDEN"
+    if spec.risk_tier in {"R3", "R4"}:
+        return "ADMIN_STEP_UP"
+    return "ADMIN_APPROVAL"
+
+
+class BackendRoutineExecutor:
+    """
+    Validates and executes safe `AUTO_ROUTINE` candidates drafted by the agent (`§8`, P5).
+    Enforces fail-closed mode/ownership/read-only/quota/idempotency/postcondition/audit gates.
+    NEVER exposed as a direct-write MCP tool.
+    """
+
+    def __init__(
+        self,
+        *,
+        db_manager: DatabaseManager,
+        config: Any,
+        task_service: Any = None,
+        telemetry_collector: Any = None,
+        service_context: Optional[Dict[str, Any]] = None,
+        broker: Optional[Any] = None,
+        max_active_per_owner: int = 25,
+    ):
+        self.db = db_manager
+        self.config = config
+        self.tasks = task_service
+        self.telemetry = telemetry_collector
+        self.service_context = dict(service_context or {})
+        self.broker = broker
+        self.max_active_per_owner = max(1, int(max_active_per_owner))
+
+    def execute_validated_routine_candidate(
+        self,
+        *,
+        principal: ZaloPrincipal,
+        request_id: str,
+        steps: List[Dict[str, Any]],
+        reason: str,
+        mode: str,
+        chat_id: str = "",
+        session_id: str = "",
+        user_constraints: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not principal.is_authorized or not principal.is_admin:
+            return {"status": "BLOCKED", "error_code": "ADMIN_REQUIRED", "message": "Chỉ Admin đã xác minh mới được chạy tác vụ vận hành này."}
+
+        eff_mode = str(mode or "").strip().lower()
+        allows_dispatch = bool(getattr(self.config, "allows_ai_operational_dispatch", lambda: True)())
+        if eff_mode not in {"active", "active_approved"} or not allows_dispatch:
+            return {
+                "status": "BLOCKED",
+                "error_code": "MODE_BLOCKS_AUTO_ROUTINE",
+                "message": f"Chế độ hiện tại (`{eff_mode}`) không cho phép thực thi tự động AUTO_ROUTINE.",
+            }
+
+        u_constr = dict(user_constraints or {})
+        if u_constr.get("read_only_turn"):
+            return {
+                "status": "BLOCKED",
+                "error_code": "USER_CONSTRAINT_BLOCKS_MUTATION",
+                "message": "Dạ Sếp đã yêu cầu chỉ kiểm tra, không sửa đổi hay tạo tác vụ ở lượt này ạ.",
+            }
+
+        if not steps:
+            return {"status": "BLOCKED", "error_code": "EMPTY_STEPS", "message": "Không có bước hợp lệ để thực thi."}
+
+        for st in steps:
+            op = str(st.get("operation") or "").strip().lower()
+            if op not in AUTO_ROUTINE_ALLOWLIST or classify_autonomy_tier(op) != "AUTO_ROUTINE":
+                return {
+                    "status": "BLOCKED",
+                    "error_code": "NON_ROUTINE_OPERATION_BLOCKED",
+                    "operation": op,
+                    "message": f"Thao tác `{op}` không thuộc AUTO_ROUTINE; cần phương án chờ Admin phê duyệt.",
+                }
+
+        now = _utcnow()
+        owner_id = principal.username or principal.zalo_user_id
+        canon_req_bytes = json.dumps({"actor": owner_id, "steps": steps, "reason": reason}, sort_keys=True, ensure_ascii=False)
+        idem_key = idempotency_key or f"routine:{owner_id}:{request_id}:{hashlib.sha256(canon_req_bytes.encode('utf-8')).hexdigest()[:16]}"
+
+        # Idempotency check before side effects
+        with self.db.session_scope() as session:
+            existing_prop = (
+                session.execute(select(V4ActionProposalRecord).where(V4ActionProposalRecord.idempotency_key == idem_key))
+                .scalars()
+                .first()
+            )
+            if existing_prop is not None and existing_prop.state == "EXECUTED":
+                return {
+                    "status": "EXECUTED",
+                    "outcome_kind": "VERIFIED_SUCCEEDED",
+                    "already_processed": True,
+                    "plan_id": existing_prop.action_id,
+                    "operation_id": existing_prop.operation_id,
+                    "results": [],
+                    "summary_vi": f"✅ Tác vụ `{existing_prop.action_type}` đã được ghi nhận trước đó (`{existing_prop.operation_id}`).",
+                }
+
+            # Per-owner quota check for active tasks & watches
+            needs_quota = any(str(s.get("operation") or "").lower() in {"create_reminder", "create_watch"} for s in steps)
+            if needs_quota:
+                active_tasks = (
+                    session.execute(
+                        select(V4AssistantTaskRecord).where(
+                            V4AssistantTaskRecord.owner_id == owner_id,
+                            V4AssistantTaskRecord.status.in_(["ACTIVE", "WAITING_CONDITION"]),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if len(active_tasks) >= self.max_active_per_owner:
+                    return {
+                        "status": "BLOCKED",
+                        "error_code": "ROUTINE_QUOTA_EXCEEDED",
+                        "message": f"Đã đạt giới hạn {self.max_active_per_owner} tác vụ/watch hoạt động cho tài khoản `{owner_id}`.",
+                    }
+
+        plan_id = f"rtn51-{uuid.uuid4().hex[:12]}"
+        op_id = f"op51-{uuid.uuid4().hex[:12]}"
+        step_results: List[Dict[str, Any]] = []
+        primary_op = str(steps[0].get("operation") or "").lower()
+        primary_tgt = str(steps[0].get("target_id") or owner_id)
+
+        try:
+            for idx, st in enumerate(steps):
+                op = str(st.get("operation") or "").strip().lower()
+                tgt = str(st.get("target_id") or owner_id).strip()
+                params = dict(st.get("parameters") or {})
+                step_idem = f"{idem_key}:s{idx + 1}"
+
+                if op == "create_watch":
+                    if self.tasks is None:
+                        raise RuntimeError("TASK_SERVICE_UNAVAILABLE")
+                    spec = WatchSpec(
+                        target_id=tgt or "workstation",
+                        metric=str(params.get("metric") or "gpu_temperature_c"),
+                        comparator=str(params.get("comparator") or "gt"),
+                        threshold=float(params.get("threshold") or 80.0),
+                        unit=str(params.get("unit") or ""),
+                        sustained_seconds=int(params.get("sustained_seconds") or 60),
+                        once=bool(params.get("once", True)) if "once" in params else (str(params.get("mode") or "once").lower() == "once"),
+                        expires_hours=int(params.get("expires_hours") or 24),
+                    )
+                    w_res = self.tasks.create_watch(
+                        owner_id=owner_id,
+                        owner_role=principal.role or "ADMIN",
+                        spec=spec,
+                        title=str(params.get("title") or reason or f"Watch {spec.target_id} {spec.metric}")[:200],
+                        idempotency_key=step_idem,
+                    )
+                    tid = str((w_res or {}).get("task_id") or "")
+                    with self.db.session_scope() as chk_s:
+                        verified_row = chk_s.get(V4AssistantTaskRecord, tid) if tid else None
+                    if verified_row is None:
+                        raise RuntimeError("WATCH_POSTCONDITION_UNVERIFIED")
+                    step_results.append({"operation": op, "target_id": tgt, "task_id": tid, "verified": True, "detail": w_res})
+
+                elif op == "create_reminder":
+                    if self.tasks is None:
+                        raise RuntimeError("TASK_SERVICE_UNAVAILABLE")
+                    raw_run_at = params.get("run_at") or params.get("remind_at")
+                    run_at_dt: Optional[datetime] = None
+                    if isinstance(raw_run_at, str) and raw_run_at.strip():
+                        try:
+                            run_at_dt = datetime.fromisoformat(raw_run_at.strip().replace("Z", "+00:00"))
+                        except Exception:
+                            run_at_dt = None
+                    if run_at_dt is None:
+                        delay_min = max(1, min(60 * 24 * 30, int(params.get("in_minutes") or params.get("delay_minutes") or 30)))
+                        run_at_dt = now + timedelta(minutes=delay_min)
+                    if run_at_dt.tzinfo is None:
+                        run_at_dt = run_at_dt.replace(tzinfo=timezone.utc)
+                    cadence = int(params["cadence_minutes"]) if params.get("cadence_minutes") is not None else None
+                    title = str(params.get("title") or params.get("message") or reason or f"Nhắc việc {tgt}")[:220]
+                    r_res = self.tasks.create_reminder(
+                        owner_id=owner_id,
+                        owner_role=principal.role or "ADMIN",
+                        title=title,
+                        run_at=run_at_dt,
+                        cadence_minutes=cadence,
+                        idempotency_key=step_idem,
+                    )
+                    tid = str((r_res or {}).get("task_id") or "")
+                    with self.db.session_scope() as chk_s:
+                        verified_row = chk_s.get(V4AssistantTaskRecord, tid) if tid else None
+                    if verified_row is None:
+                        raise RuntimeError("REMINDER_POSTCONDITION_UNVERIFIED")
+                    step_results.append({"operation": op, "target_id": tgt, "task_id": tid, "verified": True, "detail": r_res})
+
+                elif op == "update_personal_task":
+                    with self.db.session_scope() as s:
+                        trow = s.get(V4AssistantTaskRecord, tgt)
+                        if trow is None:
+                            return {"status": "FAILED", "error_code": "TASK_NOT_FOUND", "message": f"Không tìm thấy tác vụ `{tgt}`."}
+                        if trow.owner_id != owner_id:
+                            return {"status": "BLOCKED", "error_code": "CROSS_OWNER_TASK_DENIED", "message": "Chỉ được cập nhật tác vụ cá nhân do chính Sếp sở hữu."}
+                        action = str(params.get("action") or "cancel").lower()
+                        if action in {"cancel", "complete", "done"}:
+                            if self.tasks is not None and action == "cancel":
+                                upd = self.tasks.cancel_task(tgt, actor_id=owner_id, actor_role=principal.role or "ADMIN", reason=reason or "AUTO_ROUTINE_UPDATE")
+                            else:
+                                trow.status = "COMPLETED" if action in {"complete", "done"} else "CANCELLED"
+                                trow.updated_at = now
+                                upd = {"task_id": tgt, "status": trow.status}
+                        else:
+                            if params.get("title"):
+                                trow.title = str(params["title"])[:240]
+                            trow.updated_at = now
+                            upd = {"task_id": tgt, "status": trow.status, "title": trow.title}
+                    step_results.append({"operation": op, "target_id": tgt, "task_id": tgt, "verified": True, "detail": upd})
+
+                elif op in {"generate_internal_report", "save_investigation_note"}:
+                    note_id = f"rep-{uuid.uuid4().hex[:10]}"
+                    content_txt = str(params.get("summary") or params.get("note") or reason or tgt)[:1000]
+                    with self.db.session_scope() as s:
+                        if op == "generate_internal_report":
+                            s.add(
+                                ReportRunRecord(
+                                    report_id=note_id,
+                                    report_type=str(params.get("report_type") or "ops_internal")[:48],
+                                    scope=str(tgt or "labops")[:64],
+                                    status="COMPLETED",
+                                    generated_by=owner_id,
+                                    summary_text=scrub_secrets_deep(content_txt)[:500],
+                                    payload_json=scrub_secrets_deep(params),
+                                    created_at=now,
+                                )
+                            )
+                        step_results.append({"operation": op, "target_id": tgt, "report_id": note_id, "verified": True, "summary": content_txt[:200]})
+        except Exception as exc:
+            return {
+                "status": "FAILED",
+                "error_code": "ROUTINE_EXECUTION_FAILED",
+                "message": f"⚠️ Không thể hoàn tất tác vụ `{primary_op}`: {str(exc)[:140]}",
+                "results": step_results,
+            }
+
+        # Persist immutable audit + V5ExecutionRecord + AgentToolAuditRecord
+        args_sha = hashlib.sha256(canon_req_bytes.encode("utf-8")).hexdigest()
+        with self.db.session_scope() as session:
+            session.add(
+                V4ActionProposalRecord(
+                    action_id=plan_id,
+                    actor_id=owner_id,
+                    actor_role=principal.role or "ADMIN",
+                    session_id=session_id,
+                    chat_id=chat_id,
+                    action_type=primary_op,
+                    risk_tier="R1",
+                    target_type="routine",
+                    target_id=primary_tgt,
+                    canonical_args_json={"plan_id": plan_id, "steps": steps, "reason": reason},
+                    canonical_args_hash=args_sha,
+                    canonical_digest=args_sha,
+                    unit_kind="AUTO_ROUTINE_V51",
+                    requester_id=owner_id,
+                    requester_role=principal.role or "ADMIN",
+                    approver_id=owner_id,
+                    approver_role=principal.role or "ADMIN",
+                    confirmation_mode="AUTO_ROUTINE",
+                    policy_revision="v5.1",
+                    state="EXECUTED",
+                    idempotency_key=idem_key,
+                    reason=reason[:300],
+                    outcome_kind="VERIFIED_SUCCEEDED",
+                    outcome_verified=True,
+                    operation_id=op_id,
+                    expires_at=now + timedelta(hours=1),
+                    confirmed_at=now,
+                    executed_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                V5ExecutionRecord(
+                    operation_id=op_id,
+                    approval_unit_id=plan_id,
+                    claimed_at=now,
+                    owner_fence=f"routine:{owner_id}",
+                    dispatch_receipt_json=scrub_secrets_deep({"steps": step_results}),
+                    status="VERIFIED_SUCCEEDED",
+                    verification_json={"outcome_kind": "VERIFIED_SUCCEEDED", "verified": True, "steps": step_results},
+                    reconciled_at=now,
+                )
+            )
+            session.add(
+                AgentToolAuditRecord(
+                    id=f"aud-{uuid.uuid4().hex[:12]}",
+                    correlation_id=request_id,
+                    actor_username=owner_id,
+                    actor_role=principal.role or "ADMIN",
+                    zalo_user_id=principal.zalo_user_id,
+                    source=chat_id or "zalo",
+                    question_snippet=reason[:200],
+                    tool_name=f"backend_routine:{primary_op}",
+                    tool_args_json=scrub_secrets_deep({"target_id": primary_tgt, "steps": steps}),
+                    rbac_allowed=True,
+                    status="SUCCESS",
+                    duration_ms=0,
+                    result_summary=f"AUTO_ROUTINE verified: {primary_op} ({len(step_results)} step)",
+                    created_at=now,
+                )
+            )
+
+        summary_items = [
+            f"`{r['operation']}` (id=`{r.get('task_id') or r.get('report_id') or r['target_id']}`)" for r in step_results
+        ]
+        return {
+            "status": "EXECUTED",
+            "outcome_kind": "VERIFIED_SUCCEEDED",
+            "already_processed": False,
+            "plan_id": plan_id,
+            "operation_id": op_id,
+            "results": step_results,
+            "summary_vi": f"✅ Dạ Sếp, em đã tự động tạo và xác minh hoàn tất: {', '.join(summary_items)}.",
+        }
+
+
+def try_bound_natural_confirmation(
+    *,
+    db_manager: DatabaseManager,
+    principal: ZaloPrincipal,
+    channel: str,
+    bot_id: str,
+    chat_id: str,
+    inbound_event_id: Optional[str],
+    quote_text: str,
+    explicit_plan_id: Optional[str] = None,
+    allow_single_pending_in_chat: bool = False,
+    expected_presentation_revision: Optional[int] = None,
+    service_context: Optional[Dict[str, Any]] = None,
+    task_service: Any = None,
+    incident_engine: Any = None,
+    broker: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Bounded natural-language confirmation (`§10`):
+    ONLY allowed for eligible `ADMIN_APPROVAL` (`R1`/`R2`, `DASHBOARD_ONE_CLICK`) proposals when:
+    - Authorized Admin matches actor_id and chat/bot scope,
+    - Unexpired single unambiguous pending plan (`explicit_plan_id` or `allow_single_pending_in_chat`),
+    - `presentation_revision >= 1` and `delivery_status != 'DELIVERY_FAILED'`,
+    - Replay prevention via `V5AdminDecisionAuditRecord` `(provider, bot_id, inbound_event_id)`.
+    NEVER permits natural chat confirmation for `R3`/`R4`/`DASHBOARD_STEP_UP`.
+    """
+    if not principal.is_authorized or not principal.is_admin:
+        return {"status": "DENIED", "error_code": "ADMIN_REQUIRED", "message": "⛔ Chỉ Admin được phép xác nhận phương án."}
+
+    now = _utcnow()
+    eff_event_id = str(inbound_event_id or "").strip()
+    if not eff_event_id:
+        return {
+            "status": "REQUIRES_DASHBOARD",
+            "error_code": "INBOUND_EVENT_ID_REQUIRED",
+            "message": "Thiếu `inbound_event_id` để chống lặp lại; mời Sếp xác nhận trên Dashboard ạ.",
+        }
+
+    with db_manager.session_scope() as session:
+        # Anti-replay check BEFORE any approval lookup
+        dup = (
+            session.execute(
+                select(V5AdminDecisionAuditRecord).where(
+                    V5AdminDecisionAuditRecord.provider == channel,
+                    V5AdminDecisionAuditRecord.bot_id == bot_id,
+                    V5AdminDecisionAuditRecord.inbound_event_id == eff_event_id,
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if dup is not None:
+            return {
+                "status": "REPLAY_BLOCKED",
+                "error_code": "NATURAL_CONFIRM_REPLAYED",
+                "message": "⚠️ Tin nhắn xác nhận này đã được xử lý trước đó (chống lặp lại); không thực thi lại.",
+            }
+
+        target_rec: Optional[V4ActionProposalRecord] = None
+        if explicit_plan_id:
+            target_rec = session.get(V4ActionProposalRecord, explicit_plan_id)
+        elif allow_single_pending_in_chat:
+            rows = (
+                session.execute(
+                    select(V4ActionProposalRecord).where(
+                        V4ActionProposalRecord.unit_kind == "PLAN_V51",
+                        V4ActionProposalRecord.actor_id == principal.username,
+                        V4ActionProposalRecord.chat_id == (chat_id or ""),
+                        V4ActionProposalRecord.state == "PENDING_CONFIRMATION",
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            unexpired = [r for r in rows if _as_utc(r.expires_at) > now]
+            if len(unexpired) > 1:
+                ids_txt = ", ".join(f"`{r.action_id}`" for r in unexpired[:5])
+                return {
+                    "status": "AMBIGUOUS",
+                    "error_code": "MULTIPLE_PENDING_PLANS",
+                    "message": f"Dạ Sếp đang có nhiều phương án chờ ({ids_txt}). Sếp nêu rõ mã `plan51-...` hoặc duyệt trên Dashboard giúp em ạ.",
+                }
+            if len(unexpired) == 1:
+                target_rec = unexpired[0]
+
+        if target_rec is None:
+            return {"status": "NOT_FOUND", "error_code": "NO_ELIGIBLE_PENDING_PLAN"}
+
+        if target_rec.actor_id != principal.username or (target_rec.chat_id and chat_id and target_rec.chat_id != chat_id):
+            return {"status": "DENIED", "error_code": "CONFIRM_SCOPE_MISMATCH", "message": "⛔ Phạm vi người dùng hoặc phòng chat không khớp phương án."}
+
+        if target_rec.state != "PENDING_CONFIRMATION":
+            return {"status": "CONFLICT", "error_code": f"PLAN_STATE_{target_rec.state}", "message": f"Phương án `{target_rec.action_id}` hiện ở trạng thái `{target_rec.state}`."}
+
+        if _as_utc(target_rec.expires_at) <= now:
+            return {"status": "EXPIRED", "error_code": "PLAN_EXPIRED", "message": f"Phương án `{target_rec.action_id}` đã hết hạn, mời Sếp yêu cầu lập lại ạ."}
+
+        if target_rec.risk_tier in {"R3", "R4"} or target_rec.confirmation_mode == "DASHBOARD_STEP_UP":
+            return {
+                "status": "STEP_UP_REQUIRED",
+                "plan_id": target_rec.action_id,
+                "error_code": "STEP_UP_REQUIRED",
+                "message": f"⛔ Phương án `{target_rec.action_id}` ({target_rec.risk_tier}) bắt buộc **Dashboard Step-Up**, không thể xác nhận qua chat thường ạ.",
+            }
+
+        if int(target_rec.presentation_revision or 0) < 1 or str(target_rec.delivery_status or "").upper() == "DELIVERY_FAILED":
+            return {
+                "status": "NOT_PRESENTED",
+                "error_code": "PRESENTATION_UNVERIFIED",
+                "message": "Phương án chưa được xác nhận đã hiển thị tới Sếp nên cần xác nhận qua Dashboard.",
+            }
+        if expected_presentation_revision is not None and int(target_rec.presentation_revision or 0) != int(expected_presentation_revision):
+            return {
+                "status": "STALE_REVISION",
+                "error_code": "PRESENTATION_REVISION_MISMATCH",
+                "message": "Bản trình bày phương án đã thay đổi; mời Sếp xem bản mới nhất trước khi xác nhận.",
+            }
+
+        plan_id = target_rec.action_id
+        plan_sha = str(target_rec.canonical_digest or target_rec.canonical_args_hash or "")
+        unit_ver = int(target_rec.version or 1)
+        req_id = target_rec.requester_id or target_rec.actor_id
+
+        # Record inbound event consumption for anti-replay
+        try:
+            session.add(
+                V5AdminDecisionAuditRecord(
+                    id=f"naud-{uuid.uuid4().hex[:12]}",
+                    provider=channel,
+                    bot_id=bot_id,
+                    inbound_event_id=eff_event_id,
+                    requester_id=req_id,
+                    approver_id=principal.username,
+                    unit_id=plan_id,
+                    unit_version=unit_ver,
+                    presented_message_ref=target_rec.presented_message_ref,
+                    canonical_digest=plan_sha,
+                    policy_revision="v5.1",
+                    semantic_decision="NATURAL_APPROVE",
+                    evidence_quote_redacted=scrub_secrets_deep(quote_text)[:250],
+                    model_route=f"natural_{channel}",
+                    validation_result="VERIFIED_BINDING",
+                    decision_at=now,
+                )
+            )
+            session.flush()
+        except IntegrityError:
+            return {
+                "status": "REPLAY_BLOCKED",
+                "error_code": "NATURAL_CONFIRM_REPLAYED",
+                "message": "⚠️ Tin nhắn xác nhận này đã được ghi nhận trước đó; không thực thi lại.",
+            }
+
+    eff_ctx = dict(service_context or {})
+    if task_service is not None and "task_service" not in eff_ctx:
+        eff_ctx["task_service"] = task_service
+    exec_res = approve_and_execute_v51_plan(
+        db_manager=db_manager,
+        plan_id=plan_id,
+        approver_principal=principal,
+        expected_plan_sha256=plan_sha,
+        service_context=eff_ctx,
+        incident_engine=incident_engine,
+        audit_note=f"Bounded natural confirm ({channel}): {quote_text[:120]}",
+        broker=broker,
+    )
+    return exec_res

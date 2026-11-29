@@ -13,10 +13,12 @@ import secrets
 import stat
 import tempfile
 import threading
+import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional
 
 from app.services.assistant_v5.mcp.auth import MCPAuthVerifier, RunBinding
 from app.services.zalo_assistant.identity_rbac import ZaloPrincipal
@@ -130,18 +132,52 @@ class ActiveRunBroker:
         max_queue: int = 32,
         default_ttl_seconds: int = 120,
         lease_manager: Optional[RunLeaseFileManager] = None,
+        max_concurrent_native: int = 2,
+        max_concurrent_zeroclaw: int = 1,
     ):
         self.max_queue = max_queue
         self.default_ttl_seconds = default_ttl_seconds
         self.lease_manager = lease_manager
+        self.max_concurrent_native = max(1, min(int(max_concurrent_native), 8))
+        # Preserve ZeroClaw Semaphore(1) because lease-file isolation is single-run (`§12`)
+        self.max_concurrent_zeroclaw = 1 if max_concurrent_zeroclaw < 1 else int(max_concurrent_zeroclaw)
         self._lock = threading.RLock()
-        self._turn_semaphore = threading.Semaphore(1)
+        self._native_semaphore = threading.Semaphore(self.max_concurrent_native)
+        self._zeroclaw_semaphore = threading.Semaphore(self.max_concurrent_zeroclaw)
+        self._session_locks: Dict[str, threading.RLock] = {}
+        self._target_locks: Dict[str, threading.RLock] = {}
         self._waiting_count = 0
         self._sessions: Dict[str, ServerSessionRecord] = {}
         self._session_by_key: Dict[str, str] = {}
         self._active_runs: Dict[str, RunBinding] = {}
         self._completed_runs: Dict[str, RunBinding] = {}
         self.auth_verifier = MCPAuthVerifier(self.get_active_run)
+
+    @contextmanager
+    def acquire_target_lock(self, target_type: str, target_id: str, timeout_s: float = 10.0) -> Iterator[None]:
+        key = f"{str(target_type or 'system').strip().lower()}:{str(target_id or 'default').strip().lower()}"
+        with self._lock:
+            tlock = self._target_locks.setdefault(key, threading.RLock())
+        acquired = tlock.acquire(timeout=max(0.1, float(timeout_s)))
+        if not acquired:
+            raise TimeoutError(f"TARGET_LOCK_BUSY: Đối tượng `{key}` đang được thao tác bởi luồng khác.")
+        try:
+            yield
+        finally:
+            tlock.release()
+
+    def _get_session_lock(self, session_id: str) -> threading.RLock:
+        with self._lock:
+            return self._session_locks.setdefault(session_id, threading.RLock())
+
+    def cancel_session_runs(self, session_id: str) -> int:
+        count = 0
+        with self._lock:
+            run_ids = [rid for rid, b in self._active_runs.items() if b.session_id == session_id]
+        for rid in run_ids:
+            if self.cancel_run(rid):
+                count += 1
+        return count
 
     def get_or_create_session(
         self,
@@ -220,49 +256,88 @@ class ActiveRunBroker:
         ttl_seconds: Optional[int] = None,
         max_tool_calls: int = 12,
         allowed_tools_scope: Optional[FrozenSet[str]] = None,
+        runtime_kind: str = "native",
+        deadline_monotonic: Optional[float] = None,
+        run_id: Optional[str] = None,
+        user_constraints: Optional[Dict[str, Any]] = None,
     ) -> RunBinding:
         if not principal.is_authorized:
             raise PermissionError("UNAUTHORIZED_PRINCIPAL")
         if admin_only and not principal.is_admin:
             raise PermissionError("ADMIN_ONLY_FIRST_RELEASE")
 
+        if deadline_monotonic is not None:
+            remaining_s = float(deadline_monotonic) - time.monotonic()
+            if remaining_s <= 0.05:
+                raise TimeoutError("DEADLINE_EXCEEDED: Ngân sách thời gian trước khi cấp phiên đã hết.")
+            wait_budget_s = remaining_s
+        else:
+            wait_budget_s = float(ttl_seconds or 15.0)
+
+        rk = "zeroclaw" if str(runtime_kind).strip().lower() == "zeroclaw" else "native"
+        sem = self._zeroclaw_semaphore if rk == "zeroclaw" else self._native_semaphore
+        sess_lock = self._get_session_lock(session_id)
+
         with self._lock:
             if self._waiting_count >= self.max_queue:
                 raise RuntimeError("QUEUE_FULL: Runtime turn queue exceeded")
             self._waiting_count += 1
-        acquired = self._turn_semaphore.acquire(timeout=15.0)
-        with self._lock:
-            self._waiting_count = max(0, self._waiting_count - 1)
-        if not acquired:
-            raise TimeoutError("BROKER_BUSY: Timeout waiting for serialized active turn slot")
+        sem_acquired = False
+        sess_acquired = False
+        try:
+            sess_acquired = sess_lock.acquire(timeout=max(0.05, wait_budget_s))
+            if not sess_acquired:
+                raise TimeoutError("BROKER_BUSY: Timeout waiting for conversation turn ordering lock")
+            if deadline_monotonic is not None:
+                rem_after_sess = float(deadline_monotonic) - time.monotonic()
+                if rem_after_sess <= 0.05:
+                    raise TimeoutError("DEADLINE_EXCEEDED: Hết ngân sách thời gian trong hàng đợi hội thoại.")
+                sem_wait = rem_after_sess
+            else:
+                sem_wait = wait_budget_s
+            sem_acquired = sem.acquire(timeout=max(0.05, sem_wait))
+            if not sem_acquired:
+                raise TimeoutError("BROKER_BUSY: Timeout waiting for runtime turn slot")
+        finally:
+            with self._lock:
+                self._waiting_count = max(0, self._waiting_count - 1)
+            if not sem_acquired and sess_acquired:
+                sess_lock.release()
 
-        run_id = f"run51-{uuid.uuid4().hex[:12]}"
+        eff_run_id = run_id or f"run51-{uuid.uuid4().hex[:12]}"
         try:
             sess = self.load_session(session_id, principal=principal)
             sess.last_active_at = datetime.now(timezone.utc)
-            ttl = max(5, int(ttl_seconds or self.default_ttl_seconds))
+            if deadline_monotonic is not None:
+                rem_ttl = max(1, int(min(float(ttl_seconds or self.default_ttl_seconds), max(1.0, float(deadline_monotonic) - time.monotonic()))))
+            else:
+                rem_ttl = max(5, int(ttl_seconds or self.default_ttl_seconds))
             binding = RunBinding(
-                run_id=run_id,
+                run_id=eff_run_id,
                 session_id=session_id,
                 principal=principal,
                 mcp_token=secrets.token_urlsafe(24),
                 mode=mode,
                 channel=channel,
                 chat_id=chat_id,
-                expires_at=datetime.now(timezone.utc) + timedelta(seconds=ttl),
+                expires_at=datetime.now(timezone.utc) + timedelta(seconds=rem_ttl),
                 admin_only=admin_only,
                 max_tool_calls=max_tool_calls,
                 allowed_tools_scope=allowed_tools_scope,
+                runtime_kind=rk,
+                deadline_monotonic=deadline_monotonic,
+                user_constraints=dict(user_constraints or {}),
             )
             with self._lock:
-                self._active_runs[run_id] = binding
+                self._active_runs[eff_run_id] = binding
             if self.lease_manager is not None:
                 self.lease_manager.write_lease(binding)
             return binding
         except Exception:
             with self._lock:
-                self._active_runs.pop(run_id, None)
-            self._turn_semaphore.release()
+                self._active_runs.pop(eff_run_id, None)
+            sem.release()
+            sess_lock.release()
             raise
 
     def get_active_run(self, run_id: str) -> Optional[RunBinding]:
@@ -271,17 +346,19 @@ class ActiveRunBroker:
 
     def cancel_run(self, run_id: str) -> bool:
         found = False
+        b: Optional[RunBinding] = None
         with self._lock:
             b = self._active_runs.get(run_id) or self._completed_runs.get(run_id)
             if b is not None:
-                b.cancelled = True
-                b.revoked = True
                 found = True
+        if b is not None:
+            b.cancel_and_revoke()
         if found and self.lease_manager is not None:
             self.lease_manager.revoke_lease(run_id)
         return found
 
     def finish_run(self, run_id: str) -> Optional[RunBinding]:
+        b: Optional[RunBinding] = None
         with self._lock:
             b = self._active_runs.pop(run_id, None)
             if b is not None:
@@ -291,10 +368,18 @@ class ActiveRunBroker:
                     oldest_key = next(iter(self._completed_runs))
                     self._completed_runs.pop(oldest_key, None)
         if b is not None:
+            sem = self._zeroclaw_semaphore if b.runtime_kind == "zeroclaw" else self._native_semaphore
+            sess_lock = self._get_session_lock(b.session_id)
             try:
                 if self.lease_manager is not None:
                     self.lease_manager.revoke_lease(run_id)
             finally:
-                self._turn_semaphore.release()
+                try:
+                    sem.release()
+                finally:
+                    try:
+                        sess_lock.release()
+                    except RuntimeError:
+                        pass
         return b
 

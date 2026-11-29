@@ -14,7 +14,7 @@ import logging
 import random
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import and_, select, text, update
 from sqlalchemy.orm import Session
@@ -58,10 +58,52 @@ def verify_zalo_webhook_secret(header_secret: Optional[str], expected_secret: st
     return hmac.compare_digest(got.encode("utf-8"), exp.encode("utf-8"))
 
 
+def _find_semantic_split_point(remaining: str, slice_limit: int) -> int:
+    """
+    Find the best semantic section/item boundary <= slice_limit so profiles/incidents are kept intact.
+    Falls back to paragraph/line/word boundaries cleanly.
+    """
+    import re as _re
+
+    min_floor = int(slice_limit * 0.28)
+    best = -1
+
+    # 1. Double newline followed by numbered item or markdown section header (`\n\n2. `, `\n\n**`)
+    for m in _re.finditer(r"\n\n(?=(?:\*\*\d+\.|\d+\.\s|\*\*[A-ZÀ-Ỹ]))", remaining[:slice_limit]):
+        if m.start() >= min_floor:
+            best = m.start()
+    if best >= min_floor:
+        return best
+
+    # 2. Paragraph break (`\n\n`)
+    p_cut = remaining.rfind("\n\n", 0, slice_limit)
+    if p_cut >= min_floor:
+        return p_cut
+
+    # 3. Single newline starting a numbered item (`\n2. `, `\n**2.`)
+    for m in _re.finditer(r"\n(?=(?:\*\*\d+\.|\d+\.\s))", remaining[:slice_limit]):
+        if m.start() >= min_floor:
+            best = m.start()
+    if best >= min_floor:
+        return best
+
+    # 4. Line break
+    l_cut = remaining.rfind("\n", 0, slice_limit)
+    if l_cut >= int(slice_limit * 0.4):
+        return l_cut
+
+    # 5. Word break
+    w_cut = remaining.rfind(" ", 0, slice_limit)
+    if w_cut > 0:
+        return w_cut
+
+    return slice_limit
+
+
 def chunk_zalo_message(text_body: str, *, max_chars: int = 1800) -> List[str]:
     """
-    Split long messages cleanly on UTF-8 / line / word boundaries within max_chars.
-    Always returns at least one chunk for non-empty input.
+    Split long messages cleanly on semantic section / paragraph / line / word boundaries within max_chars.
+    Guarantees every emitted chunk INCLUDING its `[Phần X/Y]\\n` prefix fits strictly <= max_chars.
     """
     cleaned = str(text_body or "").strip()
     if not cleaned:
@@ -70,37 +112,61 @@ def chunk_zalo_message(text_body: str, *, max_chars: int = 1800) -> List[str]:
     if len(cleaned) <= limit:
         return [cleaned]
 
-    chunks: List[str] = []
+    reserve = 22  # Safe room for `[Phần 99/99]\n` + continuation safety
+    raw_chunks: List[str] = []
     remaining = cleaned
     while remaining:
-        if len(remaining) <= limit:
-            chunks.append(remaining)
+        if len(remaining) <= (limit - reserve):
+            raw_chunks.append(remaining)
             break
-        reserve = 18  # Room for `[Phần X/Y]\n`
-        slice_limit = max(100, limit - reserve)
-        cut = remaining.rfind("\n", 0, slice_limit)
-        if cut < int(slice_limit * 0.4):
-            cut = remaining.rfind(" ", 0, slice_limit)
+        slice_limit = max(80, limit - reserve)
+        cut = _find_semantic_split_point(remaining, slice_limit)
         if cut <= 0:
             cut = slice_limit
         part = remaining[:cut].rstrip()
         if not part:
             part = remaining[:slice_limit]
             cut = slice_limit
-        chunks.append(part)
+        raw_chunks.append(part)
         remaining = remaining[cut:].lstrip()
 
-    if len(chunks) <= 1:
-        return chunks
-    total = len(chunks)
+    if len(raw_chunks) <= 1:
+        return [raw_chunks[0][:limit]] if raw_chunks else []
+
+    total = len(raw_chunks)
     tagged: List[str] = []
-    for idx, c in enumerate(chunks, 1):
+    for idx, c in enumerate(raw_chunks, 1):
         prefix = f"[Phần {idx}/{total}]\n"
-        if len(prefix) + len(c) <= limit:
-            tagged.append(prefix + c)
-        else:
-            tagged.append(c[:limit])
+        budget = max(40, limit - len(prefix))
+        body_part = c[:budget].rstrip() if len(c) > budget else c
+        tagged.append(prefix + body_part)
     return tagged
+
+
+def chunk_zalo_message_with_item_mapping(
+    text_body: str,
+    *,
+    presented_items: Sequence[Dict[str, Any]] | List[Any] = (),
+    max_chars: int = 1800,
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Split text semantically into Zalo chunks and map each presented item to its exact chunk_index."""
+    chunks = chunk_zalo_message(text_body, max_chars=max_chars)
+    total = len(chunks)
+    mapped: List[Dict[str, Any]] = []
+    for item in presented_items or []:
+        d = item.model_dump() if hasattr(item, "model_dump") else dict(item)
+        needles = [str(n).lower()[:48] for n in (d.get("displayed_text"), d.get("label"), d.get("actor_or_member"), d.get("entity_id")) if n]
+        found_idx = 1
+        for c_idx, c_txt in enumerate(chunks, 1):
+            c_low = c_txt.lower()
+            if any(nd in c_low for nd in needles):
+                found_idx = c_idx
+                break
+        d["chunk_index"] = found_idx
+        d["total_chunks"] = total
+        d["presentation_status"] = "CHUNKED" if total > 1 else d.get("presentation_status", "SHOWN")
+        mapped.append(d)
+    return chunks, mapped
 
 
 class IngressModeConflictError(RuntimeError):
@@ -247,18 +313,133 @@ class DurableMessageInbox:
             row.cursor_value = cursor_value
             row.updated_at = now
 
-    def mark_processed(self, inbox_id: str, *, state: str = "PROCESSED", principal_id: Optional[str] = None, error: Optional[str] = None) -> None:
+    def claim_inbox_message(
+        self,
+        inbox_id: str,
+        *,
+        worker_id: str,
+        lease_seconds: int = 120,
+        now_override: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically claim a RECEIVED (or stale-lease CLAIMED) inbound message with fence increment."""
+        now = _as_utc(now_override) or _utcnow()
+        lease_until = now + timedelta(seconds=max(10, int(lease_seconds)))
+        with self.db.session_scope() as session:
+            row = session.get(V4MessageInboxRecord, inbox_id)
+            if row is None:
+                return None
+            if row.state == "PROCESSED":
+                return None
+            row_lease = _as_utc(row.lease_until)
+            can_claim = (row.state == "RECEIVED") or (
+                row.state == "CLAIMED" and row_lease is not None and row_lease <= now
+            )
+            if not can_claim:
+                return None
+            cur_fence = int(row.fence or 0)
+            res = session.execute(
+                update(V4MessageInboxRecord)
+                .where(
+                    V4MessageInboxRecord.id == inbox_id,
+                    V4MessageInboxRecord.fence == cur_fence,
+                )
+                .values(
+                    state="CLAIMED",
+                    claimed_by=worker_id,
+                    lease_until=lease_until,
+                    attempt=int(row.attempt or 0) + 1,
+                    fence=cur_fence + 1,
+                    updated_at=now,
+                )
+            )
+            if res.rowcount != 1:
+                return None
+            session.flush()
+            return {
+                "inbox_id": row.id,
+                "channel": row.channel,
+                "bot_id": row.bot_id,
+                "external_message_id": row.external_message_id,
+                "update_id": row.update_id,
+                "chat_id": row.chat_id,
+                "sender_id": row.sender_id,
+                "principal_id": row.principal_id,
+                "payload": dict(row.payload_redacted_json or {}),
+                "attempt": int(row.attempt or 0) + 1,
+                "fence": cur_fence + 1,
+            }
+
+    def list_recoverable_inbox(
+        self,
+        *,
+        limit: int = 20,
+        now_override: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return RECEIVED messages or expired CLAIMED leases for crash recovery."""
+        now = _as_utc(now_override) or _utcnow()
+        with self.db.session_scope() as session:
+            rows = (
+                session.execute(
+                    select(V4MessageInboxRecord)
+                    .where(
+                        (V4MessageInboxRecord.state == "RECEIVED")
+                        | (
+                            and_(
+                                V4MessageInboxRecord.state == "CLAIMED",
+                                V4MessageInboxRecord.lease_until != None,  # noqa: E711
+                                V4MessageInboxRecord.lease_until <= now,
+                            )
+                        )
+                    )
+                    .order_by(V4MessageInboxRecord.received_at.asc())
+                    .limit(max(1, min(int(limit), 100)))
+                )
+                .scalars()
+                .all()
+            )
+            return [
+                {
+                    "inbox_id": r.id,
+                    "channel": r.channel,
+                    "bot_id": r.bot_id,
+                    "external_message_id": r.external_message_id,
+                    "update_id": r.update_id,
+                    "chat_id": r.chat_id,
+                    "sender_id": r.sender_id,
+                    "principal_id": r.principal_id,
+                    "payload": dict(r.payload_redacted_json or {}),
+                    "state": r.state,
+                    "attempt": int(r.attempt or 0),
+                    "fence": int(r.fence or 0),
+                }
+                for r in rows
+            ]
+
+    def mark_processed(
+        self,
+        inbox_id: str,
+        *,
+        state: str = "PROCESSED",
+        principal_id: Optional[str] = None,
+        error: Optional[str] = None,
+        expected_fence: Optional[int] = None,
+    ) -> bool:
         now = _utcnow()
         with self.db.session_scope() as session:
             row = session.get(V4MessageInboxRecord, inbox_id)
-            if row is not None:
-                row.state = state
-                if principal_id is not None:
-                    row.principal_id = principal_id
-                if error is not None:
-                    row.error_detail = redact_text(error)[:500]
-                row.processed_at = now
-                row.updated_at = now
+            if row is None:
+                return False
+            if expected_fence is not None and int(row.fence or 0) != int(expected_fence):
+                return False
+            row.state = state
+            row.lease_until = None
+            if principal_id is not None:
+                row.principal_id = principal_id
+            if error is not None:
+                row.error_detail = redact_text(error)[:500]
+            row.processed_at = now
+            row.updated_at = now
+            return True
 
     def list_recent(self, *, limit: int = 50, principal_id: Optional[str] = None) -> List[Dict[str, Any]]:
         with self.db.session_scope() as session:

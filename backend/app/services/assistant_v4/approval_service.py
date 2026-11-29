@@ -215,6 +215,16 @@ class ActionProposalService:
     def _serialize_proposal(r: V4ActionProposalRecord) -> Dict[str, Any]:
         args_json = dict(r.canonical_args_json or {})
         meta = dict(args_json.get("_meta") or {}) if isinstance(args_json.get("_meta"), dict) else {}
+        typed_phrase = meta.get("typed_phrase_required")
+        if not typed_phrase and str(r.unit_kind or "").upper() == "PLAN_V51":
+            from app.services.assistant_v5.plan_and_execution import extract_v51_typed_phrase_required
+
+            typed_phrase = extract_v51_typed_phrase_required(
+                risk_tier=r.risk_tier,
+                action_type=r.action_type,
+                target_id=r.target_id,
+                plan_json=args_json,
+            )
         return {
             "action_id": r.action_id,
             "actor_id": r.actor_id,
@@ -253,7 +263,7 @@ class ActionProposalService:
             "parsed_intent_summary": meta.get("parsed_intent_summary"),
             "similar_alternatives": meta.get("similar_alternatives") or [],
             "reversible": meta.get("reversible"),
-            "typed_phrase_required": meta.get("typed_phrase_required"),
+            "typed_phrase_required": typed_phrase,
             "warnings": meta.get("warnings") or [],
             "read_steps": meta.get("read_steps") or [],
             "expires_at": _as_utc(r.expires_at).isoformat(),
@@ -1772,7 +1782,9 @@ class ActionProposalService:
             prop.delivery_status = eff_status
             prop.presented_at = ts
             if increment_revision:
-                prop.presentation_revision = int(prop.presentation_revision or 1) + 1
+                prop.presentation_revision = int(prop.presentation_revision or 0) + 1
+            elif eff_status in {"SENT", "DELIVERED"} and int(prop.presentation_revision or 0) < 1:
+                prop.presentation_revision = 1
             prop.updated_at = _utcnow()
             session.flush()
             return self._serialize_proposal(prop)

@@ -4481,13 +4481,44 @@ class LabOpsDataService:
                             raise RuntimeError(
                                 f"VPN_ROUTING_MISCONFIGURED: {'; '.join(gw_status.get('routing_issues') or [])}"
                             )
-                        wg_dev = self.vpn_manager.create_member_device(username, "Thiết bị chính")
-                        profile_res = self.vpn_manager.build_dynamic_client_profile(
-                            actor={"username": username, "role": member.get("role", "RESEARCHER")},
-                            member=member,
-                            device=wg_dev,
-                            workspaces=matching_workspaces,
+                        existing_devs_clean = [
+                            d for d in ((member.get("wireguard") or {}).get("devices") or [])
+                            if not self._is_pending_placeholder_device(d)
+                        ]
+                        active_wg_dev = next(
+                            (
+                                d for d in existing_devs_clean
+                                if d.get("provider") == "wg-easy" and d.get("status") == "ACTIVE"
+                            ),
+                            None,
                         )
+                        reused_existing_dev = False
+                        profile_res = None
+                        wg_dev = None
+                        if active_wg_dev is not None:
+                            try:
+                                profile_res = self.vpn_manager.build_dynamic_client_profile(
+                                    actor={"username": username, "role": member.get("role", "RESEARCHER")},
+                                    member=member,
+                                    device=active_wg_dev,
+                                    workspaces=matching_workspaces,
+                                )
+                                wg_dev = active_wg_dev
+                                reused_existing_dev = True
+                            except Exception as reuse_exc:
+                                logger.warning(
+                                    f"Không thể tái sử dụng thiết bị WireGuard hiện có cho {username}, tạo mới: {reuse_exc}"
+                                )
+                                profile_res = None
+
+                        if profile_res is None:
+                            wg_dev = self.vpn_manager.create_member_device(username, "Thiết bị chính")
+                            profile_res = self.vpn_manager.build_dynamic_client_profile(
+                                actor={"username": username, "role": member.get("role", "RESEARCHER")},
+                                member=member,
+                                device=wg_dev,
+                                workspaces=matching_workspaces,
+                            )
                         custom_conf = profile_res.get("wireguard_conf", "")
                         if custom_conf and "[Interface]" in custom_conf:
                             wg_registered_on_gateway = True
@@ -4506,22 +4537,45 @@ class LabOpsDataService:
                                 d for d in (wg_profile_data.get("devices") or [])
                                 if not self._is_pending_placeholder_device(d)
                             ]
-                            existing_devs.append({
-                                "device_id": f"dev-{wg_dev.get('external_id') or wg_dev['id']}",
-                                "external_id": wg_dev.get("external_id") or wg_dev["id"],
-                                "provider": "wg-easy",
-                                "name": "Thiết bị chính",
-                                "client_ip": wg_client_ip,
-                                "vpn_ip": wg_client_ip,
-                                "public_key": wg_dev.get("public_key"),
-                                "server_id": target_server_id,
-                                "server_public_key": profile_res.get("server_public_key") or self.vpn_manager.get_server_public_key(),
-                                "server_endpoint": wg_server_endpoint,
-                                "allowed_subnets": dynamic_allowed_ips,
-                                "status": "ACTIVE",
-                                "enabled": True,
-                                "enrolled_at": datetime.now(timezone.utc).isoformat(),
-                            })
+                            server_pub = profile_res.get("server_public_key") or self.vpn_manager.get_server_public_key()
+                            if reused_existing_dev:
+                                updated_devs = []
+                                for dev_item in existing_devs:
+                                    if dev_item is active_wg_dev or (
+                                        dev_item.get("device_id") == active_wg_dev.get("device_id")
+                                        and dev_item.get("external_id") == active_wg_dev.get("external_id")
+                                    ):
+                                        updated_devs.append({
+                                            **dev_item,
+                                            "client_ip": wg_client_ip or dev_item.get("client_ip"),
+                                            "vpn_ip": wg_client_ip or dev_item.get("vpn_ip"),
+                                            "server_id": target_server_id,
+                                            "server_public_key": server_pub,
+                                            "server_endpoint": wg_server_endpoint,
+                                            "allowed_subnets": dynamic_allowed_ips,
+                                            "status": "ACTIVE",
+                                            "enabled": True,
+                                        })
+                                    else:
+                                        updated_devs.append(dev_item)
+                                existing_devs = updated_devs
+                            else:
+                                existing_devs.append({
+                                    "device_id": f"dev-{wg_dev.get('external_id') or wg_dev['id']}",
+                                    "external_id": wg_dev.get("external_id") or wg_dev["id"],
+                                    "provider": "wg-easy",
+                                    "name": "Thiết bị chính",
+                                    "client_ip": wg_client_ip,
+                                    "vpn_ip": wg_client_ip,
+                                    "public_key": wg_dev.get("public_key"),
+                                    "server_id": target_server_id,
+                                    "server_public_key": server_pub,
+                                    "server_endpoint": wg_server_endpoint,
+                                    "allowed_subnets": dynamic_allowed_ips,
+                                    "status": "ACTIVE",
+                                    "enabled": True,
+                                    "enrolled_at": datetime.now(timezone.utc).isoformat(),
+                                })
                             wg_profile_data["devices"] = existing_devs
                             wg_profile_data["status"] = "ACTIVE"
                     except Exception as e:
@@ -4567,11 +4621,17 @@ class LabOpsDataService:
 
                 effective_ssh_user = self._resolve_effective_ssh_login_user(username, server_id)
                 member["ssh_login_user"] = effective_ssh_user
+                if ssh_key_passphrase_mode == "PASSPHRASE_VERIFIED":
+                    step4_guide = "4. Nhập Passphrase mở khóa riêng (do Admin gửi qua kênh riêng) và đổi mật khẩu tạm ở lần đăng nhập đầu tiên."
+                elif ssh_key_passphrase_mode == "CLIENT_ENROLLED_KEY":
+                    step4_guide = "4. Kết nối bằng Private Key cá nhân của bạn và đổi mật khẩu tạm ở lần đăng nhập đầu tiên."
+                else:
+                    step4_guide = "4. Khóa SSH dùng chế độ 1 chạm (không cần Passphrase mở khóa file key); ở lần đăng nhập đầu tiên chỉ cần nhập Mật khẩu tạm (do Admin gửi qua kênh riêng) để kích hoạt và đổi mật khẩu mới."
                 vpn_guide = (
                     f"1. [VPN WireGuard] Mở ứng dụng WireGuard -> 'Import tunnel(s) from file' -> chọn tệp '{username}-labops-wg0.conf' -> Bật kết nối (Activate).\n"
                     f"2. [Tự động cài SSH Config] Chạy lệnh: bash setup-ssh-{username}.sh (tự động cài khóa riêng và ~/.ssh/config).\n"
                     f"3. [Kết nối SSH nhanh] Gõ trực tiếp: ssh labops-{username} (hoặc ssh -i ~/.ssh/id_ed25519_{username} -p {ssh_port} {effective_ssh_user}@{ssh_host}).\n"
-                    f"4. Nhập Passphrase mở khóa riêng (do Admin gửi qua kênh riêng) và đổi mật khẩu tạm ở lần đăng nhập đầu tiên."
+                    f"{step4_guide}"
                 )
 
                 vault_info = self.ssh_access_manager.vault.store_provisioned_package(
@@ -4661,7 +4721,7 @@ class LabOpsDataService:
     ) -> Dict[str, Any]:
         """
         Cấp lại cặp khóa SSH mới (khi khóa cũ bị mất hoặc lộ) và thu hồi toàn bộ khóa cũ của thành viên.
-        Mặc định require_passphrase = True để tuân thủ chính sách bảo mật Ed25519 có passphrase.
+        Mặc định require_passphrase = True để bảo vệ private key theo chính sách bảo mật (hỗ trợ tùy chọn 1 chạm khi Admin truyền require_passphrase=False).
         """
         member = self._find_member(member_id_or_username)
         username = member["username"]
@@ -4694,6 +4754,28 @@ class LabOpsDataService:
             "allow_existing_member": True,
             "_actor_id": actor,
         })
+        if not self.demo_mode and hasattr(self, "db") and self.db is not None:
+            try:
+                from app.db.models import CredentialClaimRecord
+
+                with self.db.session_scope() as session:
+                    claim_rows = (
+                        session.query(CredentialClaimRecord)
+                        .filter(
+                            CredentialClaimRecord.member_id == member["id"],
+                            CredentialClaimRecord.status == "CLAIMED",
+                        )
+                        .all()
+                    )
+                    for cr in claim_rows:
+                        cr.status = "ROTATED"
+            except Exception as exc:
+                logger.warning(
+                    "Không thể đặt lại trạng thái CredentialClaimRecord khi xoay khóa cho %s: %s",
+                    username,
+                    exc,
+                )
+
         self.audit_logs.insert(0, {
             "id": f"aud-{uuid.uuid4().hex[:12]}",
             "actor": actor,
@@ -4863,6 +4945,9 @@ class LabOpsDataService:
                 if wg_fallback_err:
                     wg_state["gateway_error"] = wg_fallback_err
 
+        has_passphrase = (
+            str(member.get("ssh_key_passphrase_mode") or "").upper() == "PASSPHRASE_VERIFIED"
+        )
         zip_bytes = self.ssh_access_manager.build_access_zip_package(
             username=username,
             ssh_host=ssh_host,
@@ -4877,6 +4962,7 @@ class LabOpsDataService:
             temporary_password=None,
             temp_password_expires_at=temp_pw_exp,
             ssh_login_user=effective_ssh_user,
+            has_passphrase=has_passphrase,
         )
 
         # Sau khi tải gói zip trọn gói, giải phóng khóa riêng một lần khỏi RAM nếu có

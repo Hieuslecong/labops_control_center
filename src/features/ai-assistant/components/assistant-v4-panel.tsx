@@ -156,6 +156,40 @@ interface V4ApprovalItem {
   error_detail?: string | null;
 }
 
+export interface V51RuntimeStatus {
+  v5_1_enabled: boolean;
+  runtime_name: string;
+  state: string;
+  transport: string;
+  mode: string;
+  write_enabled: boolean;
+  admin_only: boolean;
+  probe_passed: boolean;
+  served_model?: string | null;
+  free_only_verified?: boolean;
+  error?: string | null;
+}
+
+export interface ApprovalGateShape {
+  risk_tier?: string | null;
+  confirmation_mode?: string | null;
+  typed_phrase_required?: string | null;
+  policy_revision?: string | null;
+  unit_kind?: string | null;
+}
+
+export function requiresDashboardStepUp(item: ApprovalGateShape): boolean {
+  return (
+    item.risk_tier === 'R3' ||
+    item.risk_tier === 'R4' ||
+    item.confirmation_mode === 'DASHBOARD_STEP_UP'
+  );
+}
+
+export function requiresTypedPhrase(item: ApprovalGateShape): boolean {
+  return Boolean(item.typed_phrase_required && String(item.typed_phrase_required).trim());
+}
+
 interface V5StatusOverview {
   ownership: string;
   v5_enabled: boolean;
@@ -419,29 +453,42 @@ export function AssistantV4Panel() {
   const [typedPhraseByAction, setTypedPhraseByAction] = useState<Record<string, string>>({});
   const [confirmReasonByAction, setConfirmReasonByAction] = useState<Record<string, string>>({});
   const [v5Status, setV5Status] = useState<V5StatusOverview | null>(null);
+  const [v51Status, setV51Status] = useState<V51RuntimeStatus | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const [hRes, v5Res, mRes, covRes, tRes, invRes, appRes, prefRes, memRes, conRes, inbRes] =
-      await Promise.all([
-        fetchLabOpsJson<V4Health>('ai-assistant/v4/health'),
-        fetchLabOpsJson<V5StatusOverview>('ai-assistant/v5/status'),
-        fetchLabOpsJson<V4Metrics>('ai-assistant/v4/metrics'),
-        fetchLabOpsJson<V4EventCoverage>('ai-assistant/v4/events/coverage'),
-        fetchLabOpsJson<{ tasks: V4TaskItem[] }>('ai-assistant/v4/tasks'),
-        fetchLabOpsJson<{ investigations: V4InvestigationItem[] }>(
-          'ai-assistant/v4/investigations'
-        ),
-        fetchLabOpsJson<{ approvals: V4ApprovalItem[] }>('ai-assistant/v4/approvals'),
-        fetchLabOpsJson<V4Preferences>('ai-assistant/v4/preferences'),
-        fetchLabOpsJson<V4MemoryOverview>('ai-assistant/v4/memory?channel=zalo'),
-        fetchLabOpsJson<{ connectors: V4ConnectorItem[] }>('ai-assistant/v4/connectors'),
-        fetchLabOpsJson<{ items: V4InboxItem[] }>('ai-assistant/v4/inbox?limit=20')
-      ]);
+    const [
+      hRes,
+      v5Res,
+      v51Res,
+      mRes,
+      covRes,
+      tRes,
+      invRes,
+      appRes,
+      prefRes,
+      memRes,
+      conRes,
+      inbRes
+    ] = await Promise.all([
+      fetchLabOpsJson<V4Health>('ai-assistant/v4/health'),
+      fetchLabOpsJson<V5StatusOverview>('ai-assistant/v5/status'),
+      fetchLabOpsJson<V51RuntimeStatus>('ai-assistant/v5.1/status'),
+      fetchLabOpsJson<V4Metrics>('ai-assistant/v4/metrics'),
+      fetchLabOpsJson<V4EventCoverage>('ai-assistant/v4/events/coverage'),
+      fetchLabOpsJson<{ tasks: V4TaskItem[] }>('ai-assistant/v4/tasks'),
+      fetchLabOpsJson<{ investigations: V4InvestigationItem[] }>('ai-assistant/v4/investigations'),
+      fetchLabOpsJson<{ approvals: V4ApprovalItem[] }>('ai-assistant/v4/approvals'),
+      fetchLabOpsJson<V4Preferences>('ai-assistant/v4/preferences'),
+      fetchLabOpsJson<V4MemoryOverview>('ai-assistant/v4/memory?channel=zalo'),
+      fetchLabOpsJson<{ connectors: V4ConnectorItem[] }>('ai-assistant/v4/connectors'),
+      fetchLabOpsJson<{ items: V4InboxItem[] }>('ai-assistant/v4/inbox?limit=20')
+    ]);
 
     if (hRes.ok && hRes.data) setHealth(hRes.data);
     if (v5Res.ok && v5Res.data) setV5Status(v5Res.data);
+    if (v51Res.ok && v51Res.data) setV51Status(v51Res.data);
     if (mRes.ok && mRes.data) setMetrics(mRes.data);
     if (covRes.ok && covRes.data) setCoverage(covRes.data);
     if (tRes.ok && tRes.data) setTasks(tRes.data.tasks || []);
@@ -527,42 +574,8 @@ export function AssistantV4Panel() {
     setBusyId(item.action_id);
     setBanner(null);
 
-    const isV51OneClick =
-      item.policy_revision === 'v5.1' ||
-      item.unit_kind === 'PLAN_V51' ||
-      item.confirmation_mode === 'DASHBOARD_ONE_CLICK';
-
-    if (isV51OneClick) {
-      const res = await fetchLabOpsJson<{
-        plan_id: string;
-        status: string;
-        outcome_kind?: string;
-        summary_vi?: string;
-      }>(buildV51ApproveEndpoint(item.action_id), {
-        method: 'POST',
-        body: JSON.stringify({
-          expected_plan_sha256: item.canonical_digest || undefined,
-          reason: confirmReasonByAction[item.action_id] || 'Confirmed via one-click Dashboard POST'
-        })
-      });
-      setBusyId(null);
-      if (!res.ok) {
-        setBanner(`Xác nhận ${item.action_id} thất bại: ${res.error}`);
-        return;
-      }
-      setBanner(
-        res.data?.summary_vi ||
-          `Đã xử lý phương án ${item.action_id} -> ${res.data?.outcome_kind || res.data?.status}.`
-      );
-      await loadAll();
-      return;
-    }
-
     const headers: Record<string, string> = {};
-    const requiresStepUp =
-      item.risk_tier === 'R3' ||
-      item.risk_tier === 'R4' ||
-      item.confirmation_mode === 'DASHBOARD_STEP_UP';
+    const requiresStepUp = requiresDashboardStepUp(item);
 
     if (requiresStepUp) {
       const pw = (stepUpPasswordByAction[item.action_id] || '').trim();
@@ -577,7 +590,10 @@ export function AssistantV4Panel() {
         method: 'POST',
         body: JSON.stringify({
           password: pw,
-          action: 'v4_confirm_action',
+          action:
+            item.policy_revision === 'v5.1' || item.unit_kind === 'PLAN_V51'
+              ? 'v51_approve_plan'
+              : 'v4_confirm_action',
           target_id: item.action_id
         })
       });
@@ -587,6 +603,39 @@ export function AssistantV4Panel() {
         return;
       }
       headers['X-LabOps-Step-Up-Token'] = stepRes.data.step_up_token;
+    }
+
+    const isV51Plan =
+      item.policy_revision === 'v5.1' ||
+      item.unit_kind === 'PLAN_V51' ||
+      item.confirmation_mode === 'DASHBOARD_ONE_CLICK';
+
+    if (isV51Plan) {
+      const res = await fetchLabOpsJson<{
+        plan_id: string;
+        status: string;
+        outcome_kind?: string;
+        summary_vi?: string;
+      }>(buildV51ApproveEndpoint(item.action_id), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          expected_plan_sha256: item.canonical_digest || undefined,
+          typed_confirmation: typedPhraseByAction[item.action_id] || '',
+          reason: confirmReasonByAction[item.action_id] || 'Confirmed via Dashboard POST'
+        })
+      });
+      setBusyId(null);
+      if (!res.ok) {
+        setBanner(`Xác nhận ${item.action_id} thất bại: ${res.error}`);
+        return;
+      }
+      setBanner(
+        res.data?.summary_vi ||
+          `Đã xử lý phương án ${item.action_id} -> ${res.data?.outcome_kind || res.data?.status}.`
+      );
+      await loadAll();
+      return;
     }
 
     const endpoint = item.unit_kind
@@ -750,7 +799,10 @@ export function AssistantV4Panel() {
     metrics?.notification_ownership?.effective_owner ??
     health?.notification_ownership?.effective_owner ??
     'V2_LEGACY';
-  const isV5Active = v5Status?.ownership === 'V5_ACTIVE' || Boolean(v5Status?.v5_enabled);
+  const isV51Active =
+    Boolean(v51Status?.v5_1_enabled) || String(v5Status?.ownership || '').startsWith('V51');
+  const isV5Active =
+    v5Status?.ownership === 'V5_ACTIVE' || isV51Active || Boolean(v5Status?.v5_enabled);
   const kbChunksCount =
     v5Status?.knowledge_index?.active_chunks ?? v5Status?.knowledge_index?.total_chunks ?? 0;
 
@@ -760,7 +812,8 @@ export function AssistantV4Panel() {
         <div>
           <h3 className='text-sm font-semibold flex items-center gap-1.5'>
             <IconSparkles className='h-4 w-4 text-primary' />
-            LabOps Personal AI Agent {isV5Active ? 'V5' : 'V4 / V5'} Control Plane
+            LabOps Personal AI Agent {isV51Active ? 'V5.1' : isV5Active ? 'V5' : 'V4 / V5'} Control
+            Plane
           </h3>
           <p className='text-xs text-muted-foreground'>
             System-Aware Agentic RAG • Durable Event Engine • Scoped Memory • Persistent Tasks &amp;
@@ -788,6 +841,13 @@ export function AssistantV4Panel() {
                 KB: {kbChunksCount} chunks
               </Badge>
             </>
+          )}
+          {v51Status?.v5_1_enabled && (
+            <Badge variant='secondary' className='text-xs font-mono'>
+              V5.1: {v51Status.runtime_name} ({v51Status.state}) •{' '}
+              {v51Status.served_model || 'model_free'}
+              {v51Status.free_only_verified ? ' [Free]' : ''}
+            </Badge>
           )}
           <Badge variant='outline' className='text-xs font-mono'>
             Alert Policy: {formatV4Scalar(effectiveOwner)}
@@ -1100,15 +1160,19 @@ export function AssistantV4Panel() {
                     <Badge variant='outline' className='text-xs'>
                       {a.outcome_kind || a.state}
                     </Badge>
-                    {a.confirmation_mode === 'DASHBOARD_STEP_UP' &&
-                      a.policy_revision !== 'v5.1' && (
-                        <Badge variant='destructive' className='text-xs'>
-                          STEP-UP
-                        </Badge>
-                      )}
-                    {a.policy_revision === 'v5.1' && (
+                    {requiresDashboardStepUp(a) && (
+                      <Badge variant='destructive' className='text-xs'>
+                        STEP-UP
+                      </Badge>
+                    )}
+                    {a.policy_revision === 'v5.1' && !requiresDashboardStepUp(a) && (
                       <Badge variant='default' className='text-xs'>
                         V5.1 ONE-CLICK
+                      </Badge>
+                    )}
+                    {a.policy_revision === 'v5.1' && requiresDashboardStepUp(a) && (
+                      <Badge variant='outline' className='text-xs'>
+                        V5.1 STEP-UP
                       </Badge>
                     )}
                     {a.canonical_digest && (
@@ -1141,45 +1205,39 @@ export function AssistantV4Panel() {
                       placeholder='Ghi chú xác nhận...'
                       className='text-xs h-8 max-w-xs'
                     />
-                    {a.policy_revision !== 'v5.1' &&
-                      a.unit_kind !== 'PLAN_V51' &&
-                      (a.risk_tier === 'R3' ||
-                        a.risk_tier === 'R4' ||
-                        a.confirmation_mode === 'DASHBOARD_STEP_UP') && (
-                        <Input
-                          id={`v4-stepup-password-${a.action_id}`}
-                          name={`v4StepUpPassword_${a.action_id}`}
-                          aria-label='Mật khẩu Admin Step-Up cho hành động nhạy cảm'
-                          type='password'
-                          value={stepUpPasswordByAction[a.action_id] || ''}
-                          onChange={(e) =>
-                            setStepUpPasswordByAction((prev) => ({
-                              ...prev,
-                              [a.action_id]: e.target.value
-                            }))
-                          }
-                          placeholder={`Mật khẩu Admin Step-Up (${a.risk_tier})`}
-                          className='text-xs h-8 max-w-xs'
-                        />
-                      )}
-                    {a.policy_revision !== 'v5.1' &&
-                      a.unit_kind !== 'PLAN_V51' &&
-                      a.typed_phrase_required && (
-                        <Input
-                          id={`v4-typed-phrase-${a.action_id}`}
-                          name={`v4TypedPhrase_${a.action_id}`}
-                          aria-label='Cụm xác nhận bắt buộc cho R4'
-                          value={typedPhraseByAction[a.action_id] || ''}
-                          onChange={(e) =>
-                            setTypedPhraseByAction((prev) => ({
-                              ...prev,
-                              [a.action_id]: e.target.value
-                            }))
-                          }
-                          placeholder={a.typed_phrase_required}
-                          className='text-xs h-8 max-w-xs font-mono'
-                        />
-                      )}
+                    {requiresDashboardStepUp(a) && (
+                      <Input
+                        id={`v4-stepup-password-${a.action_id}`}
+                        name={`v4StepUpPassword_${a.action_id}`}
+                        aria-label='Mật khẩu Admin Step-Up cho hành động nhạy cảm'
+                        type='password'
+                        value={stepUpPasswordByAction[a.action_id] || ''}
+                        onChange={(e) =>
+                          setStepUpPasswordByAction((prev) => ({
+                            ...prev,
+                            [a.action_id]: e.target.value
+                          }))
+                        }
+                        placeholder={`Mật khẩu Admin Step-Up (${a.risk_tier})`}
+                        className='text-xs h-8 max-w-xs'
+                      />
+                    )}
+                    {requiresTypedPhrase(a) && (
+                      <Input
+                        id={`v4-typed-phrase-${a.action_id}`}
+                        name={`v4TypedPhrase_${a.action_id}`}
+                        aria-label='Cụm xác nhận bắt buộc cho R4'
+                        value={typedPhraseByAction[a.action_id] || ''}
+                        onChange={(e) =>
+                          setTypedPhraseByAction((prev) => ({
+                            ...prev,
+                            [a.action_id]: e.target.value
+                          }))
+                        }
+                        placeholder={a.typed_phrase_required || ''}
+                        className='text-xs h-8 max-w-xs font-mono'
+                      />
+                    )}
                     <Button
                       size='sm'
                       className='h-8 text-xs'

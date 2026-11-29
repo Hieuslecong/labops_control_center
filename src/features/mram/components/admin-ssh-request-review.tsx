@@ -15,6 +15,7 @@ import { toast } from 'sonner';
 interface AdminSshRequestReviewProps {
   requestId: string;
   inviteToken?: string;
+  inviteCookieVerified?: boolean;
 }
 
 interface HostEntry {
@@ -47,7 +48,12 @@ interface GpuEntry {
   vram_total_mb?: number;
 }
 
-export function AdminSshRequestReview({ requestId, inviteToken }: AdminSshRequestReviewProps) {
+export function AdminSshRequestReview({
+  requestId,
+  inviteToken,
+  inviteCookieVerified = false
+}: AdminSshRequestReviewProps) {
+  const hasInviteAuth = Boolean(inviteToken || inviteCookieVerified);
   const [reqItem, setReqItem] = useState<ServerAccessRequestItem | null>(null);
   const [hosts, setHosts] = useState<HostEntry[]>([]);
   const [poolsByHost, setPoolsByHost] = useState<Record<string, PoolEntry[]>>({});
@@ -129,22 +135,23 @@ export function AdminSshRequestReview({ requestId, inviteToken }: AdminSshReques
         toast.error('Không thể tải chi tiết yêu cầu SSH', { description: res.error });
       }
 
-      if (inviteToken && !skipInviteVerify) {
-        const vRes = await labopsCall<{ valid: boolean; reason?: string }>(
-          `admin/approval-invitations/verify?request_id=${encodeURIComponent(requestId)}&token=${encodeURIComponent(inviteToken)}`
-        );
+      if (hasInviteAuth && !skipInviteVerify) {
+        const verifyQuery = inviteToken
+          ? `admin/approval-invitations/verify?request_id=${encodeURIComponent(requestId)}&token=${encodeURIComponent(inviteToken)}`
+          : `admin/approval-invitations/verify?request_id=${encodeURIComponent(requestId)}`;
+        const vRes = await labopsCall<{ valid: boolean; reason?: string }>(verifyQuery);
         if (vRes.ok && vRes.data) {
           setInviteStatus(vRes.data);
         }
       }
       setLoading(false);
     },
-    [requestId, inviteToken]
+    [requestId, inviteToken, hasInviteAuth]
   );
 
   /* oxlint-disable react/set-state-in-effect */
   useEffect(() => {
-    if (typeof window !== 'undefined' && inviteToken) {
+    if (typeof window !== 'undefined' && hasInviteAuth) {
       const currentUrl = new URL(window.location.href);
       if (currentUrl.searchParams.has('verified')) {
         currentUrl.searchParams.delete('verified');
@@ -152,7 +159,7 @@ export function AdminSshRequestReview({ requestId, inviteToken }: AdminSshReques
       }
     }
     void loadDetail();
-  }, [loadDetail, inviteToken]);
+  }, [loadDetail, hasInviteAuth]);
   /* oxlint-enable react/set-state-in-effect */
 
   // Host switch MUST reset poolId and gpuUuid cleanly
@@ -192,7 +199,7 @@ export function AdminSshRequestReview({ requestId, inviteToken }: AdminSshReques
     }
   };
 
-  const hasValidInvite = Boolean(inviteToken && inviteStatus?.valid);
+  const hasValidInvite = Boolean(hasInviteAuth && inviteStatus?.valid);
 
   const handleDecision = async (action: 'approve' | 'reject' | 'request-info') => {
     const extraHeaders: Record<string, string> = {};
@@ -287,7 +294,7 @@ export function AdminSshRequestReview({ requestId, inviteToken }: AdminSshReques
   const hostGpus = gpusByHost[hostId] || [];
   const isFinal = !['PENDING_APPROVAL', 'NEED_INFO'].includes(reqItem.status);
 
-  const isStandaloneInvite = Boolean(inviteToken);
+  const isStandaloneInvite = hasInviteAuth;
 
   if (isStandaloneInvite && completedDecision) {
     const ver = completedDecision.verification || reqItem.provisioning?.verification || {};

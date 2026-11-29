@@ -279,6 +279,7 @@ def test_seed_001_to_007_ux_persona_capabilities_briefing_oos_and_rbac(tmp_path:
                 host_id="workstation",
                 title="NVMe /data 95% từ hôm qua",
                 recommended_action="Dọn cache",
+                evidence_json={"sla_due_at": (yesterday + timedelta(hours=4)).isoformat()},
                 detected_at=yesterday,
                 last_observed_at=yesterday,
             )
@@ -286,7 +287,9 @@ def test_seed_001_to_007_ux_persona_capabilities_briefing_oos_and_rbac(tmp_path:
     r4 = facade_od.handle_natural_message(text="hôm nay tôi có việc gì không", principal=adm_od, channel="zalo", chat_id="z-adm")
     assert r4["intent"] == "ADMIN_BRIEFING"
     assert r4["briefing"]["overdue_count"] >= 1
-    assert "inc-overdue-01" in r4["reply"]
+    assert "NVMe /data 95%" in r4["reply"]
+    assert "QUÁ HẠN" in r4["reply"]
+    assert "inc-overdue-01" in {it["entity_id"] for it in r4["briefing"]["presented_items"]}
 
     # SEED-005: Out-of-scope polite decline without general chat or tools
     r5 = facade.handle_natural_message(text="viết paper giúp tôi", principal=adm, channel="zalo", chat_id="z-adm")

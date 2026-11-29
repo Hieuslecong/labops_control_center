@@ -438,7 +438,7 @@ export function MemberManagementView() {
     );
     if (result) {
       toast.success(
-        `Đã tạo cặp khóa Ed25519 mới (${requirePassphrase ? 'bảo vệ Passphrase' : 'tùy chọn không passphrase'}) cho @${member.username}.`
+        `Đã tạo cặp khóa Ed25519 mới (${requirePassphrase ? 'bảo vệ Passphrase' : '1 chạm không Passphrase'}) cho @${member.username}.`
       );
     }
   };
@@ -1519,8 +1519,8 @@ export function MemberManagementView() {
 
                                         <div className='rounded-md border p-3 space-y-2 bg-muted/30'>
                                           <p className='text-xs font-semibold'>
-                                            A. Cấp lại Khóa SSH Ed25519 (Mặc định Passphrase) &amp;
-                                            Bàn giao qua Kênh Riêng
+                                            A. Cấp lại Khóa SSH Ed25519 (Mặc định Bảo vệ bằng
+                                            Passphrase) &amp; Bàn giao qua Kênh Riêng
                                           </p>
                                           <div className='flex flex-wrap gap-2'>
                                             <Button
@@ -1531,7 +1531,7 @@ export function MemberManagementView() {
                                                 void rotateMemberSshKeypair(member, true)
                                               }
                                             >
-                                              🔒 Cấp khóa Ed25519 có Passphrase (Khuyến nghị)
+                                              🔒 Cấp khóa Ed25519 có Passphrase (Mặc định)
                                             </Button>
                                             <Button
                                               type='button'
@@ -1542,7 +1542,7 @@ export function MemberManagementView() {
                                                 void rotateMemberSshKeypair(member, false)
                                               }
                                             >
-                                              Cấp khóa không Passphrase (Chỉ thử nghiệm nội bộ)
+                                              ⚡ Cấp khóa không Passphrase (1 chạm — Tùy chọn)
                                             </Button>
                                             <Button
                                               type='button'

@@ -27,10 +27,18 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
   AssistantV4Panel,
+  type V51RuntimeStatus,
   extractChatCommandError,
   formatAssistantRouteLabel
 } from './assistant-v4-panel';
 import { formatIctTime } from '@/features/jobs/api/service';
+
+interface ChatGoalEntry {
+  goal_id?: string;
+  requested_outcome?: string;
+  status?: string;
+  blocker?: string | null;
+}
 
 interface ChatEntry {
   sender: string;
@@ -42,6 +50,8 @@ interface ChatEntry {
   v4_route?: string;
   v4_intent?: string;
   v4_session_id?: string;
+  proposal_id?: string;
+  goal_ledger?: ChatGoalEntry[];
 }
 
 interface OverviewHostItem {
@@ -213,6 +223,7 @@ export default function AIAssistantView() {
   const [loading, setLoading] = useState(true);
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [v5Status, setV5Status] = useState<V5StatusSummary | null>(null);
+  const [v51Status, setV51Status] = useState<V51RuntimeStatus | null>(null);
   const [reports, setReports] = useState<ReportItem[]>([]);
   const [incidents, setIncidents] = useState<IncidentItem[]>([]);
   const [identityLinks, setIdentityLinks] = useState<IdentityLinkItem[]>([]);
@@ -253,22 +264,35 @@ export default function AIAssistantView() {
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
-      const [ovRes, v5Res, repRes, incRes, linkRes, subRes, cfgRes, toolRes, histRes, dbRes] =
-        await Promise.all([
-          fetch('/api/labops/ai-assistant/overview'),
-          fetch('/api/labops/ai-assistant/v5/status'),
-          fetch('/api/labops/ai-assistant/reports'),
-          fetch('/api/labops/ai-assistant/incidents?limit=50'),
-          fetch('/api/labops/ai-assistant/identity-links'),
-          fetch('/api/labops/ai-assistant/subscriptions'),
-          fetch('/api/labops/ai-assistant/config'),
-          fetch('/api/labops/ai-assistant/tools'),
-          fetch('/api/labops/ai-assistant/history'),
-          fetch('/api/labops/ai-assistant/daily-brief/status')
-        ]);
+      const [
+        ovRes,
+        v5Res,
+        v51Res,
+        repRes,
+        incRes,
+        linkRes,
+        subRes,
+        cfgRes,
+        toolRes,
+        histRes,
+        dbRes
+      ] = await Promise.all([
+        fetch('/api/labops/ai-assistant/overview'),
+        fetch('/api/labops/ai-assistant/v5/status'),
+        fetch('/api/labops/ai-assistant/v5.1/status'),
+        fetch('/api/labops/ai-assistant/reports'),
+        fetch('/api/labops/ai-assistant/incidents?limit=50'),
+        fetch('/api/labops/ai-assistant/identity-links'),
+        fetch('/api/labops/ai-assistant/subscriptions'),
+        fetch('/api/labops/ai-assistant/config'),
+        fetch('/api/labops/ai-assistant/tools'),
+        fetch('/api/labops/ai-assistant/history'),
+        fetch('/api/labops/ai-assistant/daily-brief/status')
+      ]);
 
       if (ovRes.ok) setOverview(await ovRes.json());
       if (v5Res.ok) setV5Status(await v5Res.json());
+      if (v51Res.ok) setV51Status(await v51Res.json());
       if (repRes.ok) {
         const rData = await repRes.json();
         setReports(rData.reports || []);
@@ -350,6 +374,17 @@ export default function AIAssistantView() {
           : data.success
             ? 'Đã thực thi thành công.'
             : extractChatCommandError(data, res.status);
+      const rawPlan =
+        data.plan && typeof data.plan === 'object' ? (data.plan as { plan_id?: unknown }) : null;
+      const proposalId =
+        typeof data.proposal_id === 'string' && data.proposal_id
+          ? data.proposal_id
+          : typeof rawPlan?.plan_id === 'string' && rawPlan.plan_id
+            ? rawPlan.plan_id
+            : undefined;
+      const goalLedger = Array.isArray(data.goal_ledger)
+        ? (data.goal_ledger as ChatGoalEntry[])
+        : undefined;
       setChatLog((prev) => [
         ...prev,
         {
@@ -380,7 +415,9 @@ export default function AIAssistantView() {
               ? data.session_id
               : typeof data.v4_session_id === 'string'
                 ? data.v4_session_id
-                : undefined
+                : undefined,
+          proposal_id: proposalId,
+          goal_ledger: goalLedger
         }
       ]);
       void fetchData();
@@ -598,13 +635,22 @@ export default function AIAssistantView() {
 
   const repoIncidents = incidents.filter((i) => i.source === 'repository_guard');
   const openIncidentsCount = overview?.open_incidents_count ?? 0;
-  const isV5Active = v5Status?.ownership === 'V5_ACTIVE' || Boolean(v5Status?.v5_enabled);
+  const isV51Active =
+    Boolean(v51Status?.v5_1_enabled) || String(v5Status?.ownership || '').startsWith('V51');
+  const isV5Active =
+    v5Status?.ownership === 'V5_ACTIVE' || isV51Active || Boolean(v5Status?.v5_enabled);
   const versionTag =
-    v5Status?.ownership === 'V5_ACTIVE'
-      ? 'V5'
-      : v5Status?.ownership === 'V5_SHADOW'
-        ? 'V5 (Shadow)'
-        : 'V4/V5';
+    v5Status?.ownership === 'V51_ACTIVE'
+      ? 'V5.1'
+      : v5Status?.ownership === 'V51_SHADOW'
+        ? 'V5.1 (Shadow)'
+        : v5Status?.ownership === 'V51_STAGING'
+          ? 'V5.1 (Staging)'
+          : v5Status?.ownership === 'V5_ACTIVE'
+            ? 'V5'
+            : v5Status?.ownership === 'V5_SHADOW'
+              ? 'V5 (Shadow)'
+              : 'V4/V5';
 
   return (
     <div className='space-y-6' data-vendor-ready={Boolean(IconBan)}>
@@ -631,7 +677,7 @@ export default function AIAssistantView() {
             onClick={() => setActiveTab('v4')}
           >
             <IconSparkles className='h-4 w-4 mr-1' />
-            {isV5Active ? 'V5' : 'V4/V5'} Control Plane
+            {isV51Active ? 'V5.1' : isV5Active ? 'V5' : 'V4/V5'} Control Plane
           </Button>
           <Button variant='outline' size='sm' onClick={fetchData} disabled={loading}>
             <IconRefresh className={`h-4 w-4 mr-1 ${loading ? 'animate-spin' : ''}`} />
@@ -640,6 +686,13 @@ export default function AIAssistantView() {
           {v5Status?.ownership && (
             <Badge variant={isV5Active ? 'default' : 'outline'} className='font-mono text-xs'>
               Mode: {v5Status.ownership}
+            </Badge>
+          )}
+          {v51Status?.v5_1_enabled && (
+            <Badge variant='secondary' className='font-mono text-xs'>
+              Runtime: {v51Status.runtime_name} ({v51Status.state}) •{' '}
+              {v51Status.served_model || 'model_free'}
+              {v51Status.free_only_verified ? ' (Free)' : ''}
             </Badge>
           )}
           <Badge variant='outline' className='font-mono text-xs'>
@@ -682,7 +735,7 @@ export default function AIAssistantView() {
           </TabsTrigger>
           <TabsTrigger value='v4' className='!h-auto flex-1 min-w-[130px] text-xs py-2'>
             <IconSparkles className='h-3.5 w-3.5 mr-1' />
-            Personal AI {isV5Active ? 'V5' : 'V4/V5'}
+            Personal AI {isV51Active ? 'V5.1' : isV5Active ? 'V5' : 'V4/V5'}
           </TabsTrigger>
         </TabsList>
 
@@ -863,7 +916,7 @@ export default function AIAssistantView() {
                     }
                     disabled={sending}
                   >
-                    Thử chat AI {isV5Active ? 'V5' : 'V4/V5'}
+                    Thử chat AI {isV51Active ? 'V5.1' : isV5Active ? 'V5' : 'V4/V5'}
                   </Button>
                 </div>
               </div>
@@ -902,11 +955,24 @@ export default function AIAssistantView() {
                       }`}
                     >
                       {m.text}
-                      {m.tool_traces && m.tool_traces.length > 0 && (
-                        <div className='mt-2 pt-2 border-t text-xs text-muted-foreground'>
-                          <div>
-                            Tools: {m.tool_traces.map((t) => `${t.tool}[${t.status}]`).join(', ')}
-                          </div>
+                      {((m.tool_traces && m.tool_traces.length > 0) ||
+                        m.proposal_id ||
+                        (m.goal_ledger && m.goal_ledger.length > 0)) && (
+                        <div className='mt-2 pt-2 border-t text-xs text-muted-foreground space-y-0.5'>
+                          {m.proposal_id && <div>Plan: {m.proposal_id}</div>}
+                          {m.goal_ledger && m.goal_ledger.length > 0 && (
+                            <div>
+                              Goals:{' '}
+                              {m.goal_ledger
+                                .map((g) => `${g.goal_id || 'g'}[${g.status || 'OK'}]`)
+                                .join(', ')}
+                            </div>
+                          )}
+                          {m.tool_traces && m.tool_traces.length > 0 && (
+                            <div>
+                              Tools: {m.tool_traces.map((t) => `${t.tool}[${t.status}]`).join(', ')}
+                            </div>
+                          )}
                           {m.evidence_timestamps && m.evidence_timestamps.length > 0 && (
                             <div>Evidence: {formatIctTime(m.evidence_timestamps[0])}</div>
                           )}

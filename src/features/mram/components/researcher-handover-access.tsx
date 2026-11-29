@@ -29,6 +29,7 @@ interface HandoverData {
   ssh_expires_at?: string | null;
   secret_already_claimed?: boolean;
   vault_available?: boolean;
+  has_passphrase?: boolean;
   ssh_command?: string;
   vscode_config?: string;
   message?: string;
@@ -191,17 +192,30 @@ export function ResearcherHandoverAccess() {
 
             <div className='rounded-md border bg-background p-3 space-y-1'>
               <div className='font-semibold text-blue-700 dark:text-blue-300'>
-                Bước 3 — Kết nối bằng Terminal hoặc VS Code Remote-SSH
+                Bước 3 — Cài đặt khóa từ ZIP &amp; Kết nối Terminal / VS Code
               </div>
               <p className='text-muted-foreground leading-relaxed'>
-                • <strong>Terminal / PowerShell:</strong> dán lệnh{' '}
-                <span className='font-mono'>{data.ssh_command}</span> rồi nhập mật khẩu tạm SSH ở
-                Bước 2.
-                <br />• <strong>VS Code:</strong> cài extension <strong>Remote - SSH</strong>, sao
-                chép cấu hình bên dưới dán vào tệp <span className='font-mono'>~/.ssh/config</span>,
-                nhấn <span className='font-mono'>F1</span> →{' '}
+                1. Giải nén file ZIP đã tải ở Bước 1 và chạy script cài đặt (
+                <span className='font-mono'>bash scripts/setup-macos.sh</span> trên Mac,{' '}
+                <span className='font-mono'>setup-linux.sh</span> trên Linux hoặc{' '}
+                <span className='font-mono'>.\scripts\setup-windows.ps1</span> trên Windows) để cài{' '}
+                <span className='font-mono'>~/.ssh/id_ed25519_{data.username}</span> &amp;{' '}
+                <span className='font-mono'>~/.ssh/config</span>.
+                <br />
+                2. <strong>Terminal / PowerShell:</strong> chạy{' '}
+                <span className='font-mono'>ssh labops-{data.username}</span> (hoặc{' '}
+                <span className='font-mono'>{data.ssh_command}</span>).
+                <br />
+                3. <strong>VS Code Remote-SSH:</strong> nhấn <span className='font-mono'>F1</span> →{' '}
                 <strong>Remote-SSH: Connect to Host</strong> → chọn{' '}
                 <span className='font-mono'>labops-{data.username}</span>.
+                {!data.has_passphrase && (
+                  <>
+                    <br />• Khóa SSH dùng chế độ <strong>1 chạm (không có Passphrase)</strong> — hệ
+                    thống không hỏi mật khẩu mở khóa key; khi vào màn hình kích hoạt Workspace mới
+                    nhập <strong>Mật khẩu tạm SSH</strong> ở Bước 2.
+                  </>
+                )}
               </p>
             </div>
 
@@ -336,10 +350,28 @@ export function ResearcherHandoverAccess() {
                   </Button>
                 )}
               </div>
-              {revealedSecret.passphrase && (
-                <div>
-                  Passphrase khóa riêng:{' '}
-                  <strong className='select-all'>{revealedSecret.passphrase}</strong>
+              {revealedSecret.passphrase ? (
+                <div className='flex flex-wrap items-center justify-between gap-2'>
+                  <div>
+                    Passphrase mở khóa Private Key:{' '}
+                    <strong className='select-all'>{revealedSecret.passphrase}</strong>
+                  </div>
+                  <Button
+                    size='sm'
+                    variant='outline'
+                    onClick={() => {
+                      if (revealedSecret.passphrase) {
+                        void navigator.clipboard.writeText(revealedSecret.passphrase);
+                        toast.success('Đã sao chép Passphrase khóa riêng');
+                      }
+                    }}
+                  >
+                    Sao chép Passphrase
+                  </Button>
+                </div>
+              ) : (
+                <div className='text-emerald-700 dark:text-emerald-300'>
+                  Khóa SSH 1 chạm (Không cần nhập Passphrase khi mở khóa file key).
                 </div>
               )}
             </div>

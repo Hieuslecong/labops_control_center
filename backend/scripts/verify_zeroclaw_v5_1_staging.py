@@ -658,6 +658,7 @@ def main() -> int:
                     env["svc"].db,
                     plan_id=prop_plan_id,
                     approver_principal=adm,
+                    expected_plan_sha256=((prop_res.get("plan") or {}).get("plan_sha256")),
                     service_context=router.service_context,
                     incident_engine=env["svc"].incident_engine,
                     mode="active_approved",

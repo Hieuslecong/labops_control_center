@@ -170,6 +170,17 @@ class SshRequestDecisionArgs(_BaseAdminArgs):
     reason: str = Field(default="", max_length=300)
     expected_version: Optional[int] = Field(default=None, ge=1)
     config: Optional[Dict[str, Any]] = None
+    grant_gpu: Optional[bool] = None
+    gpu_mode: Optional[Literal["NONE", "SHARED", "EXCLUSIVE"]] = None
+    cpu_cores: Optional[int] = Field(default=None, ge=1, le=64)
+    ram_gb: Optional[int] = Field(default=None, ge=1, le=512)
+    storage_quota_gb: Optional[int] = Field(default=None, ge=10, le=5000)
+    storage_gb: Optional[int] = Field(default=None, ge=10, le=5000)
+    duration_days: Optional[int] = Field(default=None, ge=1, le=365)
+    host_id: Optional[str] = Field(default=None, max_length=64)
+    pool_id: Optional[str] = Field(default=None, max_length=128)
+    gpu_uuid: Optional[str] = Field(default=None, max_length=128)
+    gpu_vram_gb: Optional[int] = Field(default=None, ge=1, le=80)
 
 
 class AddVpnDeviceArgs(_BaseAdminArgs):
@@ -1587,12 +1598,51 @@ def dispatch_confirmed_action(
 
     # ---- Group 3: MRAM SSH Requests ----
     elif action_type == "approve_ssh_request":
+        raw_cfg = validated.get("config")
+        flat_keys = ("grant_gpu", "gpu_mode", "cpu_cores", "ram_gb", "storage_quota_gb", "storage_gb", "duration_days", "host_id", "pool_id", "gpu_uuid", "gpu_vram_gb")
+        has_flat_override = any(validated.get(k) is not None for k in flat_keys)
+        merged_cfg: Optional[Dict[str, Any]] = dict(raw_cfg) if isinstance(raw_cfg, dict) else None
+        if merged_cfg is None or has_flat_override:
+            base_cfg: Dict[str, Any] = dict(merged_cfg or {})
+            try:
+                if hasattr(mram_svc, "get_request_detail"):
+                    req_det = mram_svc.get_request_detail(target_id, viewer_username=actor, is_admin=True)
+                    rec = dict((req_det or {}).get("recommendation") or {})
+                    if rec:
+                        base_cfg.setdefault("host_id", rec.get("recommended_host_id"))
+                        base_cfg.setdefault("pool_id", rec.get("recommended_pool_id"))
+                        base_cfg.setdefault("cpu_cores", rec.get("cpu_cores", 4))
+                        base_cfg.setdefault("ram_gb", rec.get("ram_gb", 16))
+                        base_cfg.setdefault("storage_quota_gb", rec.get("storage_quota_gb", 50))
+                        base_cfg.setdefault("gpu_mode", rec.get("gpu_mode") or "NONE")
+                        base_cfg.setdefault("gpu_uuid", rec.get("gpu_uuid"))
+                        base_cfg.setdefault("gpu_vram_gb", rec.get("gpu_vram_gb"))
+                        base_cfg.setdefault("duration_days", rec.get("duration_days") or (req_det or {}).get("requested_duration_days"))
+            except Exception:
+                pass
+            for k in ("host_id", "pool_id", "cpu_cores", "ram_gb", "duration_days", "gpu_uuid", "gpu_vram_gb"):
+                if validated.get(k) is not None:
+                    base_cfg[k] = validated[k]
+            if validated.get("storage_quota_gb") is not None:
+                base_cfg["storage_quota_gb"] = validated["storage_quota_gb"]
+            elif validated.get("storage_gb") is not None:
+                base_cfg["storage_quota_gb"] = validated["storage_gb"]
+            if validated.get("gpu_mode") is not None:
+                base_cfg["gpu_mode"] = validated["gpu_mode"]
+            if validated.get("grant_gpu") is False or str(base_cfg.get("gpu_mode") or "").upper() == "NONE":
+                base_cfg["gpu_mode"] = "NONE"
+                base_cfg["gpu_uuid"] = None
+                base_cfg["gpu_vram_gb"] = None
+            elif validated.get("grant_gpu") is True and str(base_cfg.get("gpu_mode") or "NONE").upper() == "NONE":
+                base_cfg["gpu_mode"] = "SHARED"
+            if base_cfg.get("host_id"):
+                merged_cfg = base_cfg
         raw_res = mram_svc.decide_ssh_request(
             request_id=target_id,
             decision="APPROVED",
             approver_username=actor,
             reason=validated.get("reason") or "Đã kiểm tra và phê duyệt cấp phát",
-            config=validated.get("config"),
+            config=merged_cfg,
             expected_version=validated.get("expected_version"),
         )
     elif action_type == "reject_ssh_request":

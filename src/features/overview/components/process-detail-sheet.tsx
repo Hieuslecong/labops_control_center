@@ -49,11 +49,32 @@ export function ProcessDetailSheet({
         if (!res.ok) return null;
         return (await res.json().catch(() => null)) as {
           actions_enabled_by_flag?: boolean;
+          workloads?: Array<{
+            actions_allowed?: boolean;
+            action_block_reason?: string | null;
+          }>;
         } | null;
       })
       .then((data) => {
         if (active) {
-          setPolledActionsEnabled(Boolean(data?.actions_enabled_by_flag));
+          if (typeof data?.actions_enabled_by_flag === 'boolean') {
+            setPolledActionsEnabled(data.actions_enabled_by_flag);
+            return;
+          }
+          const rows = Array.isArray(data?.workloads) ? data.workloads : null;
+          if (!rows) {
+            setPolledActionsEnabled(false);
+            return;
+          }
+          const enabledFromWorkloads =
+            rows.length === 0 ||
+            rows.some(
+              (w) =>
+                Boolean(w.actions_allowed) ||
+                (Boolean(w.action_block_reason) &&
+                  !String(w.action_block_reason).includes('feature flag'))
+            );
+          setPolledActionsEnabled(enabledFromWorkloads);
         }
       })
       .catch(() => {

@@ -16,7 +16,13 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.services.assistant_v4.admin_action_catalog import ADMIN_ACTION_CATALOG, evaluate_dynamic_risk, get_action_spec
+from app.services.assistant_v4.admin_action_catalog import (
+    ADMIN_ACTION_CATALOG,
+    evaluate_dynamic_risk,
+    format_action_validation_error,
+    get_action_spec,
+    validate_action_args,
+)
 from app.services.assistant_v4.secure_tools import SecureToolExecutor
 from app.services.assistant_v5.mcp.auth import RunBinding
 from app.services.assistant_v5.mcp.evidence import build_tool_evidence_v51
@@ -120,6 +126,8 @@ class _CandidateStepIn(BaseModel):
     target_id: str = Field(min_length=1, max_length=128)
     parameters: Dict[str, Any] = Field(default_factory=dict)
     depends_on: List[str] = Field(default_factory=list, max_length=20)
+    reason: Optional[str] = Field(default=None, max_length=1000)
+    note: Optional[str] = Field(default=None, max_length=1000)
 
 
 class _DraftCandidateIn(BaseModel):
@@ -127,8 +135,10 @@ class _DraftCandidateIn(BaseModel):
     operation: Optional[str] = Field(default=None, max_length=128)
     target_id: Optional[str] = Field(default=None, max_length=128)
     parameters: Dict[str, Any] = Field(default_factory=dict)
-    reason: str = Field(default="", max_length=500)
+    reason: str = Field(default="", max_length=1000)
+    note: Optional[str] = Field(default=None, max_length=1000)
     steps: Optional[List[_CandidateStepIn]] = Field(default=None, max_length=20)
+    bundle_single_approval: bool = False
 
 
 @dataclass(frozen=True)
@@ -212,6 +222,16 @@ class MCPCapabilityRegistry:
         # Jobs/Docker
         self._register(V51ToolDefinition("list_jobs", "Jobs/Docker", "OPERATIONAL_READ", "Danh sách compute jobs đang chạy/lịch sử.", _EmptyIn, lambda a, b: self._exec_legacy("list_my_jobs", {}, b)))
         self._register(V51ToolDefinition("get_job_status", "Jobs/Docker", "OPERATIONAL_READ", "Trạng thái chi tiết 1 job.", _IdIn, lambda a, b: self._exec_legacy("get_job", {"target_id": a.target_id}, b)))
+        self._register(
+            V51ToolDefinition(
+                "get_workload_usage_history",
+                "Workload/GPU History",
+                "OPERATIONAL_READ",
+                "Thống kê thời lượng chạy workload & giữ GPU theo từng thành viên trong cửa sổ 24h/7d/today/30d (hợp các khoảng thời gian, khử trùng tiến trình song song, kèm độ phủ telemetry).",
+                self._WorkloadUsageHistoryIn,
+                self._t_workload_usage_history,
+            )
+        )
         self._register(V51ToolDefinition("get_container_stats", "Jobs/Docker", "OPERATIONAL_READ", "Thống kê CPU/RAM/OOM container.", _ContainerIn, lambda a, b: self._exec_legacy("get_container_stats", a.model_dump(), b)))
         self._register(V51ToolDefinition("search_scoped_logs", "Jobs/Docker", "OPERATIONAL_READ", "Tìm log được phép (tối đa 50 dòng, đã lọc secret).", _LogIn, lambda a, b: self._exec_legacy("search_redacted_logs", a.model_dump(), b)))
         # SSH/Access
@@ -254,7 +274,12 @@ class MCPCapabilityRegistry:
                     "Kiểm tra hợp lệ tiền kiểm và chính sách cho đề xuất thao tác. "
                     "Operations & parameters chính: update_storage_quota(target_id, parameters={'quota_gb': int}), "
                     "create_web_account(target_id, parameters={'username','email','role'}), "
-                    "approve_ssh_request(target_id), rotate_ssh_key(target_id, parameters={'require_passphrase': true}), "
+                    "approve_ssh_request(target_id, parameters={'reason','grant_gpu'}), "
+                    "reject_ssh_request(target_id, parameters={'reason'}), "
+                    "request_info_ssh_request(target_id, parameters={'reason'}), "
+                    "stop_process(target_id, parameters={'host_id','pid','expected_start_ticks','expected_boot_id','expected_uid','expected_container_id','owner','command','terminate_tree':false}), "
+                    "kill_process(target_id, parameters={...,'force_confirmed':true,'kill_tree':false}), "
+                    "rotate_ssh_key(target_id, parameters={'require_passphrase': true}), "
                     "ack_incident(target_id), create_watch(target_id, parameters={'metric','comparator','threshold'})."
                 ),
                 _DraftCandidateIn,
@@ -268,8 +293,9 @@ class MCPCapabilityRegistry:
                 "DRAFT_PLAN",
                 (
                     "Tạo bản nháp đề xuất tạm chờ Admin duyệt 1 lần (KHÔNG tự thực thi). "
-                    "Ví dụ: update_storage_quota dùng parameters={'quota_gb': <số nguyên GB>}; "
-                    "rotate_ssh_key dùng {'require_passphrase': true}; approve_ssh_request dùng target_id là mã đơn SSH."
+                    "Hỗ trợ approve_ssh_request, reject_ssh_request, request_info_ssh_request (giữ nguyên văn reason của Admin), "
+                    "stop_process (SIGTERM đúng 1 PID đã ghim định danh), kill_process (chỉ khi yêu cầu SIGKILL + force_confirmed=true), "
+                    "update_storage_quota, rotate_ssh_key."
                 ),
                 _DraftCandidateIn,
                 self._t_draft_candidate,
@@ -435,30 +461,123 @@ class MCPCapabilityRegistry:
             data={"gpus": gpus, "thermal_assessment": ew},
         ).to_contract_dict()
 
+    class _WorkloadUsageHistoryIn(BaseModel):
+        window: str = Field("24h", description="Khoảng thời gian: 24h, 7d, today_vn, yesterday_vn, hoặc 30d")
+        member: Optional[str] = Field(None, description="Tùy chọn lọc theo username thành viên")
+        host_id: Optional[str] = Field(None, description="Tùy chọn lọc theo máy chủ")
+        include_processes: bool = Field(True, description="Có kèm danh sách tiến trình chính theo từng người hay không")
+
+    def _t_workload_usage_history(self, args: "_WorkloadUsageHistoryIn", binding: RunBinding) -> Dict[str, Any]:
+        from types import SimpleNamespace
+        from app.services.workload_intelligence_service import WorkloadIntelligenceService
+
+        lsvc = self.service_context.get("labops_service")
+        core_proxy = SimpleNamespace(
+            db=self.db,
+            members=getattr(lsvc, "members", []) if lsvc is not None else [],
+            workspaces=getattr(lsvc, "workspaces", []) if lsvc is not None else [],
+            workspace_controller=getattr(lsvc, "workspace_controller", None) if lsvc is not None else None,
+            gpus=getattr(lsvc, "gpus", []) if lsvc is not None else [],
+            servers=getattr(lsvc, "servers", []) if lsvc is not None else [],
+        )
+        wis = WorkloadIntelligenceService(core_proxy)
+        summary = wis.get_usage_summary(
+            window=args.window,
+            member=args.member,
+            host_id=args.host_id,
+            include_processes=args.include_processes,
+        )
+        cov = float(summary.get("coverage_pct") or 0.0)
+        has_data = bool(summary.get("members") or int(summary.get("total_samples_scanned") or 0) > 0)
+        freshness = "FRESH" if float(summary.get("monitored_hours") or 0.0) > 0 else ("STALE" if has_data else "UNKNOWN")
+        return build_tool_evidence_v51(
+            tool="get_workload_usage_history",
+            source="telemetry_history_samples",
+            observed_at=summary.get("to") or datetime.now(timezone.utc).isoformat(),
+            freshness=freshness,
+            status="OK" if has_data else "EMPTY",
+            data={**summary, "coverage_warning": cov < 95.0},
+        ).to_contract_dict()
+
     def _t_gpu_processes(self, args: _HostIn, binding: RunBinding) -> Dict[str, Any]:
+        from app.services.assistant_v5.operations_intel import aggregate_live_gpu_usage
+
+        snap = self.telemetry.collect_snapshot() if self.telemetry else {}
         topo = build_system_topology(telemetry_collector=self.telemetry, service_context=self.service_context)
+        lsvc = self.service_context.get("labops_service")
         procs = topo.get("gpu_processes") or []
+        gpus = [dict(g) for g in (snap.get("gpus") or []) if isinstance(g, dict)]
         if args.host_id:
             procs = [p for p in procs if str(p.get("host_id") or "").lower() == args.host_id.lower()]
+            gpus = [g for g in gpus if str(g.get("host_id") or "").lower() == args.host_id.lower()]
+        live_allocs = lsvc.get_gpu_account_allocations() if (lsvc is not None and hasattr(lsvc, "get_gpu_account_allocations")) else []
+        raw_jobs = [dict(j) for j in (snap.get("jobs") or []) if isinstance(j, dict)]
+        active_jobs = [j for j in raw_jobs if str(j.get("status") or "").upper() in {"RUNNING", "ACTIVE"}]
+        snap_raw_procs = list(snap.get("gpu_processes") or [])
+        if args.host_id:
+            want_host = args.host_id.lower()
+            live_allocs = [
+                a for a in live_allocs
+                if not (a.get("host_id") or a.get("server_id")) or str(a.get("host_id") or a.get("server_id") or "").lower() == want_host
+            ]
+            active_jobs = [
+                j for j in active_jobs
+                if not (j.get("host_id") or j.get("server_id")) or str(j.get("host_id") or j.get("server_id") or "").lower() == want_host
+            ]
+            snap_raw_procs = [
+                p for p in snap_raw_procs
+                if not (p.get("host_id") or p.get("server_id")) or str(p.get("host_id") or p.get("server_id") or "").lower() == want_host
+            ]
+        for g_s in gpus:
+            snap_raw_procs.extend(list(g_s.get("active_processes") or []))
+        usage_summary = aggregate_live_gpu_usage(
+            gpus=gpus,
+            allocations=live_allocs,
+            raw_processes=snap_raw_procs + list(procs),
+            active_jobs=active_jobs,
+            labops_service=lsvc,
+        )
+        obs_at = topo.get("observed_at")
+        fresh_val = "UNKNOWN"
+        if obs_at:
+            try:
+                obs_dt = datetime.fromisoformat(str(obs_at).replace("Z", "+00:00"))
+                if obs_dt.tzinfo is None:
+                    obs_dt = obs_dt.replace(tzinfo=timezone.utc)
+                age_s = (datetime.now(timezone.utc) - obs_dt).total_seconds()
+                fresh_val = "FRESH" if age_s <= 300 else "STALE"
+            except Exception:
+                fresh_val = "UNKNOWN"
         return build_tool_evidence_v51(
             tool="get_gpu_processes",
             source="topology.gpu_processes",
-            observed_at=topo.get("observed_at"),
-            freshness="FRESH" if topo.get("observed_at") else "UNKNOWN",
-            status="OK" if procs else "EMPTY",
-            data={"gpu_processes": procs},
+            observed_at=obs_at,
+            freshness=fresh_val,
+            status="OK" if (procs or usage_summary.get("members")) else "EMPTY",
+            data={"gpu_processes": procs, "usage_summary": usage_summary},
         ).to_contract_dict()
 
     def _t_gpu_allocations(self, args: _EmptyIn, binding: RunBinding) -> Dict[str, Any]:
+        from app.services.assistant_v5.operations_intel import aggregate_live_gpu_usage
+
         lsvc = self.service_context.get("labops_service")
         groups = lsvc.get_gpu_allocations_by_device() if (lsvc is not None and hasattr(lsvc, "get_gpu_allocations_by_device")) else []
+        snap = self.telemetry.collect_snapshot() if self.telemetry else {}
+        live_allocs = lsvc.get_gpu_account_allocations() if (lsvc is not None and hasattr(lsvc, "get_gpu_account_allocations")) else []
+        usage_summary = aggregate_live_gpu_usage(
+            gpus=[dict(g) for g in (snap.get("gpus") or []) if isinstance(g, dict)],
+            allocations=live_allocs,
+            raw_processes=[dict(p) for p in (snap.get("gpu_processes") or []) if isinstance(p, dict)],
+            active_jobs=[dict(j) for j in (snap.get("jobs") or []) if isinstance(j, dict) and str(j.get("status") or "").upper() in {"RUNNING", "ACTIVE"}],
+            labops_service=lsvc,
+        )
         return build_tool_evidence_v51(
             tool="get_gpu_allocations",
             source="gpu_scheduler",
-            observed_at=datetime.now(timezone.utc).isoformat(),
+            observed_at=snap.get("collected_at") or datetime.now(timezone.utc).isoformat(),
             freshness="FRESH",
-            status="OK" if groups else "EMPTY",
-            data={"groups": groups},
+            status="OK" if (groups or usage_summary.get("members")) else "EMPTY",
+            data={"groups": groups, "usage_summary": usage_summary},
         ).to_contract_dict()
 
     def _t_storage_forecast(self, args: _HistoryIn, binding: RunBinding) -> Dict[str, Any]:
@@ -740,6 +859,34 @@ class MCPCapabilityRegistry:
                         "operation": op,
                         "message": f"Ràng buộc của Sếp đang bật (không được dừng training), nên thao tác `{op}` bị chặn.",
                     }
+                if op in {"stop_process", "kill_process"}:
+                    if st.parameters.get("terminate_tree") or st.parameters.get("kill_tree"):
+                        return {
+                            "valid": False,
+                            "error_code": "PROCESS_TREE_DENIED",
+                            "operation": op,
+                            "message": "Chính sách an toàn chỉ cho phép dừng đúng một PID đã xác nhận (không dừng process tree).",
+                        }
+                    if op == "kill_process" and not st.parameters.get("force_confirmed"):
+                        return {
+                            "valid": False,
+                            "error_code": "FORCE_CONFIRMATION_REQUIRED",
+                            "operation": op,
+                            "message": "Ưu tiên SIGTERM an toàn; thao tác SIGKILL cần xác nhận force_confirmed=true.",
+                        }
+                    cmd_low = str(st.parameters.get("command") or "").lower()
+                    uid_val = st.parameters.get("expected_uid")
+                    if (
+                        (uid_val is not None and int(uid_val) < 1000)
+                        or bool(st.parameters.get("is_protected") or st.parameters.get("production_training"))
+                        or any(k in cmd_low for k in ("sshd", "systemd", "dockerd", "containerd", "postgres", "sqlite", "mysqld", "mongod", "redis-server", "9router", "zalo", "labops-agent", "labops-gateway", "labops_service", "labops server", "app.main", "uvicorn app.main:app", "next-server", "wg-quick", "wireguard", "cloudflared", "bluegreen", "beszel"))
+                    ):
+                        return {
+                            "valid": False,
+                            "error_code": "POLICY_PROHIBITED",
+                            "operation": op,
+                            "message": "Tiến trình thuộc dịch vụ hệ thống hoặc workload được bảo vệ.",
+                        }
                 job_id = str(st.target_id or st.parameters.get("job_id") or "")
                 snap_jobs = []
                 try:
@@ -769,7 +916,40 @@ class MCPCapabilityRegistry:
             spec = get_action_spec(op)
             if spec is None:
                 return {"valid": False, "error_code": "UNKNOWN_OPERATION", "operation": op, "message": f"Không hỗ trợ thao tác '{op}'."}
-            dyn = evaluate_dynamic_risk(action_id=op, args=st.parameters, base_risk_tier=spec.risk_tier, constraints=u_constr)
+            args_for_val = dict(st.parameters)
+            if "target_id" not in args_for_val and st.target_id:
+                args_for_val["target_id"] = st.target_id
+            top_reason = str(args.reason or "")
+            if op in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"}:
+                from app.services.mram_service import MramValidationError, normalize_ssh_reason_payload
+                decision = {"approve_ssh_request": "APPROVED", "reject_ssh_request": "REJECTED", "request_info_ssh_request": "NEED_INFO"}[op]
+                try:
+                    args_for_val["reason"] = normalize_ssh_reason_payload(
+                        decision=decision, payload={"reason": top_reason, "note": args.note, "parameters": {"reason": st.reason, "note": st.note, "parameters": args_for_val}}
+                    )
+                    args_for_val.pop("note", None)
+                except (ValueError, MramValidationError) as exc:
+                    return {"valid": False, "error_code": "INVALID_PARAMETERS", "operation": op, "message": str(exc)}
+            elif (
+                top_reason.strip()
+                and "reason" in spec.args_model.model_fields
+                and not str(args_for_val.get("reason") or "").strip()
+                and not str(args_for_val.get("note") or "").strip()
+            ):
+                args_for_val["reason"] = top_reason
+            if op == "delete_member_permanent" and not str(args_for_val.get("confirm_username") or "").strip():
+                args_for_val["confirm_username"] = str(st.target_id or "").lstrip("@")
+            try:
+                clean_params = validate_action_args(op, args_for_val)
+            except Exception as exc:
+                allowed_fields = list(spec.args_model.model_fields.keys())
+                return {
+                    "valid": False,
+                    "error_code": "INVALID_PARAMETERS",
+                    "operation": op,
+                    "message": f"Tham số `{op}` chưa hợp lệ: {format_action_validation_error(exc, allowed_fields=allowed_fields)}",
+                }
+            dyn = evaluate_dynamic_risk(action_id=op, args=clean_params, base_risk_tier=spec.risk_tier, constraints=u_constr)
             if dyn.get("constraint_blocked"):
                 return {"valid": False, "error_code": "CONSTRAINT_BLOCKED", "operation": op, "warnings": dyn.get("warnings")}
             tier = "ADMIN_STEP_UP" if dyn.get("requires_step_up") or spec.risk_tier in {"R3", "R4"} else "ADMIN_APPROVAL"
@@ -779,12 +959,17 @@ class MCPCapabilityRegistry:
                     "operation": op,
                     "target_type": spec.target_type,
                     "target_id": st.target_id,
-                    "parameters": dict(st.parameters),
+                    "parameters": clean_params,
                     "depends_on": list(st.depends_on),
                     "autonomy_tier": tier,
                 }
             )
-        return {"valid": True, "steps": validated_steps, "reason": args.reason}
+        return {
+            "valid": True,
+            "steps": validated_steps,
+            "reason": args.reason or args.note or "",
+            "bundle_single_approval": bool(args.bundle_single_approval),
+        }
 
     def _t_validate_candidate(self, args: _DraftCandidateIn, binding: RunBinding) -> Dict[str, Any]:
         check = self._validate_candidate_impl(args, binding)
@@ -819,6 +1004,7 @@ class MCPCapabilityRegistry:
             "mode": binding.mode,
             "steps": check["steps"],
             "reason": check.get("reason") or "",
+            "bundle_single_approval": bool(check.get("bundle_single_approval")),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         try:

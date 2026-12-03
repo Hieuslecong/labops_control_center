@@ -866,7 +866,7 @@ class EventPolicyEngine:
                     body_text=body_text,
                     event_id=event.get("event_id"),
                     correlation_id=event.get("correlation_id", ""),
-                    metadata={"quiet_hours_deferred": True},
+                    metadata={"quiet_hours_deferred": True, "verbatim_decision_reason": event["event_type"] == "request.updated"},
                 )
                 total_enqueued += sum(1 for r in rows if r.get("created"))
                 continue
@@ -889,6 +889,7 @@ class EventPolicyEngine:
                     body_text=body_text,
                     event_id=event.get("event_id"),
                     correlation_id=event.get("correlation_id", ""),
+                    metadata={"verbatim_decision_reason": event["event_type"] == "request.updated"},
                 )
                 continue
 
@@ -903,6 +904,7 @@ class EventPolicyEngine:
                 body_text=body_text,
                 event_id=event.get("event_id"),
                 correlation_id=event.get("correlation_id", ""),
+                metadata={"verbatim_decision_reason": event["event_type"] == "request.updated"},
             )
             created_cnt = sum(1 for r in rows if r.get("created"))
             if target_channel == "zalo" and created_cnt > 0:
@@ -1049,11 +1051,12 @@ class EventPolicyEngine:
                 )
                 return "PROCESSED"
 
-            if etype == "request.updated":
+            needs_info = etype == "request.updated" and payload.get("decision") == "NEED_INFO"
+            if etype == "request.updated" and not needs_info:
                 # Minor updates do NOT reset SLA! Only cancel if resolved status
                 return "PROCESSED_NO_SLA_RESET"
 
-            if etype in {"request.approved", "request.rejected", "request.overdue"}:
+            if etype in {"request.approved", "request.rejected", "request.overdue"} or needs_info:
                 req_id = str(payload.get("request_id") or ev["resource_id"])
                 self._cancel_request_sla_tasks(session, req_id)
                 uname = str(payload.get("username") or "")
@@ -1065,7 +1068,7 @@ class EventPolicyEngine:
                     recipients.append(applicant_rec)
                 if sup_rec:
                     recipients.append(sup_rec)
-                label = {"request.approved": "✅ ĐÃ PHÊ DUYỆT", "request.rejected": "⛔ TỪ CHỐI", "request.overdue": "⏰ QUÁ HẠN SLA 24H"}[etype]
+                label = {"request.approved": "✅ ĐÃ PHÊ DUYỆT", "request.rejected": "⛔ TỪ CHỐI", "request.overdue": "⏰ QUÁ HẠN SLA 24H", "request.updated": "⚠️ YÊU CẦU BỔ SUNG THÔNG TIN"}[etype]
                 alloc_line = ""
                 link_line = f"{base_url}/dashboard/ssh-requests/{req_id}/review"
                 if etype == "request.approved":
@@ -1081,10 +1084,25 @@ class EventPolicyEngine:
                     link_line = f"{base_url}/dashboard/researcher/access"
                 elif etype == "request.rejected":
                     link_line = f"{base_url}/dashboard/researcher/ssh-request"
+                # Events are redacted; the committed request owns verbatim feedback.
+                committed_request = session.get(ServerAccessRequestRecord, req_id)
+                raw_reason = str(payload.get("reason") or "")
+                if committed_request is not None:
+                    if etype != "request.overdue" and int(committed_request.version) != int(ev.get("source_version") or 1):
+                        return "SKIPPED_SUPERSEDED_DECISION"
+                    raw_reason = str(committed_request.decision_reason or "")
+                reason_block = ""
+                if raw_reason:
+                    lbl_reason = "Lý do từ chối từ Admin" if etype == "request.rejected" else "Lý do / Phản hồi từ Admin"
+                    reason_block = (
+                        f"• {lbl_reason}:\n{raw_reason}\n"
+                        if "\n" in raw_reason
+                        else f"• {lbl_reason}: {raw_reason}\n"
+                    )
                 msg = (
                     f"{label} ĐƠN SSH ({req_id})\n"
                     f"• Thành viên: @{uname}\n"
-                    f"• Lý do / Phản hồi từ Admin: {payload.get('reason') or 'Cập nhật từ hệ thống'}\n"
+                    f"{reason_block}"
                     f"{alloc_line}"
                     f"• Thời gian: {_fmt_vn(ev['occurred_at'])}\n"
                     f"🔗 Cổng thông tin: {link_line}"
@@ -1327,6 +1345,10 @@ class EventPolicyEngine:
     def run_incident_reminders(self, *, now_override: Optional[datetime] = None) -> int:
         """Emit concise repeat notifications for long-running unclosed P0/P1/P2 incidents."""
         now = _as_utc(now_override)
+        local_now = now.astimezone(VN_TZ)
+        today_vn = local_now.strftime("%Y-%m-%d")
+        next_day_utc = (local_now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).astimezone(timezone.utc)
+        max_per_day = max(1, int(getattr(self.cfg, "incident_max_reminders_per_day", 2)))
         enqueued = 0
         with self.db.session_scope() as session:
             due_metas = (
@@ -1361,6 +1383,15 @@ class EventPolicyEngine:
                     meta.updated_at = now
                     continue
 
+                meta_json = dict(meta.metadata_json or {})
+                daily_date = meta_json.get("daily_reminder_date")
+                daily_count = int(meta_json.get("daily_reminder_count") or 0) if daily_date == today_vn else 0
+                if daily_date == today_vn and daily_count >= max_per_day:
+                    existing_next = _as_utc(meta.next_reminder_at) if meta.next_reminder_at else None
+                    meta.next_reminder_at = max(existing_next, next_day_utc) if existing_next else next_day_utc
+                    meta.updated_at = now
+                    continue
+
                 dur_min = max(1, int((now - _as_utc(inc.detected_at)).total_seconds() // 60))
                 hrs, mins = divmod(dur_min, 60)
                 dur_str = f"{hrs}h {mins}m" if hrs else f"{mins}m"
@@ -1369,7 +1400,7 @@ class EventPolicyEngine:
                 delta = self.lifecycle.next_reminder_delta(
                     severity=inc.severity, status=inc.status, detected_at=inc.detected_at, now=now
                 )
-                meta.next_reminder_at = (now + delta) if delta else None
+                next_at = (now + delta) if delta else None
 
                 ev_stub = {
                     "event_id": f"rem-{inc.incident_id}-{meta.reminder_count}",
@@ -1380,6 +1411,7 @@ class EventPolicyEngine:
 
                 if self.shadow_mode:
                     meta.shadow_only = True
+                    meta.next_reminder_at = next_at
                     self._record_shadow_decision(
                         session,
                         event=ev_stub,
@@ -1390,6 +1422,14 @@ class EventPolicyEngine:
                         now_override=now,
                     )
                     continue
+
+                daily_count += 1
+                meta_json["daily_reminder_date"] = today_vn
+                meta_json["daily_reminder_count"] = daily_count
+                meta.metadata_json = meta_json
+                if next_at is not None and daily_count >= max_per_day:
+                    next_at = max(next_at, next_day_utc)
+                meta.next_reminder_at = next_at
 
                 msg = (
                     f"🔁 [NHẮC SỰ CỐ {inc.severity}/{inc.status}] {inc.incident_id}\n"

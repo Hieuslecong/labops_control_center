@@ -52,11 +52,12 @@ class NotificationsV4Config(BaseModel):
     soft_percent: int = Field(default=80, ge=10, le=99)
     high_percent: int = Field(default=90, ge=20, le=100)
     target_chars: int = Field(default=1800, ge=400, le=2000)
-    p0_unacked_repeat_minutes: int = Field(default=30, ge=5, le=1440)
-    p0_acked_repeat_minutes: int = Field(default=360, ge=30, le=1440)
+    p0_unacked_repeat_minutes: int = Field(default=720, ge=5, le=1440)
+    p0_acked_repeat_minutes: int = Field(default=1440, ge=30, le=2880)
     p1_repeat_hours: int = Field(default=24, ge=1, le=168)
     p1_stale_repeat_hours: int = Field(default=48, ge=1, le=336)
     p2_repeat_hours: int = Field(default=48, ge=1, le=336)
+    incident_max_reminders_per_day: int = Field(default=2, ge=1, le=48)
     max_attempts: int = Field(default=5, ge=1, le=20)
     fallback_channel: str = Field(default="dashboard_inbox", min_length=1, max_length=64)
 
@@ -481,6 +482,15 @@ def load_assistant_v4_config(config_path: Optional[str] = None) -> AssistantV4Co
     reserve = _env_int("ASSISTANT_V4_CRITICAL_RESERVE")
     if reserve is not None:
         cfg.notifications.critical_reserve = reserve
+    p0_unacked = _env_int("ASSISTANT_V4_P0_UNACKED_REPEAT_MINUTES")
+    if p0_unacked is not None:
+        cfg.notifications.p0_unacked_repeat_minutes = p0_unacked
+    p0_acked = _env_int("ASSISTANT_V4_P0_ACKED_REPEAT_MINUTES")
+    if p0_acked is not None:
+        cfg.notifications.p0_acked_repeat_minutes = p0_acked
+    max_rem_day = _env_int("ASSISTANT_V4_INCIDENT_MAX_REMINDERS_PER_DAY")
+    if max_rem_day is not None:
+        cfg.notifications.incident_max_reminders_per_day = max_rem_day
 
     alias = (os.getenv("ASSISTANT_V4_MODEL_ALIAS") or os.getenv("ROUTER_MODEL") or "").strip()
     if alias:

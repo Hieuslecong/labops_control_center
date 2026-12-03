@@ -472,6 +472,23 @@ class ZaloBotEngine:
                     "control": True,
                 }
             if norm in {"chi tiet", "xem chi tiet"} and principal.is_admin and self.v4_facade is not None:
+                if ownership in {"V51_STAGING", "V51_ACTIVE"} and getattr(self.v4_facade, "v51_router", None) is not None:
+                    try:
+                        wctx_c = self.v4_facade.v51_router.working_context_store.load_context(
+                            principal_id=principal.username or principal.zalo_user_id,
+                            channel=src,
+                            chat_id=eff_chat if src == "dashboard" else str(principal.zalo_user_id or eff_chat),
+                        )
+                        if wctx_c is not None and (
+                            wctx_c.last_query_domain == "ssh_requests"
+                            or (
+                                isinstance(wctx_c.focused_entity, dict)
+                                and str(wctx_c.focused_entity.get("kind") or "").upper() == "SSH_REQUEST"
+                            )
+                        ):
+                            return None
+                    except Exception:
+                        pass
                 pending_here = self.v4_facade.approvals.list_pending_for_actor(
                     principal.username,
                     chat_id=eff_chat if src == "dashboard" else str(principal.zalo_user_id or eff_chat),
@@ -1320,13 +1337,13 @@ class ZaloBotEngine:
                     "Em đang chạy ở chế độ quan sát V5.1 Shadow (chỉ đọc & mô phỏng đề xuất, không tự động thực thi thay đổi hệ thống).\n"
                     "Sếp gõ `/help` để xem danh sách lệnh chi tiết ạ."
                 )
-        if ownership in {"V5_ACTIVE", "V51_STAGING", "V51_ACTIVE"}:
+        if ownership == "V5_ACTIVE":
             ver_label = "LabOps Personal AI Agent V5 (System-Aware Governed Agentic RAG)"
             extra = (
                 " Hỗ trợ truy xuất tri thức RAG có bằng chứng, xác nhận thao tác bằng tiếng Việt tự nhiên qua DM 1-1 "
                 "(không cần OTP / `/confirm`) và Dashboard Step-Up cho thao tác rủi ro cao."
             )
-        elif ownership in {"V5_SHADOW", "V51_SHADOW"}:
+        elif ownership == "V5_SHADOW":
             ver_label = "LabOps Personal AI Agent V5 (Shadow Mode)"
             extra = " Đang chạy chế độ quan sát V5 Shadow (không thực thi tự động)."
         else:

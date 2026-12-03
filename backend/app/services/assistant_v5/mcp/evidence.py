@@ -205,7 +205,7 @@ def build_tool_evidence_v51(
     return ToolEvidenceV51(
         schema_version="1.0",
         evidence_id=ev_id,
-        tool=str(tool)[:128],
+        tool=(str(tool or "").strip() or "unknown_tool")[:128],
         source=eff_source,
         resource_id=(str(resource_id)[:128] if resource_id else (str(base.get("entity_id"))[:128] if base.get("entity_id") else None)),
         observed_at=eff_obs,

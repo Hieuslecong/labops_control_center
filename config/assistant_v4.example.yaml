@@ -59,11 +59,12 @@ assistant_v4:
     soft_percent: 80
     high_percent: 90
     target_chars: 1800
-    p0_unacked_repeat_minutes: 30
-    p0_acked_repeat_minutes: 360
+    p0_unacked_repeat_minutes: 720
+    p0_acked_repeat_minutes: 1440
     p1_repeat_hours: 24
     p1_stale_repeat_hours: 48
     p2_repeat_hours: 48
+    incident_max_reminders_per_day: 2
     max_attempts: 5
     fallback_channel: dashboard_inbox
 

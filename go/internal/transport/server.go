@@ -74,6 +74,7 @@ func NewServer(
 	mux.HandleFunc("/api/v1/agent/processes/tree", s.handleProcessTree)
 	mux.HandleFunc("/api/v1/agent/processes/terminate", s.handleProcessTerminate)
 	mux.HandleFunc("/api/v1/agent/processes/kill", s.handleProcessKill)
+	mux.HandleFunc("/api/v1/agent/processes/approved-control", s.handleApprovedProcessControl)
 	mux.HandleFunc("/api/v1/agent/workspaces", s.handleWorkspaces)
 	mux.HandleFunc("/api/v1/agent/telemetry/full", s.handleFullTelemetry)
 	mux.HandleFunc("/api/v1/agent/storage", s.handleStorage)
@@ -98,7 +99,7 @@ func NewServer(
 		Addr:         addr,
 		Handler:      s.authMiddleware(mux),
 		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 15 * time.Second,
+		WriteTimeout: 60 * time.Second,
 	}
 
 	return s
@@ -519,4 +520,30 @@ func (s *Server) Start() error {
 // Shutdown dừng HTTP server an toàn
 func (s *Server) Shutdown(ctx context.Context) error {
 	return s.httpSrv.Shutdown(ctx)
+}
+
+// This endpoint accepts only the frozen identity checked by the backend approval executor.
+func (s *Server) handleApprovedProcessControl(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Ref      string                   `json:"ref"`
+		Identity process.ApprovedIdentity `json:"identity"`
+		Force    bool                     `json:"force_confirmed"`
+		Timeout  int                      `json:"timeout_seconds"`
+		Tree     bool                     `json:"terminate_tree"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	result, err := s.procCtrl.ControlApproved(req.Ref, req.Identity, req.Force, req.Timeout, req.Tree)
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(result)
 }

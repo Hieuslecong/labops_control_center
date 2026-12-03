@@ -244,6 +244,82 @@ class MramValidationError(Exception):
         self.details = details or {}
 
 
+SSH_DECISION_REASON_MAX_LENGTH = 1000
+FORBIDDEN_APPROVAL_DEFAULT_REASONS = frozenset(
+    {
+        "đã kiểm tra hồ sơ, gvhd và tài nguyên hợp lệ",
+        "đã kiểm tra và phê duyệt cấp phát",
+        "đã phê duyệt cấp tài nguyên mặc định",
+    }
+)
+
+
+def is_forbidden_approval_default_reason(text: str) -> bool:
+    norm = re.sub(r"\s+", " ", str(text or "").strip().rstrip(".!?")).strip().lower()
+    return norm in FORBIDDEN_APPROVAL_DEFAULT_REASONS
+
+
+def normalize_ssh_decision_reason(
+    *,
+    decision: str,
+    reason: Any = None,
+    note: Any = None,
+    max_len: int = SSH_DECISION_REASON_MAX_LENGTH,
+) -> str:
+    """
+    Canonicalize Admin SSH decision reason/note into one exact verbatim string:
+    - Preserves exact Vietnamese diacritics, punctuation, paragraphs, and all whitespace.
+    - Raises MramValidationError on conflicting reason vs note, > max_len (never truncates silently),
+      missing (< 5 chars) reason for REJECTED/NEED_INFO, or approval-default boilerplate on REJECTED/NEED_INFO.
+    - Never fabricates default text on behalf of Admin.
+    """
+    dec = str(decision or "").strip().upper()
+    if dec not in {"APPROVED", "REJECTED", "NEED_INFO"}:
+        raise MramValidationError("INVALID_DECISION", "Quyết định phải là APPROVED, REJECTED hoặc NEED_INFO")
+    if any(value is not None and not isinstance(value, str) for value in (reason, note)):
+        raise MramValidationError("INVALID_REASON_TYPE", "reason và note phải là chuỗi văn bản.")
+    clean_reason = reason if isinstance(reason, str) else ""
+    clean_note = note if isinstance(note, str) else ""
+    if clean_reason and clean_note and clean_reason != clean_note:
+        raise MramValidationError(
+            "CONFLICTING_REASON_AND_NOTE",
+            "Tham số reason và note đang có nội dung khác nhau; vui lòng chỉ cung cấp một lý do thống nhất.",
+        )
+    unified = clean_reason or clean_note
+    if len(unified) > max_len:
+        raise MramValidationError(
+            "REASON_TOO_LONG",
+            f"Lý do vượt quá giới hạn tối đa {max_len} ký tự (hiện tại {len(unified)} ký tự). Vui lòng rút gọn trước khi gửi.",
+        )
+    if dec in {"REJECTED", "NEED_INFO"}:
+        if len(unified.strip()) < 5:
+            raise MramValidationError("REASON_REQUIRED", "Vui lòng nhập lý do tối thiểu 5 ký tự.")
+        if is_forbidden_approval_default_reason(unified):
+            raise MramValidationError(
+                "INVALID_REJECT_REASON",
+                "Không được sử dụng câu mặc định phê duyệt làm lý do từ chối hoặc yêu cầu bổ sung.",
+            )
+    return unified
+
+
+def normalize_ssh_reason_payload(*, decision: str, payload: Dict[str, Any], reason: Any = None) -> str:
+    """Resolve aliases across API/plan envelopes without selecting conflicting text."""
+    values = [reason] if reason not in (None, "") else []
+    def collect(obj: Dict[str, Any]) -> None:
+        for key in ("reason", "note"):
+            value = obj.get(key)
+            if value not in (None, ""):
+                values.append(value)
+        for key in ("parameters", "args"):
+            if isinstance(obj.get(key), dict):
+                collect(obj[key])
+    collect(payload)
+    first = values[0] if values else ""
+    for value in values[1:]:
+        normalize_ssh_decision_reason(decision="APPROVED", reason=first, note=value)
+    return normalize_ssh_decision_reason(decision=decision, reason=first)
+
+
 class MramService:
     """Service orchestrating LabOps MRAM v1.0 across DB, LabOps provisioning, storage, and Zalo."""
 
@@ -2609,15 +2685,13 @@ class MramService:
         decision: str,
         approver_username: str,
         reason: str = "",
+        note: Optional[str] = None,
         config: Optional[Dict[str, Any]] = None,
         expected_version: Optional[int] = None,
         invitation_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         dec = str(decision or "").strip().upper()
-        if dec not in {"APPROVED", "REJECTED", "NEED_INFO"}:
-            raise MramValidationError("INVALID_DECISION", "Quyết định phải là APPROVED, REJECTED hoặc NEED_INFO")
-        if dec in {"REJECTED", "NEED_INFO"} and len(str(reason or "").strip()) < 5:
-            raise MramValidationError("REASON_REQUIRED", "Vui lòng nhập lý do tối thiểu 5 ký tự")
+        clean_reason = normalize_ssh_decision_reason(decision=dec, reason=reason, note=note)
 
         self.expire_overdue_requests()
         now = _utcnow()
@@ -2633,6 +2707,9 @@ class MramService:
                 raise MramConflictError("INVALID_REQUEST_STATE", f"Yêu cầu đang ở trạng thái '{req.status}'; không thể xử lý lặp lại.", 409)
             if expected_version is not None and int(expected_version) != int(req.version):
                 raise MramConflictError("VERSION_CONFLICT", "Yêu cầu đã bị thay đổi bởi thao tác khác (stale version)", 409)
+
+            if dec == "NEED_INFO" and req.status == "NEED_INFO" and req.decision_reason == clean_reason:
+                raise MramConflictError("DUPLICATE_DECISION", "Không thể xử lý lặp lại yêu cầu bổ sung có cùng nội dung.", 409)
 
             approved_config: Dict[str, Any] = {}
             config_hash = ""
@@ -2684,7 +2761,7 @@ class MramService:
                 request_version=req.version,
                 decision=dec,
                 approver_username=approver_username,
-                reason=str(reason or "").strip(),
+                reason=clean_reason,
                 approved_config_json=approved_config,
                 config_hash=config_hash,
                 policy_version=POLICY_VERSION,
@@ -2695,7 +2772,7 @@ class MramService:
             req.status = dec
             req.decided_at = now
             req.decided_by = approver_username
-            req.decision_reason = str(reason or "").strip()
+            req.decision_reason = clean_reason
             req.version = int(req.version) + 1
             req.updated_at = now
 
@@ -2749,7 +2826,7 @@ class MramService:
                                 "project_title": req.project_title,
                                 "decision": dec,
                                 "approver": approver_username,
-                                "reason": str(reason or "").strip()[:250],
+                                "reason": clean_reason,
                                 "supervisor_id": req.primary_supervisor_id,
                                 "host_id": approved_config.get("host_id"),
                                 "pool_id": approved_config.get("pool_id"),
@@ -2782,7 +2859,7 @@ class MramService:
             "SSH_REQUEST",
             request_id,
             "SUCCESS",
-            f"Admin quyết định {dec} cho yêu cầu {request_id}: {reason or 'OK'}",
+            f"Admin quyết định {dec} cho yêu cầu {request_id}: {clean_reason or '(không có ghi chú)'}",
         )
         labops_service._save_persistent_data()
 
@@ -2793,7 +2870,7 @@ class MramService:
         applicant_notif = self._notify_applicant_decision(
             request_id=request_id,
             decision=dec,
-            reason=str(reason or "").strip(),
+            reason=clean_reason,
             approver_username=approver_username,
             approved_config=approved_config,
             provisioning=prov_res,
@@ -2822,6 +2899,13 @@ class MramService:
             req = session.get(ServerAccessRequestRecord, request_id)
             if not req:
                 return {"delivery_status": "REQUEST_NOT_FOUND"}
+            committed_statuses = {decision}
+            if decision == "APPROVED":
+                committed_statuses.update({"PROVISIONING", "VERIFIED_READY", "PROVISIONING_FAILED"})
+            if not req.decided_at or req.status not in committed_statuses or req.decision_reason != reason:
+                return {"delivery_status": "DECISION_NOT_COMMITTED"}
+            # Only committed administrator feedback is eligible for delivery.
+            reason = req.decision_reason
             uname = str(req.username or "").strip()
             project_title = str(req.project_title or "").strip()
             req_ver = int(req.version or 1)
@@ -2842,13 +2926,18 @@ class MramService:
             )
 
         base_url = self._public_base_url()
-        reason_txt = reason or (
-            "Đã phê duyệt cấp tài nguyên mặc định" if decision == "APPROVED" else "Cập nhật từ Quản trị viên"
-        )
+        reason_txt = str(reason or "")
         ver_info = (provisioning or {}).get("verification") or {}
         ssh_ip = ver_info.get("ssh_ip")
         ssh_port = ver_info.get("ssh_port")
         ws_dir = ver_info.get("workspace_dir")
+
+        def _reason_line(label: str, txt: str) -> Optional[str]:
+            if not txt:
+                return None
+            if "\n" in txt:
+                return f"• {label}:\n{txt}"
+            return f"• {label}: {txt}"
 
         if decision == "APPROVED":
             host_lbl = approved_config.get("host_id") or DEFAULT_TARGET_HOST_ID
@@ -2872,14 +2961,20 @@ class MramService:
                 "━━━━━━━━━━━━━━━━━━━━",
                 f"• Tài khoản: @{uname} | Đề tài: {project_title}",
                 f"• Người duyệt: @{approver_username}",
-                f"• Lý do / Phản hồi từ Admin: {reason_txt}",
-                f"• Máy chủ & Ổ lưu trữ: {host_lbl} | Pool {pool_full}",
-                (
-                    f"• Tài nguyên được cấp: {approved_config.get('cpu_cores', 4)} vCPU | "
-                    f"{approved_config.get('ram_gb', 16)} GiB RAM | "
-                    f"{approved_config.get('storage_quota_gb', 50)} GiB Ổ cứng | GPU: {gpu_lbl}"
-                ),
             ]
+            r_ln = _reason_line("Lý do / Phản hồi từ Admin", reason_txt)
+            if r_ln:
+                msg_lines.append(r_ln)
+            msg_lines.extend(
+                [
+                    f"• Máy chủ & Ổ lưu trữ: {host_lbl} | Pool {pool_full}",
+                    (
+                        f"• Tài nguyên được cấp: {approved_config.get('cpu_cores', 4)} vCPU | "
+                        f"{approved_config.get('ram_gb', 16)} GiB RAM | "
+                        f"{approved_config.get('storage_quota_gb', 50)} GiB Ổ cứng | GPU: {gpu_lbl}"
+                    ),
+                ]
+            )
             if endpoint_line:
                 msg_lines.append(endpoint_line)
             msg_lines.append(
@@ -2887,27 +2982,33 @@ class MramService:
             )
             msg = "\n".join(msg_lines)
         elif decision == "REJECTED":
-            msg = "\n".join(
-                [
-                    f"⛔ ĐƠN XIN CẤP TÀI NGUYÊN SSH ĐÃ BỊ TỪ CHỐI ({request_id})",
-                    "━━━━━━━━━━━━━━━━━━━━",
-                    f"• Tài khoản: @{uname} | Đề tài: {project_title}",
-                    f"• Người xử lý: @{approver_username}",
-                    f"• Lý do từ chối từ Admin: {reason_txt}",
-                    f"🔗 Chỉnh sửa và gửi lại đơn mới tại:\n{base_url}/dashboard/researcher/ssh-request",
-                ]
+            rej_lines = [
+                f"⛔ ĐƠN XIN CẤP TÀI NGUYÊN SSH ĐÃ BỊ TỪ CHỐI ({request_id})",
+                "━━━━━━━━━━━━━━━━━━━━",
+                f"• Tài khoản: @{uname} | Đề tài: {project_title}",
+                f"• Người xử lý: @{approver_username}",
+            ]
+            r_ln = _reason_line("Lý do từ chối từ Admin", reason_txt)
+            if r_ln:
+                rej_lines.append(r_ln)
+            rej_lines.append(
+                f"🔗 Chỉnh sửa và gửi lại đơn mới tại:\n{base_url}/dashboard/researcher/ssh-request"
             )
+            msg = "\n".join(rej_lines)
         else:
-            msg = "\n".join(
-                [
-                    f"⚠️ YÊU CẦU BỔ SUNG THÔNG TIN ĐƠN SSH ({request_id})",
-                    "━━━━━━━━━━━━━━━━━━━━",
-                    f"• Tài khoản: @{uname} | Đề tài: {project_title}",
-                    f"• Người xử lý: @{approver_username}",
-                    f"• Nội dung cần bổ sung: {reason_txt}",
-                    f"🔗 Kiểm tra trạng thái đơn tại:\n{base_url}/dashboard/researcher/requests",
-                ]
+            info_lines = [
+                f"⚠️ YÊU CẦU BỔ SUNG THÔNG TIN ĐƠN SSH ({request_id})",
+                "━━━━━━━━━━━━━━━━━━━━",
+                f"• Tài khoản: @{uname} | Đề tài: {project_title}",
+                f"• Người xử lý: @{approver_username}",
+            ]
+            r_ln = _reason_line("Nội dung cần bổ sung", reason_txt)
+            if r_ln:
+                info_lines.append(r_ln)
+            info_lines.append(
+                f"🔗 Kiểm tra trạng thái đơn tại:\n{base_url}/dashboard/researcher/requests"
             )
+            msg = "\n".join(info_lines)
 
         if not chat_ids:
             return {
@@ -2934,7 +3035,16 @@ class MramService:
             except Exception:
                 v4_notif_enabled = False
 
-            if v4_notif_enabled and decision in {"APPROVED", "REJECTED"}:
+            # Delegate only when the durable event exists. A failed event insert
+            # must not silently drop the applicant's committed feedback.
+            if v4_notif_enabled:
+                from app.db.models import V4EventStoreRecord
+                with self.db.session_scope() as session:
+                    v4_notif_enabled = session.execute(select(V4EventStoreRecord.event_id).where(
+                        V4EventStoreRecord.source == "labops-core",
+                        V4EventStoreRecord.source_event_id == f"request:{request_id}:v{req_ver}:{decision.lower()}",
+                    )).scalar_one_or_none() is not None
+            if v4_notif_enabled and decision in {"APPROVED", "REJECTED", "NEED_INFO"}:
                 return {
                     "delivery_status": "DELEGATED_TO_V4_POLICY",
                     "delivery_detail": f"Phản hồi tới @{uname} được gửi qua V4 EventPolicyEngine.",
@@ -2942,66 +3052,26 @@ class MramService:
                     "message_preview": msg,
                 }
 
+            # Queue each lossless chunk independently. Sending here bypassed the
+            # delivery ledger and resent already delivered messages on retries.
+            from app.services.assistant_v4.inbox_outbox import chunk_zalo_message
+
             queued_ids: List[str] = []
-            sent_ids: List[str] = []
-            errors: List[str] = []
-            bot_token = (os.getenv("ZALO_BOT_TOKEN") or getattr(zalo_assistant_service.bot_engine, "bot_token", "") or "").strip()
-            immediate = (
-                os.getenv("MRAM_IMMEDIATE_ZALO_SEND", "").strip() == "1"
-                and "PYTEST_CURRENT_TEST" not in os.environ
-                and bool(bot_token)
-            )
             for cid in chat_ids:
-                enqueued = zalo_assistant_service.notification_dispatcher.enqueue(
-                    idempotency_key=f"mram-decision:{request_id}:v{req_ver}:{decision.lower()}:{cid}",
-                    recipient_id=cid,
-                    event_type=f"MRAM_SSH_REQUEST_{decision}",
-                    severity="P1",
-                    is_critical=False,
-                    message_text=msg,
-                    correlation_id=request_id,
-                )
+                parts = chunk_zalo_message(msg, max_chars=1800)
+                for idx, part in enumerate(parts, 1):
+                    zalo_assistant_service.notification_dispatcher.enqueue(
+                        idempotency_key=f"mram-decision:{request_id}:v{req_ver}:{decision.lower()}:{cid}:part{idx}of{len(parts)}",
+                        recipient_id=cid,
+                        event_type=f"MRAM_SSH_REQUEST_{decision}",
+                        severity="P1",
+                        is_critical=False,
+                        message_text=part,
+                        correlation_id=request_id,
+                    )
                 queued_ids.append(cid)
-                if immediate:
-                    try:
-                        import asyncio
-                        import concurrent.futures
-                        from zalo_bot import Bot
-
-                        def _sync_send_applicant(target_cid: str = cid) -> Optional[str]:
-                            async def _do_send() -> Optional[str]:
-                                bot = Bot(token=bot_token)
-                                sent = await bot.send_message(chat_id=target_cid, text=msg)
-                                mid = getattr(sent, "message_id", None)
-                                return str(mid) if mid is not None else "accepted"
-
-                            return asyncio.run(_do_send())
-
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                            prov_msg_id = pool.submit(_sync_send_applicant).result(timeout=15)
-                        outbox_id = enqueued.get("id")
-                        if outbox_id:
-                            with self.db.session_scope() as session:
-                                out_rec = session.get(NotificationOutboxRecord, outbox_id)
-                                if out_rec is not None:
-                                    out_rec.status = "SENT"
-                                    out_rec.attempt_count = max(1, int(out_rec.attempt_count or 0))
-                                    out_rec.provider_message_id = prov_msg_id
-                                    out_rec.sent_at = _utcnow()
-                                    out_rec.next_retry_at = None
-                                    out_rec.last_error = None
-                        sent_ids.append(cid)
-                    except Exception as send_exc:
-                        errors.append(str(send_exc))
-
-            status = "SENT" if (sent_ids and len(sent_ids) == len(queued_ids)) else "QUEUED_FOR_APPLICANT"
-            detail = (
-                f"Đã gửi trực tiếp Zalo DM cho @{uname} ({', '.join(sent_ids)})"
-                if status == "SENT"
-                else f"Đã xếp hàng gửi Zalo DM phản hồi lý do tới @{uname} ({', '.join(queued_ids)})"
-            )
-            if errors:
-                detail = f"{detail}; ghi chú gửi trực tiếp: {'; '.join(errors)}"
+            status = "QUEUED_FOR_APPLICANT"
+            detail = f"Đã xếp hàng gửi Zalo DM phản hồi lý do tới @{uname} ({', '.join(queued_ids)})"
             return {
                 "delivery_status": status,
                 "delivery_detail": detail,
@@ -3296,15 +3366,9 @@ class MramService:
         """Approve, reject, or request more info for an SSH request directly from Zalo Admin DM."""
         dec = str(decision or "").strip().upper()
         req = self.resolve_pending_request_identifier(identifier)
-        clean_reason = str(reason or "").strip()
+        clean_reason = normalize_ssh_decision_reason(decision=dec, reason=reason)
         if dec == "APPROVED":
             cfg = self.resolve_default_approval_config(req.id, overrides=overrides)
-            if not clean_reason:
-                clean_reason = (
-                    f"Đã phê duyệt cấp tài nguyên mặc định trên máy chủ {cfg['host_id']} "
-                    f"(pool {cfg['pool_id']}, {cfg['cpu_cores']} vCPU, {cfg['ram_gb']} GiB RAM, "
-                    f"{cfg['storage_quota_gb']} GiB ổ cứng) qua Zalo Admin."
-                )
             return self.decide_ssh_request(
                 request_id=req.id,
                 decision="APPROVED",

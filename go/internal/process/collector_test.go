@@ -109,8 +109,17 @@ func TestProcessClassification_Rules(t *testing.T) {
 		t.Errorf("Kỳ vọng python3 import app.main là (false, AttributionSystemProcess), nhận được: %v, %s", isWorkload, attr)
 	}
 
-	if err := CheckSafeGuard(ProcessInfo{PID: 12345, PPID: 100, Name: "python3", CommandLine: "uvicorn server:app"}); err == nil {
-		t.Errorf("Kỳ vọng CheckSafeGuard từ chối tiến trình uvicorn")
+	if err := CheckSafeGuard(ProcessInfo{PID: 12345, PPID: 100, Name: "python3", CommandLine: "uvicorn app.main:app --port 8000"}); err == nil {
+		t.Errorf("Kỳ vọng CheckSafeGuard từ chối tiến trình uvicorn app.main")
+	}
+
+	// Member container uvicorn app:app must be treated as a verified workload and allowed
+	isWorkload, attr = IsWorkloadCandidate("python", "/workspace/work/VINAI/BuildPhase/P-065/mvp/venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8000", false, 54516)
+	if !isWorkload || attr != AttributionVerifiedWorkload {
+		t.Errorf("Kỳ vọng member uvicorn app:app là Verified Workload, nhận được: %v, %s", isWorkload, attr)
+	}
+	if err := CheckSafeGuard(ProcessInfo{PID: 3072552, PPID: 2562771, UID: 54516, Name: "python", CommandLine: "/workspace/work/VINAI/BuildPhase/P-065/mvp/venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8000"}); err != nil {
+		t.Errorf("Kỳ vọng CheckSafeGuard cho phép member uvicorn app:app, nhưng nhận lỗi: %v", err)
 	}
 }
 

@@ -837,3 +837,110 @@ def test_numeric_uid_and_raw_member_id_resolution_across_paths(tmp_path: Path) -
     assert computed[0]["fullName"] == "Chưa ánh xạ"
     assert computed[0]["workspace"] == "Trực tiếp trên Host"
 
+
+def test_v31_process_action_delegates_eperm_to_go_agent_only_for_os_pidfd(tmp_path: Path, monkeypatch):
+    """
+    When uvicorn runs unprivileged and `OSPidfdProcessBackend.send_signal_pidfd` fails with
+    `PERMISSION_DENIED`, `execute_v31_process_action` delegates strictly after all fail-closed
+    identity/protection checks pass, and stays fail-closed when Go Agent fails or is absent.
+    """
+    from types import SimpleNamespace
+    from app.schemas.workload_v31 import V31ProcessActionRequest
+    from app.services.workload_intelligence_service import (
+        LiveProcIdentity,
+        OSPidfdProcessBackend,
+        WorkloadIntelligenceService,
+    )
+
+    monkeypatch.setenv("LABOPS_WORKLOAD_V31_ACTIONS_ENABLED", "true")
+    core = _CoreStub(tmp_path)
+    agent_calls: List[tuple[str, Dict[str, Any]]] = []
+    state = {"alive": True}
+
+    def _query_kills(path: str, method: str = "GET", payload: Any = None, timeout: float = 2.0):
+        agent_calls.append((path, dict(payload or {})))
+        state["alive"] = False
+        return {"status": "KILLED"}
+
+    core.process_monitor = SimpleNamespace(_query_go_agent=_query_kills)
+
+    target_ident = LiveProcIdentity(
+        pid=4321,
+        ppid=1,
+        uid=54516,
+        username="vinhnv",
+        name="python3",
+        cmdline="python3 train.py",
+        start_ticks=9911,
+        boot_id="boot-ws1",
+        container_id="host",
+        state="S",
+    )
+
+    backend = OSPidfdProcessBackend()
+    monkeypatch.setattr(backend, "inspect_pid", lambda pid: target_ident if (pid == 4321 and state["alive"]) else None)
+    monkeypatch.setattr(backend, "list_children", lambda root_pid: [])
+    monkeypatch.setattr(
+        backend,
+        "send_signal_pidfd",
+        lambda pid, expected_ticks, expected_uid, sig: (_ for _ in ()).throw(
+            PermissionError(f"PERMISSION_DENIED: cannot open pidfd for PID {pid}")
+        ),
+    )
+
+    svc = WorkloadIntelligenceService(core, action_backend=backend)
+    ref = f"{settings.LOCAL_HOST_ID}:host:4321:9911"
+
+    res = svc.execute_v31_process_action(
+        ref=ref,
+        req=V31ProcessActionRequest(
+            action="SIGKILL",
+            reason="Test Go Agent delegation",
+            operation_key="op-go-del-kill-1",
+            expected_boot_id="boot-ws1",
+            expected_start_ticks=9911,
+            force_confirmed=True,
+            typed_confirmation="KILL 4321",
+        ),
+        actor="admin",
+        is_admin=True,
+    )
+    assert res.status == "KILLED"
+    assert res.verification == "VERIFIED"
+    assert agent_calls == [("/api/v1/agent/processes/kill", {"ref": ref, "force": True, "kill_tree": False})]
+
+    # SIGTERM delegates to /terminate with timeout_seconds=1, terminate_tree=False
+    state["alive"] = True
+    agent_calls.clear()
+    res_term = svc.execute_v31_process_action(
+        ref=ref,
+        req=V31ProcessActionRequest(
+            action="SIGTERM",
+            reason="Test Go Agent term delegation",
+            operation_key="op-go-del-term-1",
+            expected_boot_id="boot-ws1",
+            expected_start_ticks=9911,
+        ),
+        actor="admin",
+        is_admin=True,
+    )
+    assert res_term.status == "TERMINATED"
+    assert agent_calls == [("/api/v1/agent/processes/terminate", {"ref": ref, "timeout_seconds": 1, "terminate_tree": False})]
+
+    # Fail closed if Go Agent returns HTTP error status or None
+    state["alive"] = True
+    agent_calls.clear()
+    core.process_monitor._query_go_agent = lambda *a, **kw: {"_error_status": 403, "_error_body": "denied"}
+    with pytest.raises(PermissionError, match="PERMISSION_DENIED"):
+        svc.execute_v31_process_action(
+            ref=ref,
+            req=V31ProcessActionRequest(
+                action="SIGTERM",
+                reason="Agent error fail closed",
+                operation_key="op-go-del-err-1",
+                expected_boot_id="boot-ws1",
+                expected_start_ticks=9911,
+            ),
+            actor="admin",
+            is_admin=True,
+        )

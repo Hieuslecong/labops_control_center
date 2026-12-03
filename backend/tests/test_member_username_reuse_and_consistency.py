@@ -8,7 +8,8 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect as sa_inspect, text
@@ -99,6 +100,27 @@ class TestUsernameReuseAndPersistenceConsistency(unittest.TestCase):
         os.environ["LABOPS_USER_DATA_DIR"] = self.users_dir
 
         self.svc = LabOpsDataService(demo_mode=False, data_dir=self.tmp.name)
+        pool = {"id": "pool-test", "server_id": "workstation", "mount_point": self.users_dir,
+                "free_gb": 10000, "eligible": True, "is_default": True}
+        def provision_test_storage(**kwargs):
+            workspace_dir = os.path.join(self.users_dir, kwargs["username"])
+            os.makedirs(workspace_dir, exist_ok=True)
+            return {"host_storage_root": self.users_dir, "member_storage_directory": workspace_dir,
+                    "quota_backend": "NONE", "verification_status": "QUOTA_NOT_ENFORCEABLE"}
+        # The account lifecycle uses disposable storage, including when the real
+        # host has a mounted pool with the same usernames as these fixtures.
+        self.enterContext(patch("app.services.labops_service.storage_service", SimpleNamespace(
+            _custom_pools={}, _reservations={},
+            get_storage_pools=lambda _host: [pool],
+            get_storage_pool_by_id=lambda _host, _pool: pool,
+            provision_member_storage=provision_test_storage,
+        )))
+        self.enterContext(patch.object(LabOpsDataService, "storage_pools", new_callable=PropertyMock, return_value=[pool]))
+        # These tests exercise account persistence, not the workstation's live
+        # workloads; a real @testacc process must never enter lifecycle checks.
+        self.enterContext(patch.object(self.svc.process_monitor, "get_real_processes", return_value={
+            "collector_status": "OK", "actual_observations": [], "total_count": 0,
+        }))
         targets = [auth_ep, users_ep, admin_ep, v2_ep, repo_ep]
         self._orig_services = [(mod, mod.service) for mod in targets]
         for mod in targets:

@@ -5,6 +5,7 @@ Serves /api/v1/ai-assistant/* for Dashboard and Mobile integrations.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -948,6 +949,64 @@ async def ingest_v4_github_webhook(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/zalo/webhook", summary="Zalo Bot Platform Webhook Ingestion")
+async def ingest_zalo_webhook(
+    request: Request,
+    x_bot_api_secret_token: str = Header(default="", alias="X-Bot-Api-Secret-Token"),
+):
+    expected_secret = (os.getenv("ZALO_WEBHOOK_SECRET") or "").strip()
+    if not expected_secret:
+        raise HTTPException(status_code=503, detail="ZALO_WEBHOOK_NOT_CONFIGURED")
+    if not x_bot_api_secret_token or not hmac.compare_digest(x_bot_api_secret_token.strip(), expected_secret):
+        raise HTTPException(status_code=403, detail="INVALID_WEBHOOK_SECRET")
+
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="INVALID_JSON") from exc
+
+    if not isinstance(body, dict):
+        return {"ok": True, "ingested": False}
+
+    res_obj = body.get("result") if isinstance(body.get("result"), dict) else {}
+    msg_obj = body.get("message") if isinstance(body.get("message"), dict) else res_obj.get("message")
+    if not isinstance(msg_obj, dict):
+        return {"ok": True, "ingested": False}
+
+    chat_obj = msg_obj.get("chat") if isinstance(msg_obj.get("chat"), dict) else {}
+    from_obj = msg_obj.get("from") if isinstance(msg_obj.get("from"), dict) else (msg_obj.get("from_user") if isinstance(msg_obj.get("from_user"), dict) else {})
+    chat_id = str(chat_obj.get("id") or "").strip()
+    sender_id = str(from_obj.get("id") or chat_id).strip()
+    sender_name = str(from_obj.get("display_name") or from_obj.get("name") or "User")
+    raw_text = str(msg_obj.get("text") or "")
+    msg_id = msg_obj.get("message_id")
+    update_id = body.get("update_id") or res_obj.get("update_id")
+
+    v4 = _require_v4()
+    if chat_id and sender_id:
+        ext_id = str(msg_id if msg_id is not None else (update_id if update_id is not None else uuid.uuid4().hex[:12]))
+        upd_int = int(update_id) if str(update_id or "").isdigit() else None
+        inb_ev = str(msg_id if msg_id is not None else (update_id if update_id is not None else "")) or None
+        inb_res = await asyncio.to_thread(
+            v4.inbox.ingest_message,
+            channel="zalo",
+            bot_id="webhook",
+            external_message_id=ext_id,
+            chat_id=chat_id,
+            sender_id=sender_id,
+            text=raw_text,
+            update_id=upd_int,
+            payload_meta={
+                "sender_name": sender_name,
+                "message_id": str(msg_id) if msg_id is not None else None,
+                "inbound_event_id": inb_ev,
+                "reply_to_message_id": None,
+            },
+        )
+        return {"ok": True, "ingested": True, "duplicate": bool(inb_res.get("duplicate"))}
+    return {"ok": True, "ingested": False}
 
 
 # ---------------------------------------------------------------------------

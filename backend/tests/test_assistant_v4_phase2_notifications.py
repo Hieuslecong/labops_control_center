@@ -286,3 +286,59 @@ def test_monday_no_double_send_and_shadow_mode(tmp_path: Path):
     shadow_policy = EventPolicyEngine(db, shadow_mode=True)
     shadow_policy.process_events()
     assert OutboxV4Service(db).list_outbox() == []
+
+
+def test_incident_reminders_capped_to_max_per_day_and_defaults(tmp_path: Path):
+    default_cfg = NotificationsV4Config()
+    assert default_cfg.p0_unacked_repeat_minutes == 720
+    assert default_cfg.p0_acked_repeat_minutes == 1440
+    assert default_cfg.incident_max_reminders_per_day == 2
+
+    db = DatabaseManager(str(tmp_path))
+    _setup_admins_and_users(db, tmp_path)
+    inc_engine = UnifiedIncidentEngine(str(tmp_path), db_manager=db)
+    inc, _ = inc_engine.upsert_incident(
+        event_type="NODE_HEARTBEAT_LOST",
+        severity="P0",
+        source="telemetry",
+        resource_id="track",
+        host_id="track",
+        fingerprint="node-down:track-cap",
+        title="Rack unreachable (P0)",
+    )
+
+    cfg = NotificationsV4Config(p0_unacked_repeat_minutes=30, incident_max_reminders_per_day=2)
+    policy = EventPolicyEngine(db, cfg=cfg)
+    policy.process_events()
+
+    vn_tz = ZoneInfo("Asia/Ho_Chi_Minh")
+    day1_morning = datetime(2026, 12, 3, 9, 0, tzinfo=vn_tz).astimezone(timezone.utc)
+    with db.session_scope() as s:
+        meta = s.get(V4IncidentMetaRecord, inc["incident_id"])
+        assert meta is not None
+        meta.next_reminder_at = day1_morning
+
+    # First and second reminders on day 1 succeed
+    assert policy.run_incident_reminders(now_override=day1_morning) == 1
+    assert policy.run_incident_reminders(now_override=day1_morning + timedelta(minutes=31)) == 1
+
+    # Third attempt on the same VN local day is capped even if enough minutes passed
+    assert policy.run_incident_reminders(now_override=day1_morning + timedelta(hours=2)) == 0
+    with db.session_scope() as s:
+        meta = s.get(V4IncidentMetaRecord, inc["incident_id"])
+        assert meta is not None
+        assert meta.metadata_json.get("daily_reminder_date") == "2026-12-03"
+        assert meta.metadata_json.get("daily_reminder_count") == 2
+        next_day_midnight_utc = datetime(2026, 12, 4, 0, 0, tzinfo=vn_tz).astimezone(timezone.utc)
+        assert meta.next_reminder_at is not None
+        nr = meta.next_reminder_at if meta.next_reminder_at.tzinfo else meta.next_reminder_at.replace(tzinfo=timezone.utc)
+        assert nr >= next_day_midnight_utc
+
+    # Next VN local day allows reminders again
+    day2_morning = datetime(2026, 12, 4, 0, 5, tzinfo=vn_tz).astimezone(timezone.utc)
+    assert policy.run_incident_reminders(now_override=day2_morning) == 1
+    with db.session_scope() as s:
+        meta = s.get(V4IncidentMetaRecord, inc["incident_id"])
+        assert meta is not None
+        assert meta.metadata_json.get("daily_reminder_date") == "2026-12-04"
+        assert meta.metadata_json.get("daily_reminder_count") == 1

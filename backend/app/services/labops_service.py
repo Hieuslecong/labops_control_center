@@ -2038,6 +2038,7 @@ class LabOpsDataService:
             status_label = "Sẵn sàng (Rảnh)"
 
         vram_gb = round(cur_vram / 1024, 1)
+        vram_gib = round(cur_vram / 1024.0, 2)
         return {
             "id": f"alloc-{username}-{gpu_meta['gpu_id']}",
             "member_id": member_id,
@@ -2055,6 +2056,8 @@ class LabOpsDataService:
             "vram_used_mb": cur_vram,
             "current_vram_mb": cur_vram,
             "vram_used_gb": vram_gb,
+            "vram_used_gib": vram_gib,
+            "vram_unit": "MiB",
             "current_vram_gb": vram_gb,
             "process_count": workload["worker_count"],
             "active_processes_count": workload["worker_count"],
@@ -2135,11 +2138,22 @@ class LabOpsDataService:
                 gpu_map[canon_id] = g
         uuid_to_gpu_id = self._build_reverse_gpu_uuid_map(gpus)
 
-        # Danh sách người dùng hệ thống đang chiếm VRAM thực tế
+        # Danh sách người dùng hệ thống đang chiếm VRAM thực tế (khử trùng theo (gpu_id, pid))
         active_gpu_workloads: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        seen_gpu_pids: set[Tuple[str, int]] = set()
         for g in gpus:
             g_id = canonicalize_gpu_id(g.get("id"))
             for proc in g.get("active_processes", []):
+                raw_pid = proc.get("pid")
+                try:
+                    pid_int = int(raw_pid) if raw_pid is not None else 0
+                except (TypeError, ValueError):
+                    pid_int = 0
+                if pid_int > 0:
+                    pid_key = (g_id, pid_int)
+                    if pid_key in seen_gpu_pids:
+                        continue
+                    seen_gpu_pids.add(pid_key)
                 raw_u = str(proc.get("username") or "").strip()
                 resolved_u = self.resolve_process_owner(
                     uid=proc.get("uid"),
@@ -2162,15 +2176,18 @@ class LabOpsDataService:
                 proc_vram = int(proc.get("vramMb") or proc.get("vram_mb") or 0)
                 active_gpu_workloads[key]["vram_mb"] += proc_vram
                 active_gpu_workloads[key]["processes_count"] += 1
-                if proc.get("pid"):
-                    active_gpu_workloads[key]["pids"].append(proc.get("pid"))
+                if pid_int > 0 and pid_int not in active_gpu_workloads[key]["pids"]:
+                    active_gpu_workloads[key]["pids"].append(pid_int)
+                elif raw_pid and pid_int <= 0 and raw_pid not in active_gpu_workloads[key]["pids"]:
+                    active_gpu_workloads[key]["pids"].append(raw_pid)
                 s_name = proc.get("name", "")
                 if s_name and s_name not in active_gpu_workloads[key]["scripts"]:
                     active_gpu_workloads[key]["scripts"].append(s_name)
                 active_gpu_workloads[key]["active_processes"].append({
-                    "pid": proc.get("pid", 0),
+                    "pid": pid_int or proc.get("pid", 0),
                     "name": s_name,
                     "vramMb": proc_vram,
+                    "vram_mb": proc_vram,
                     "cpuPercent": float(proc.get("cpuPercent") or proc.get("cpu_percent") or 0.0),
                 })
 
@@ -2634,6 +2651,91 @@ class LabOpsDataService:
 
         indexed_items.sort(key=_sort_key, reverse=True)
         return [item for _, item in indexed_items[:safe_limit]]
+
+    def resolve_process_action_identity(self, ref: str = "", host_id: Optional[str] = None, pid: Optional[int] = None) -> Dict[str, Any]:
+        """Resolve one real member process from the Node Agent; never guess or use fallback data."""
+        report = self.process_monitor._query_go_agent("/api/v1/agent/processes?filter=all")
+        if not report or report.get("_error_status") or not report.get("boot_id"):
+            raise RuntimeError("PROCESS_AGENT_UNAVAILABLE: cannot verify process identity")
+        actual_host = str(report.get("server_id") or self.process_monitor.server_id)
+        if host_id and host_id != actual_host:
+            raise ValueError("HOST_MISMATCH: no verified agent for requested host")
+        matches = [p for p in report.get("processes", []) if
+                   (not ref or str(p.get("ref")) == ref) and
+                   (pid is None or int(p.get("pid") or 0) == int(pid))]
+        if len(matches) != 1:
+            raise LookupError("PROCESS_NOT_FOUND_OR_AMBIGUOUS: specify one host and PID")
+        p = matches[0]
+        owner = str(p.get("user") or "")
+        command = str(p.get("command_line") or "")
+        resolved_owner = self.resolve_process_owner(uid=p.get("uid"), fallback_user=owner,
+                                                    container_id=p.get("container_id"), workspace=p.get("workspace"))
+        member_names = {str(m.get("username")) for m in self.members}
+        if not owner or not resolved_owner or resolved_owner not in member_names:
+            raise PermissionError("PROCESS_OWNER_UNVERIFIED: not a verified member workload")
+        protected_words = (
+            "systemd",
+            "labops-agent",
+            "labops-gateway",
+            "labops_service",
+            "labops server",
+            "app.main",
+            "sshd",
+            "postgres",
+            "sqlite",
+            "mysqld",
+            "mongod",
+            "redis-server",
+            "zalo",
+            "9router",
+            "uvicorn app.main:app",
+            "next-server",
+            "dockerd",
+            "containerd",
+            "wg-quick",
+            "wireguard",
+            "cloudflared",
+            "bluegreen",
+            "beszel",
+        )
+        lower = (str(p.get("name") or "") + " " + command).lower()
+        if (
+            p.get("is_protected")
+            or p.get("protected")
+            or p.get("production_training")
+            or str(p.get("classification") or "").upper() == "SYSTEM_PROCESS"
+            or int(p.get("uid") or 0) < 1000
+            or any(word in lower for word in protected_words)
+        ):
+            raise PermissionError("PROTECTED_PROCESS_DENIED: protected service or training workload")
+        ticks = int(p.get("start_time_ticks") or 0)
+        cid = str(p.get("container_id") or "host")
+        canonical_ref = f"{actual_host}:{cid}:{int(p.get('pid') or 0)}:{ticks}"
+        if not ticks or not command or str(p.get("ref")) != canonical_ref:
+            raise ValueError("PROCESS_IDENTITY_INCOMPLETE")
+        return {"target_id": canonical_ref, "host_id": actual_host, "pid": int(p["pid"]),
+                "expected_start_ticks": ticks, "expected_boot_id": str(report["boot_id"]),
+                "expected_uid": int(p["uid"]), "expected_container_id": cid,
+                "owner": owner, "command": command}
+
+    def execute_approved_process(self, ref: str, identity: Dict[str, Any], *, actor: str,
+                                 is_admin: bool, force: bool = False, timeout_seconds: int = 10) -> Dict[str, Any]:
+        """Revalidate the approved snapshot and send exactly its signal through the Node Agent."""
+        if not is_admin:
+            raise PermissionError("ADMIN_REQUIRED")
+        live = self.resolve_process_action_identity(ref=ref, host_id=identity.get("host_id"), pid=identity.get("pid"))
+        if any(identity.get(key) != value for key, value in live.items()):
+            raise ValueError("IDENTITY_CHANGED: request a new Dashboard approval")
+        result = self.process_monitor.execute_approved_process(ref, live, force=force, timeout_seconds=timeout_seconds)
+        # Measurements are observations only; never infer released VRAM from a successful signal.
+        try:
+            result["resources_after"] = {"gpus": self.nvml_adapter.get_live_gpu_telemetry_sync(),
+                                         "measured_after_execution": True}
+        except Exception:
+            result["resources_after"] = {"measured_after_execution": False, "status": "UNAVAILABLE"}
+        self._audit(actor, "PROCESS_SIGKILL" if force else "PROCESS_SIGTERM", "PROCESS", ref,
+                    result.get("status", "UNKNOWN"), "Single approved PID; Node Agent verification")
+        return result
 
     def terminate_process(self, ref: str, timeout_seconds: int = 10, terminate_tree: bool = True, actor: str = "admin", is_admin: bool = True) -> Dict[str, Any]:
         """Dừng an toàn tiến trình (SIGTERM) với thời gian ân hạn."""

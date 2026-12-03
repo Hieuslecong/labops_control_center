@@ -9,7 +9,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 import { Icons } from '@/components/icons';
 import { useAuthSession } from '@/hooks/use-auth-session';
-import type { HistoryRangePreset, ScopeBase, WorkloadTabId } from '@/features/jobs/api/types';
+import type {
+  ActionKind,
+  HistoryRangePreset,
+  ScopeBase,
+  WorkloadTabId
+} from '@/features/jobs/api/types';
 import {
   formatEntityShortLabel,
   formatIctTime,
@@ -57,8 +62,14 @@ export function WorkloadIntelligenceV31View() {
   const [urlState, setUrlState] = useQueryStates(v31SearchParsers, { history: 'replace' });
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [selectedWorkloadId, setSelectedWorkloadId] = useState<string | null>(null);
+  const [pendingQuickAction, setPendingQuickAction] = useState<ActionKind | null>(null);
   const [historyCursor, setHistoryCursor] = useState<string | null>(null);
   const [eventsCursor, setEventsCursor] = useState<string | null>(null);
+
+  const handleQuickAction = (workloadId: string, action: ActionKind) => {
+    setSelectedWorkloadId(workloadId);
+    setPendingQuickAction(action);
+  };
 
   const scope: ScopeBase = useMemo(
     () => ({
@@ -427,7 +438,12 @@ export function WorkloadIntelligenceV31View() {
               <WorkloadOverviewPanels snapshot={snapshot} />
               <WorkloadOverviewPreviewTable
                 workloads={snapshot.workloads}
-                onSelectWorkload={(id) => setSelectedWorkloadId(id)}
+                isAdmin={isAdmin}
+                onSelectWorkload={(id) => {
+                  setPendingQuickAction(null);
+                  setSelectedWorkloadId(id);
+                }}
+                onQuickAction={handleQuickAction}
                 onViewAll={() => void setUrlState({ tab: 'live' })}
               />
             </>
@@ -440,7 +456,14 @@ export function WorkloadIntelligenceV31View() {
             scope={scope}
             isAdmin={isAdmin}
             autoRefresh={autoRefresh}
-            onSelectWorkload={(id) => setSelectedWorkloadId(id)}
+            onSelectWorkload={(id) => {
+              setPendingQuickAction(null);
+              setSelectedWorkloadId(id);
+            }}
+            onQuickAction={handleQuickAction}
+            onActionCompleted={() => {
+              void snapshotQuery.refetch();
+            }}
           />
         </TabsContent>
 
@@ -476,7 +499,12 @@ export function WorkloadIntelligenceV31View() {
         workloadId={selectedWorkloadId}
         snapshotWorkloads={snapshot?.workloads ?? []}
         isAdmin={isAdmin}
-        onClose={() => setSelectedWorkloadId(null)}
+        initialAction={pendingQuickAction}
+        onInitialActionConsumed={() => setPendingQuickAction(null)}
+        onClose={() => {
+          setSelectedWorkloadId(null);
+          setPendingQuickAction(null);
+        }}
         onActionCompleted={() => {
           void snapshotQuery.refetch();
         }}

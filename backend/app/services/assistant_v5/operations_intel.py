@@ -35,7 +35,9 @@ from app.services.zalo_assistant.identity_rbac import ZaloPrincipal
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
-_INFERENCE_DAEMON_BINARIES = frozenset({"ollama", "vllm", "tritonserver"})
+_INFERENCE_DAEMON_BINARIES = frozenset(
+    {"ollama", "vllm", "tritonserver", "text-generation-inference", "sglang", "llama-server"}
+)
 _NON_TRAINING_BINARIES = frozenset(
     {
         "ollama",
@@ -54,6 +56,10 @@ _NON_TRAINING_BINARIES = frozenset(
         "sshd",
         "vllm",
         "tritonserver",
+        "text-generation-inference",
+        "sglang",
+        "llama-server",
+        "comfyui",
         "uvicorn",
         "gunicorn",
         "node",
@@ -99,7 +105,7 @@ def _is_verified_training_job(job: Dict[str, Any]) -> bool:
     has_training_evidence = bool(_TRAINING_EVIDENCE_RE.search(f"{name} {script} {cmdline}"))
 
     if base_bin in _NON_TRAINING_BINARIES:
-        return has_training_evidence
+        return False
     if (
         job_id.startswith("proc-")
         or cls_tok in {"GPU_PROCESS", "RESEARCH_JOB", "SYSTEM_PROCESS", "INTERACTIVE_SHELL"}
@@ -107,7 +113,7 @@ def _is_verified_training_job(job: Dict[str, Any]) -> bool:
         or not base_bin
     ):
         return has_training_evidence
-    return True
+    return has_training_evidence
 
 
 def normalize_vi_text(text: str) -> str:
@@ -282,6 +288,7 @@ def build_admin_daily_briefing(
     service_context: Optional[Dict[str, Any]] = None,
     now_override: Optional[datetime] = None,
     detail_level: str = "L1_CONCISE",
+    _telemetry_out: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Deterministic Daily Work Center (`SEED-003`, `SEED-004`, Response Intelligence):
@@ -598,6 +605,8 @@ def build_admin_daily_briefing(
     try:
         if telemetry_collector is not None:
             snap = telemetry_collector.collect_snapshot()
+            if _telemetry_out is not None:
+                _telemetry_out["snapshot"] = snap
             obs = snap.get("collected_at") or now_utc.isoformat()
             warnings_added = 0
             for h in snap.get("hosts") or []:
@@ -1293,7 +1302,8 @@ def get_admin_work_summary(
                     gpu_cnt += 1
                     active_gpu_workloads.append(
                         {
-                            "id": f"{hid}:pid:{p.get('pid')}",
+                            "id": str(p.get("ref")) if p.get("ref") else f"{hid}:pid:{p.get('pid')}",
+                            "ref": p.get("ref"),
                             "entity_type": "GPU_PROCESS",
                             "host_id": hid,
                             "pid": p.get("pid"),
@@ -1610,6 +1620,7 @@ def build_admin_system_status_report(
     date_short = now_vn.strftime("%d/%m")
     time_short = now_vn.strftime("%H:%M")
 
+    snap_holder: Dict[str, Any] = {}
     briefing = build_admin_daily_briefing(
         db_manager=db_manager,
         telemetry_collector=telemetry_collector,
@@ -1618,10 +1629,13 @@ def build_admin_system_status_report(
         service_context=service_context,
         now_override=now_utc,
         detail_level=detail_level,
+        _telemetry_out=snap_holder,
     )
 
     snap: Dict[str, Any] = {}
-    if telemetry_collector is not None:
+    if "snapshot" in snap_holder and isinstance(snap_holder["snapshot"], dict):
+        snap = dict(snap_holder["snapshot"])
+    elif telemetry_collector is not None:
         try:
             snap = dict(telemetry_collector.collect_snapshot() or {})
         except Exception:
@@ -1802,6 +1816,382 @@ def build_admin_system_status_report(
     briefing["summary_vi"] = "\n".join(lines).strip()
     briefing["report_kind"] = "SYSTEM_STATUS_REPORT"
     return briefing
+
+
+def _normalize_gpu_key_for_proc(proc: Dict[str, Any], default_gpu: str = "gpu-0") -> str:
+    raw = str(proc.get("gpu_uuid") or proc.get("gpu_key") or proc.get("gpu_id") or "").strip()
+    return raw or default_gpu
+
+
+def _canonical_member_id(raw_user: Any, lsvc: Any = None, proc: Optional[Dict[str, Any]] = None) -> str:
+    raw_s = str(raw_user or "").strip().lstrip("@")
+    if lsvc is not None and hasattr(lsvc, "resolve_process_owner") and isinstance(proc, dict):
+        try:
+            resolved = lsvc.resolve_process_owner(
+                uid=proc.get("uid"),
+                fallback_user=raw_s or None,
+                container_id=proc.get("container_id"),
+                workspace=proc.get("workspace"),
+            )
+            if resolved:
+                return str(resolved).strip().lstrip("@")
+        except Exception:
+            pass
+    if raw_s.startswith("host-") and len(raw_s) > 5:
+        return raw_s[5:]
+    return raw_s
+
+
+def aggregate_live_gpu_usage(
+    *,
+    gpus: Optional[List[Dict[str, Any]]] = None,
+    allocations: Optional[List[Dict[str, Any]]] = None,
+    raw_processes: Optional[List[Dict[str, Any]]] = None,
+    active_jobs: Optional[List[Dict[str, Any]]] = None,
+    verified_training_jobs: Optional[List[Dict[str, Any]]] = None,
+    labops_service: Any = None,
+) -> Dict[str, Any]:
+    """
+    Canonical single-source reconciliation of live GPU VRAM and active processes.
+    - Deduplicates processes across topology/NVML/collector sources by `(gpu_key, pid)` (or host PID).
+    - Keeps actual VRAM (`max(proc_vram, alloc_in_use_vram)` per `(member, gpu)`) strictly distinct
+      from `ALLOCATED/QUOTA`, `RESERVED`, and `RECOMMENDED` limits.
+    - Aggregates exactly 1 ranked entry per canonical member.
+    """
+    gpu_list = [dict(g) for g in (gpus or []) if isinstance(g, dict)]
+    default_gpu_key = str(
+        (gpu_list[0].get("gpu_uuid") or gpu_list[0].get("gpu_key") or gpu_list[0].get("gpu_id") or "gpu-0")
+        if gpu_list
+        else "gpu-0"
+    )
+    gpu_alias_to_canon: Dict[str, str] = {}
+    for g_idx_a, g_obj in enumerate(gpu_list):
+        canon_gk = str(g_obj.get("gpu_uuid") or g_obj.get("gpu_key") or g_obj.get("gpu_id") or f"gpu-{g_idx_a}").strip()
+        idx_val = g_obj.get("index", g_idx_a)
+        for alias_k in (
+            g_obj.get("gpu_uuid"),
+            g_obj.get("uuid"),
+            g_obj.get("gpu_key"),
+            g_obj.get("gpu_id"),
+            g_obj.get("id"),
+            f"gpu-{idx_val}",
+            str(idx_val),
+        ):
+            if alias_k is not None and str(alias_k).strip():
+                gpu_alias_to_canon[str(alias_k).strip()] = canon_gk
+    if len(gpu_list) == 1:
+        gpu_alias_to_canon.setdefault("gpu-0", default_gpu_key)
+        gpu_alias_to_canon.setdefault("0", default_gpu_key)
+        gpu_alias_to_canon.setdefault("", default_gpu_key)
+
+    def _canon_gpu_key(raw_gk: Any) -> str:
+        s = str(raw_gk or "").strip()
+        return gpu_alias_to_canon.get(s, s or default_gpu_key)
+
+    device_vram_used_mb = 0.0
+    device_vram_total_mb = 0.0
+    for g in gpu_list:
+        vu = g.get("vram_used_mb")
+        vt = g.get("vram_total_mb")
+        if vu is not None:
+            try:
+                device_vram_used_mb += float(vu)
+            except (TypeError, ValueError):
+                pass
+        if vt is not None:
+            try:
+                device_vram_total_mb += float(vt)
+            except (TypeError, ValueError):
+                pass
+
+    verified_list = [dict(j) for j in (verified_training_jobs or []) if isinstance(j, dict)]
+    verified_job_ids = {str(j.get("id") or j.get("job_id") or "") for j in verified_list if (j.get("id") or j.get("job_id"))}
+    verified_pids = {str(j.get("pid")).strip() for j in verified_list if j.get("pid") is not None and str(j.get("pid")).strip()}
+
+    # 1. Deduplicate processes across all live candidates by (host, gpu, PID), merging missing metadata without doubling VRAM
+    dedup_procs: List[Dict[str, Any]] = []
+    proc_by_pid: Dict[tuple[str, str, str], Dict[str, Any]] = {}
+    seen_user_gpu_bins: set[tuple[str, str, str]] = set()
+
+    def _add_proc_candidate(p: Dict[str, Any], *, from_job: bool = False) -> None:
+        if not isinstance(p, dict):
+            return
+        if str(p.get("ownership_status") or "").upper() == "UNVERIFIED_PID_REUSED":
+            return
+        pid_raw = p.get("pid")
+        pid_s = str(pid_raw).strip() if pid_raw is not None and str(pid_raw).strip() not in {"", "0"} else ""
+
+        vm_raw = (
+            p.get("memory_used_mb")
+            if p.get("memory_used_mb") is not None
+            else (
+                p.get("vram_used_mb")
+                if p.get("vram_used_mb") is not None
+                else (
+                    p.get("vramMb")
+                    if p.get("vramMb") is not None
+                    else (p.get("vram_mb") if p.get("vram_mb") is not None else p.get("vramUsedMb"))
+                )
+            )
+        )
+        try:
+            vram_mb = float(vm_raw) if vm_raw is not None else (float(p.get("vram_used_gb") or 0) * 1024.0)
+        except (TypeError, ValueError):
+            vram_mb = 0.0
+
+        cls_up = str(p.get("classification") or "").upper()
+        jid = str(p.get("id") or p.get("job_id") or "").strip()
+        is_verified_tr = _is_verified_training_job(p) or (jid and jid in verified_job_ids) or (pid_s and pid_s in verified_pids)
+        is_gpu_proc = bool(
+            p.get("is_gpu")
+            or p.get("isGpu")
+            or vram_mb > 0
+            or cls_up == "GPU_PROCESS"
+            or is_verified_tr
+            or not from_job
+        )
+        if not is_gpu_proc:
+            return
+
+        usr = _canonical_member_id(
+            p.get("member_id") or p.get("owner") or p.get("username") or p.get("user"),
+            labops_service,
+            p,
+        )
+        cmd = str(p.get("script") or p.get("name") or p.get("command") or "").strip()
+        base_bin = _extract_job_binary_name(p) or (cmd.rsplit("/", 1)[-1].split()[0].lower() if cmd else "")
+        gpu_k = _canon_gpu_key(_normalize_gpu_key_for_proc(p, default_gpu_key))
+        proc_host = _canonical_host_name(str(p.get("host_id") or p.get("server_id") or "default")) or "default"
+
+        if base_bin in {"gpustat", "nvidia-smi", "nvtop", "htop", "top"} and vram_mb <= 0 and not is_verified_tr:
+            return
+
+        proc_key = (proc_host, gpu_k, pid_s)
+        fallback_key = None
+        if pid_s and proc_key not in proc_by_pid and from_job:
+            fallback_key = next((k for k in proc_by_pid if k[0] == proc_host and k[2] == pid_s), None)
+        match_key = proc_key if proc_key in proc_by_pid else fallback_key
+
+        if pid_s and match_key is not None:
+            existing = proc_by_pid[match_key]
+            if existing.get("username") in {"", "unknown", None} and usr:
+                existing["username"] = usr
+            if existing.get("name") in {"", "gpu-process", None} and (cmd or base_bin):
+                existing["name"] = cmd or base_bin
+            if not existing.get("base_bin") and base_bin:
+                existing["base_bin"] = base_bin
+                existing["is_inference"] = bool(existing.get("is_inference") or (base_bin in _INFERENCE_DAEMON_BINARIES))
+            if not existing.get("cmdline") and (p.get("cmdline") or p.get("command")):
+                existing["cmdline"] = str(p.get("cmdline") or p.get("command") or "")
+            existing["vram_used_mb"] = round(max(float(existing.get("vram_used_mb") or 0.0), max(0.0, vram_mb)), 1)
+            existing["is_verified_training"] = bool(existing.get("is_verified_training") or is_verified_tr)
+            if not from_job:
+                existing["from_job"] = False
+            if usr and existing.get("base_bin"):
+                seen_user_gpu_bins.add((str(existing.get("username") or usr), str(existing.get("gpu_key") or gpu_k), str(existing["base_bin"])))
+            return
+
+        if not pid_s and usr and base_bin and (usr, gpu_k, base_bin) in seen_user_gpu_bins:
+            return
+        if usr and base_bin:
+            seen_user_gpu_bins.add((usr, gpu_k, base_bin))
+
+        entry = {
+            "pid": int(pid_s) if pid_s.isdigit() else pid_raw,
+            "host_id": proc_host if proc_host != "default" else (p.get("host_id") or p.get("server_id")),
+            "username": usr or "unknown",
+            "gpu_key": gpu_k,
+            "name": cmd or base_bin or "gpu-process",
+            "base_bin": base_bin,
+            "vram_used_mb": round(max(0.0, vram_mb), 1),
+            "is_inference": base_bin in _INFERENCE_DAEMON_BINARIES,
+            "is_verified_training": bool(is_verified_tr),
+            "cmdline": str(p.get("cmdline") or p.get("command") or ""),
+            "from_job": bool(from_job),
+        }
+        if pid_s:
+            proc_by_pid[proc_key] = entry
+        dedup_procs.append(entry)
+
+    for rp in (raw_processes or []):
+        _add_proc_candidate(rp, from_job=False)
+    for jb in (active_jobs or []):
+        _add_proc_candidate(jb, from_job=True)
+
+    # 2. Aggregate allocation evidence (`IN_USE` vs `RESERVED` + quota) per `(username, gpu_key)`
+    alloc_in_use_by_user_gpu: Dict[tuple[str, str], float] = {}
+    alloc_scripts_by_user: Dict[str, List[str]] = {}
+    quota_gb_by_user: Dict[str, float] = {}
+    reserved_quotas: List[Dict[str, Any]] = []
+
+    for a in (allocations or []):
+        if not isinstance(a, dict):
+            continue
+        usr = _canonical_member_id(a.get("username"), labops_service)
+        if not usr:
+            continue
+        gpu_k = _canon_gpu_key(a.get("gpu_uuid") or a.get("gpu_id") or a.get("gpu_key") or default_gpu_key)
+        st = str(a.get("status") or "").upper()
+        v_mb = a.get("vram_used_mb") if a.get("vram_used_mb") is not None else a.get("current_vram_mb")
+        if v_mb is None and a.get("vram_used_gb") is not None:
+            try:
+                v_mb = float(a.get("vram_used_gb") or 0.0) * 1024.0
+            except (TypeError, ValueError):
+                v_mb = 0.0
+        try:
+            v_mb_f = max(0.0, float(v_mb or 0.0))
+        except (TypeError, ValueError):
+            v_mb_f = 0.0
+        try:
+            q_gb = float(a.get("vram_quota_gb") or 0.0)
+        except (TypeError, ValueError):
+            q_gb = 0.0
+        if q_gb > 0:
+            quota_gb_by_user[usr] = max(quota_gb_by_user.get(usr, 0.0), q_gb)
+        scr = str(a.get("primary_script") or "").strip()
+        if scr and scr not in {"Chưa có tiến trình", "Python Workload"}:
+            alloc_scripts_by_user.setdefault(usr, [])
+            if scr not in alloc_scripts_by_user[usr]:
+                alloc_scripts_by_user[usr].append(scr)
+
+        if st == "IN_USE" or v_mb_f > 0:
+            k = (usr, gpu_k)
+            alloc_in_use_by_user_gpu[k] = max(alloc_in_use_by_user_gpu.get(k, 0.0), v_mb_f)
+        elif st == "RESERVED":
+            reserved_quotas.append({"username": usr, "gpu_key": gpu_k, "vram_quota_gb": q_gb})
+
+    for g in gpu_list:
+        gpu_k = _canon_gpu_key(g.get("gpu_uuid") or g.get("gpu_key") or g.get("gpu_id") or default_gpu_key)
+        for al in (g.get("allocations") or []):
+            if not isinstance(al, dict):
+                continue
+            usr = _canonical_member_id(al.get("username"), labops_service)
+            if not usr:
+                continue
+            st = str(al.get("status") or "").upper()
+            v_mb = al.get("vram_used_mb")
+            if v_mb is None and al.get("vram_used_gb") is not None:
+                try:
+                    v_mb = float(al.get("vram_used_gb") or 0.0) * 1024.0
+                except (TypeError, ValueError):
+                    v_mb = 0.0
+            try:
+                v_mb_f = max(0.0, float(v_mb or 0.0))
+            except (TypeError, ValueError):
+                v_mb_f = 0.0
+            try:
+                q_gb = float(al.get("vram_quota_gb") or 0.0)
+            except (TypeError, ValueError):
+                q_gb = 0.0
+            if q_gb > 0:
+                quota_gb_by_user[usr] = max(quota_gb_by_user.get(usr, 0.0), q_gb)
+            if st == "IN_USE" or v_mb_f > 0:
+                k = (usr, gpu_k)
+                alloc_in_use_by_user_gpu[k] = max(alloc_in_use_by_user_gpu.get(k, 0.0), v_mb_f)
+            elif st == "RESERVED" and not any(r["username"] == usr and r["gpu_key"] == gpu_k for r in reserved_quotas):
+                reserved_quotas.append({"username": usr, "gpu_key": gpu_k, "vram_quota_gb": q_gb})
+
+    # 3. Group by canonical member: separate NVML direct GPU PIDs from parent wrapper jobs (`process_monitor`)
+    #    to prevent counting child VRAM both on the GPU PID and on its ancestor bash/micromamba wrapper.
+    nvml_vram_by_user_gpu: Dict[tuple[str, str], float] = {}
+    job_vram_by_user_gpu: Dict[tuple[str, str], float] = {}
+    procs_by_user: Dict[str, List[Dict[str, Any]]] = {}
+    all_users: set[str] = set()
+    for p in dedup_procs:
+        usr = str(p["username"])
+        if usr == "unknown" and p["vram_used_mb"] <= 0:
+            continue
+        all_users.add(usr)
+        procs_by_user.setdefault(usr, []).append(p)
+        ug_k = (usr, str(p["gpu_key"]))
+        if p.get("from_job"):
+            job_vram_by_user_gpu[ug_k] = job_vram_by_user_gpu.get(ug_k, 0.0) + float(p["vram_used_mb"])
+        else:
+            nvml_vram_by_user_gpu[ug_k] = nvml_vram_by_user_gpu.get(ug_k, 0.0) + float(p["vram_used_mb"])
+    for usr, _gk in alloc_in_use_by_user_gpu.keys():
+        all_users.add(usr)
+
+    members_summary: List[Dict[str, Any]] = []
+    for usr in sorted(all_users):
+        u_procs = procs_by_user.get(usr, [])
+        nvml_procs = [p for p in u_procs if not p.get("from_job")]
+        gpu_keys_for_user = {str(p["gpu_key"]) for p in u_procs} | {gk for (u2, gk) in alloc_in_use_by_user_gpu if u2 == usr}
+        proc_vram_mb = 0.0
+        alloc_vram_mb = 0.0
+        actual_vram_mb = 0.0
+        for gk in gpu_keys_for_user:
+            npv = nvml_vram_by_user_gpu.get((usr, gk), 0.0)
+            jpv = job_vram_by_user_gpu.get((usr, gk), 0.0)
+            av = alloc_in_use_by_user_gpu.get((usr, gk), 0.0)
+            if npv > 0.0 or av > 0.0:
+                pv_eff = npv
+                act_gk = max(npv, av)
+            else:
+                pv_eff = jpv
+                act_gk = jpv
+            proc_vram_mb += pv_eff
+            alloc_vram_mb += av
+            actual_vram_mb += act_gk
+        unlisted_vram_mb = max(0.0, actual_vram_mb - proc_vram_mb)
+
+        reported_procs = nvml_procs if nvml_procs else u_procs
+        scripts: List[str] = []
+        for p in u_procs:
+            nm = str(p.get("name") or "").strip()
+            if nm and nm not in scripts:
+                scripts.append(nm)
+        for s_nm in alloc_scripts_by_user.get(usr, []):
+            if s_nm not in scripts:
+                scripts.append(s_nm)
+
+        has_verified_tr = any(p.get("is_verified_training") for p in u_procs) or any(
+            _canonical_member_id(j.get("owner") or j.get("username"), labops_service) == usr for j in verified_list
+        )
+        has_inference = any(p.get("is_inference") for p in u_procs)
+
+        members_summary.append(
+            {
+                "username": usr,
+                "actual_vram_mb": round(actual_vram_mb, 1),
+                "actual_vram_gib": round(actual_vram_mb / 1024.0, 2),
+                "proc_vram_mb": round(proc_vram_mb, 1),
+                "alloc_vram_mb": round(alloc_vram_mb, 1),
+                "unlisted_vram_mb": round(unlisted_vram_mb, 1),
+                "allocated_quota_gb": quota_gb_by_user.get(usr),
+                "process_count": len(reported_procs),
+                "processes": reported_procs,
+                "scripts": scripts,
+                "primary_process": scripts[0] if scripts else None,
+                "has_verified_training": has_verified_tr,
+                "has_inference_daemon": has_inference,
+            }
+        )
+
+    members_summary.sort(key=lambda m: (-float(m["actual_vram_mb"]), -int(m["process_count"]), str(m["username"])))
+    for idx, m in enumerate(members_summary, start=1):
+        m["rank"] = idx
+
+    attributed_vram_mb = round(sum(float(m["actual_vram_mb"]) for m in members_summary), 1)
+    unattributed_vram_mb = round(device_vram_used_mb - attributed_vram_mb, 1) if device_vram_used_mb > 0 else 0.0
+    reconciliation_ok = True
+    if device_vram_used_mb > 0 and attributed_vram_mb > device_vram_used_mb + 512.0:
+        reconciliation_ok = False
+
+    return {
+        "members": members_summary,
+        "processes": dedup_procs,
+        "reserved_quotas": reserved_quotas,
+        "recommended_soft_slice_gb": 12,
+        "device_vram_used_mb": round(device_vram_used_mb, 1),
+        "device_vram_used_gib": round(device_vram_used_mb / 1024.0, 2) if device_vram_used_mb > 0 else 0.0,
+        "device_vram_total_mb": round(device_vram_total_mb, 1),
+        "device_vram_total_gib": round(device_vram_total_mb / 1024.0, 2) if device_vram_total_mb > 0 else 0.0,
+        "attributed_vram_mb": attributed_vram_mb,
+        "attributed_vram_gib": round(attributed_vram_mb / 1024.0, 2),
+        "unattributed_vram_mb": unattributed_vram_mb,
+        "unattributed_vram_gib": round(unattributed_vram_mb / 1024.0, 2) if device_vram_used_mb > 0 else 0.0,
+        "reconciliation_ok": reconciliation_ok,
+    }
 
 
 def build_gpu_workload_inspection_report(
@@ -2024,94 +2414,70 @@ def build_gpu_workload_inspection_report(
             if snap_stale:
                 lines.append("• Lưu ý: dữ liệu giám sát GPU chưa phải thời gian thực.")
 
-    # 2. Occupants / Processes vs Verified Training Jobs
+    # 2. Occupants / Processes vs Verified Training Jobs (deduplicated single row per canonical member)
+    usage_summary = aggregate_live_gpu_usage(
+        gpus=gpus,
+        allocations=live_allocs,
+        raw_processes=topo_procs,
+        active_jobs=active_raw_jobs,
+        verified_training_jobs=verified_training_jobs,
+        labops_service=lsvc,
+    )
+    members_summary = list(usage_summary.get("members") or [])
+
     lines.append("\n📋 TIẾN TRÌNH & TÁC VỤ TRÊN GPU\n")
     usage_entries: List[str] = []
-    seen_users: set[str] = set()
-    seen_user_procs: set[tuple[str, str]] = set()
-
-    # Source 1: topology / telemetry gpu_processes
-    for p in topo_procs:
-        usr = str(p.get("member_id") or p.get("username") or p.get("user") or "").strip()
-        usr_norm = usr.lstrip("@")
-        cmd = str(p.get("script") or p.get("name") or p.get("command") or "").strip()
-        vm = p.get("memory_used_mb") or p.get("vram_used_mb") or p.get("vramMb")
-        v_gb_proc = p.get("vram_used_gb")
-        if vm:
-            v_txt = f"~{_fmt_vi_num(float(vm) / 1024.0)} GiB VRAM"
-        elif v_gb_proc:
-            v_txt = f"~{_fmt_vi_num(float(v_gb_proc))} GiB VRAM"
+    presented_items: List[Dict[str, Any]] = []
+    for idx, m in enumerate(members_summary, start=1):
+        usr = str(m.get("username") or "unknown")
+        who = "chưa xác minh được chủ sở hữu" if usr == "unknown" else (usr if usr.startswith("@") else f"@{usr}")
+        v_mb = float(m.get("actual_vram_mb") or 0.0)
+        v_txt = f"~{_fmt_vi_num(v_mb / 1024.0)} GiB VRAM đang dùng" if v_mb > 0 else "đang sử dụng GPU"
+        proc_cnt = int(m.get("process_count") or 0)
+        scripts = list(m.get("scripts") or [])
+        proc_detail = ", ".join(scripts[:2]) + (f" (+{len(scripts) - 2})" if len(scripts) > 2 else "")
+        parts_seg: List[str] = []
+        if proc_cnt > 1:
+            parts_seg.append(f"{proc_cnt} tiến trình")
+        if proc_detail:
+            parts_seg.append(proc_detail)
+        if detail_level == "L3_TECHNICAL_AUDIT":
+            pids = [str(p.get("pid")) for p in (m.get("processes") or []) if p.get("pid")]
+            if pids:
+                parts_seg.append(f"PID {', '.join(pids[:4])}")
+            if float(m.get("unlisted_vram_mb") or 0.0) >= 256.0:
+                parts_seg.append(f"bao gồm ~{_fmt_vi_num(float(m['unlisted_vram_mb']) / 1024.0)} GiB từ tiến trình con trong phân bổ")
+        if m.get("has_verified_training"):
+            role_note = "có job training đã xác minh"
+        elif m.get("has_inference_daemon"):
+            role_note = "tiến trình/dịch vụ suy luận đang dùng GPU, không phải job training"
         else:
-            v_txt = "đang chiếm GPU"
-        who = (usr if usr.startswith("@") else f"@{usr}") if usr else "chưa xác minh được chủ sở hữu"
-        cmd_seg = f" ({cmd})" if cmd else ""
-        pid_seg = f" (PID {p['pid']})" if (detail_level == "L3_TECHNICAL_AUDIT" and p.get("pid")) else ""
-        usage_entries.append(f"• Người dùng {who}{cmd_seg}{pid_seg}: {v_txt} (trạng thái tiến trình đang sử dụng GPU).")
-        if usr_norm:
-            seen_users.add(usr_norm)
-            proc_bin = cmd.rsplit("/", 1)[-1].split()[0].lower() if cmd else ""
-            if proc_bin:
-                seen_user_procs.add((usr_norm, proc_bin))
+            role_note = "đang dùng GPU, chưa đủ căn cứ khẳng định là job training"
+        mid_seg = f" ({', '.join(parts_seg)})" if parts_seg else ""
+        usage_entries.append(f"• {idx}. {who}{mid_seg}: {v_txt} ({role_note}).")
 
-    # Source 2: telemetry gpu allocations (`IN_USE` / `vram_used_gb > 0`) + live_allocs script info
-    alloc_script_map = {str(a.get("username") or "").lstrip("@"): a for a in live_allocs if a.get("username")}
-    for g in gpus:
-        for al in (g.get("allocations") or []):
-            usr = str(al.get("username") or "").strip()
-            usr_norm = usr.lstrip("@")
-            v_gb = al.get("vram_used_gb")
-            st_al = str(al.get("status") or "").upper()
-            if (st_al == "IN_USE" or (v_gb is not None and float(v_gb) > 0)) and usr_norm not in seen_users:
-                seen_users.add(usr_norm)
-                extra_a = alloc_script_map.get(usr_norm, {})
-                script_nm = str(extra_a.get("primary_script") or "").strip()
-                cmd_seg = f" — tiến trình {script_nm}" if script_nm and script_nm not in {"Chưa có tiến trình", "Python Workload"} else ""
-                v_txt = f"~{_fmt_vi_num(v_gb)} GiB VRAM" if v_gb else "đang sử dụng GPU"
-                who_al = usr if usr.startswith("@") else f"@{usr}"
-                usage_entries.append(f"• {who_al}{cmd_seg}: {v_txt} (telemetry ghi nhận đang dùng GPU, chưa đủ căn cứ khẳng định là job training).")
-
-    # Source 3: non-training GPU processes surfaced in active_raw_jobs (e.g. ollama serve, unverified GPU shells)
-    for jb in active_raw_jobs:
-        jid = str(jb.get("id") or jb.get("job_id") or "")
-        if jid and jid in verified_job_ids:
-            continue
-        if jb in verified_training_jobs:
-            continue
-        v_mb = jb.get("vram_used_mb") if jb.get("vram_used_mb") is not None else (jb.get("vramUsedMb") or 0)
-        try:
-            v_mb_f = float(v_mb or 0)
-        except (TypeError, ValueError):
-            v_mb_f = 0.0
-        cls_jb = str(jb.get("classification") or "").upper()
-        is_gpu_jb = bool(jb.get("is_gpu") or jb.get("isGpu") or v_mb_f > 0 or cls_jb == "GPU_PROCESS")
-        if not is_gpu_jb:
-            continue
-        usr = str(jb.get("owner") or jb.get("username") or "").strip()
-        usr_norm = usr.lstrip("@")
-        base_bin = _extract_job_binary_name(jb)
-        if usr_norm and base_bin and (usr_norm, base_bin) in seen_user_procs:
-            continue
-        if usr_norm and usr_norm in seen_users and not base_bin:
-            continue
-        if usr_norm:
-            seen_users.add(usr_norm)
-            if base_bin:
-                seen_user_procs.add((usr_norm, base_bin))
-        proc_lbl = str(jb.get("script") or jb.get("name") or base_bin or "").strip()
-        who_jb = (usr if usr.startswith("@") else f"@{usr}") if usr else "chưa xác minh chủ sở hữu"
-        cmd_seg = f" ({proc_lbl})" if proc_lbl else ""
-        v_txt = f"~{_fmt_vi_num(v_mb_f / 1024.0)} GiB VRAM" if v_mb_f > 0 else "đang sử dụng GPU"
-        note = (
-            "tiến trình/dịch vụ suy luận đang dùng GPU, không phải job training"
-            if base_bin in _INFERENCE_DAEMON_BINARIES
-            else "tiến trình đang sử dụng GPU, chưa đủ căn cứ khẳng định là job training"
-        )
-        usage_entries.append(f"• {who_jb}{cmd_seg}: {v_txt} ({note}).")
+        if usr != "unknown":
+            presented_items.append(
+                {
+                    "display_index": idx,
+                    "entity_type": "MEMBER",
+                    "entity_id": usr,
+                    "label": who,
+                    "actor_or_member": usr,
+                    "actual_vram_gib": m.get("actual_vram_gib"),
+                    "process_count": proc_cnt,
+                    "primary_process": m.get("primary_process"),
+                    "has_verified_training": bool(m.get("has_verified_training")),
+                }
+            )
 
     if not usage_entries and gpus and any(float(g.get("vram_used_mb") or 0) > 1024 for g in gpus):
         lines.append("• GPU đang có tiến trình chiếm dụng VRAM nhưng chưa ánh xạ được tên tiến trình hay tài khoản cụ thể trong telemetry.")
     elif usage_entries:
         lines.extend(usage_entries)
+        unattr_mb = float(usage_summary.get("unattributed_vram_mb") or 0.0)
+        if unattr_mb >= 512.0:
+            lines.append(f"• Lưu ý đối soát: còn ~{_fmt_vi_num(unattr_mb / 1024.0)} GiB VRAM thiết bị chưa gán cho thành viên cụ thể (tiến trình nền/hệ thống).")
     else:
         lines.append("• Hiện không ghi nhận tiến trình người dùng nào đang chiếm VRAM GPU.")
 
@@ -2138,9 +2504,11 @@ def build_gpu_workload_inspection_report(
     return {
         "observed_at": snap.get("collected_at") or now_utc.isoformat(),
         "gpus": gpus,
-        "gpu_processes": topo_procs,
+        "gpu_processes": list(usage_summary.get("processes") or []),
         "verified_jobs": verified_training_jobs,
         "active_gpu_incidents": gpu_incidents,
+        "usage_summary": usage_summary,
+        "presented_items": presented_items,
         "summary_vi": "\n".join(lines).strip(),
     }
 
@@ -2295,11 +2663,12 @@ def extract_turn_constraints_and_scope(
     existing_flags: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Extract Vietnamese turn constraints, time-scope hints, and read-only negations."""
+    raw_low = unicodedata.normalize("NFKC", str(text or "")).lower()
     norm = normalize_vi_text(text)
     flags: Dict[str, Any] = dict(existing_flags or {})
 
     # Read-only negation phrases for the current turn ("chi kiem tra, dung sua", etc.)
-    read_only_turn = any(
+    read_only_turn = ("đừng chạy" in raw_low) or any(
         p in norm
         for p in (
             "chi kiem tra",
@@ -2310,7 +2679,6 @@ def extract_turn_constraints_and_scope(
             "dung thay doi",
             "dung xoa",
             "khong xoa",
-            "dung chay",
             "khong duoc sua",
             "chi hoi",
             "chi tra cuu",
@@ -2339,9 +2707,9 @@ def extract_turn_constraints_and_scope(
     time_scope = str(previous_scope or "today_vn")
     if any(p in norm for p in ("hom qua", "ngay hom qua")):
         time_scope = "yesterday_vn"
-    elif any(p in norm for p in ("7 ngay", "tuan nay", "tuan qua", "bay ngay")):
+    elif any(p in norm for p in ("7 ngay", "tuan nay", "tuan qua", "bay ngay", "1 tuan", "mot tuan", "7d")):
         time_scope = "7d"
-    elif any(p in norm for p in ("24h", "24 gio", "mot ngay qua")):
+    elif any(p in norm for p in ("24h", "24 h", "24g", "24 gio", "mot ngay qua")):
         time_scope = "rolling_24h"
     elif any(p in norm for p in ("hom nay", "trong ngay", "sang nay", "chieu nay", "toi nay")):
         time_scope = "today_vn"
@@ -2407,6 +2775,100 @@ def resolve_followup_reference(
             "message": "Dạ Sếp, thao tác trước đó đang ở trạng thái chưa rõ kết quả (`UNKNOWN`). Em cần đối chiếu (reconcile) trạng thái thực tế trước khi thực hiện bước tiếp theo ạ.",
         }
 
+    # -0.5. Detail expansion ("Cho tôi xem chi tiết", "Xem chi tiết", "Mở chi tiết")
+    is_detail_followup = (
+        working_context is not None
+        and not bool(getattr(working_context, "presented_list_superseded", False))
+        and (
+            norm.rstrip(".!? ") in {"chi tiet", "chi tiet hon", "xem chi tiet", "cho toi xem chi tiet", "cho xem chi tiet", "mo chi tiet", "chi tiet don", "xem them chi tiet"}
+            or any(p in norm for p in ("xem chi tiet", "cho toi xem chi tiet", "cho xem chi tiet", "mo chi tiet"))
+        )
+        and "@" not in text
+        and not re.search(r"\b(?:sshreq-|sreq-|req-|inc-|job-|pid\s*\d+)\b", norm)
+    )
+    if is_detail_followup:
+        vis = _visible_presented_items(working_context)
+        focused = getattr(working_context, "focused_entity", None)
+        if isinstance(focused, dict) and focused.get("entity_id"):
+            f_kind = str(focused.get("kind") or "MEMBER").upper()
+            f_id = str(focused.get("entity_id"))
+            return {
+                "status": "RESOLVED",
+                "resolution_type": "DETAIL_FOCUS_REF",
+                "kind": f_kind,
+                "target_id": f_id,
+                "actor_or_member": focused.get("actor_or_member") or (f_id if f_kind == "MEMBER" else None),
+                "host_id": focused.get("host_id"),
+                "pid": focused.get("pid"),
+                "item": dict(focused),
+            }
+        if len(vis) == 1:
+            it = vis[0]
+            return {
+                "status": "RESOLVED",
+                "resolution_type": "DETAIL_SINGULAR_REF",
+                "kind": str(getattr(it, "entity_type", "")),
+                "target_id": str(getattr(it, "entity_id", "")),
+                "actor_or_member": getattr(it, "actor_or_member", None),
+                "host_id": getattr(it, "host_id", None),
+                "pid": getattr(it, "pid", None),
+                "item": _item_to_dict(it),
+            }
+        last_dom = str(getattr(working_context, "last_query_domain", "") or "")
+        if last_dom == "ssh_requests":
+            ssh_vis = [it for it in vis if str(getattr(it, "entity_type", "")).upper() == "SSH_REQUEST"]
+            hidden_ssh = [
+                it for it in (getattr(working_context, "hidden_presented_items", None) or [])
+                if str(getattr(it, "entity_type", "")).upper() == "SSH_REQUEST"
+            ]
+            req_refs = [str(r) for r in ((getattr(working_context, "canonical_entity_refs", {}) or {}).get("requests") or []) if r]
+            if len(ssh_vis) == 1:
+                it = ssh_vis[0]
+                return {
+                    "status": "RESOLVED",
+                    "resolution_type": "DETAIL_SINGULAR_REF",
+                    "kind": "SSH_REQUEST",
+                    "target_id": str(getattr(it, "entity_id", "")),
+                    "actor_or_member": getattr(it, "actor_or_member", None),
+                    "item": _item_to_dict(it),
+                }
+            if len(hidden_ssh) == 1:
+                it = hidden_ssh[0]
+                return {
+                    "status": "RESOLVED",
+                    "resolution_type": "DETAIL_SINGULAR_REF",
+                    "kind": "SSH_REQUEST",
+                    "target_id": str(getattr(it, "entity_id", "")),
+                    "actor_or_member": getattr(it, "actor_or_member", None),
+                    "item": _item_to_dict(it),
+                }
+            if len(req_refs) == 1:
+                return {
+                    "status": "RESOLVED",
+                    "resolution_type": "DETAIL_SINGULAR_REF",
+                    "kind": "SSH_REQUEST",
+                    "target_id": req_refs[0],
+                }
+            if len(ssh_vis) > 1:
+                d_items = [_item_to_dict(it) for it in ssh_vis]
+                return {
+                    "status": "RESOLVED",
+                    "resolution_type": "GROUP",
+                    "kind": "SSH_REQUEST",
+                    "target_id": str(getattr(ssh_vis[0], "entity_id", "")),
+                    "target_ids": [str(getattr(it, "entity_id", "")) for it in ssh_vis],
+                    "group_targets": d_items,
+                    "item": d_items[0],
+                }
+            if len(req_refs) > 1:
+                return {
+                    "status": "RESOLVED",
+                    "resolution_type": "GROUP",
+                    "kind": "SSH_REQUEST",
+                    "target_id": req_refs[0],
+                    "target_ids": req_refs,
+                }
+
     # 0. Plural / group references ("hai bạn này", "2 đơn vừa xem", "cả hai")
     is_group_ref = any(
         p in norm
@@ -2431,6 +2893,20 @@ def resolve_followup_reference(
             "2 don vua roi",
             "hai don vua noi",
             "2 don vua noi",
+            "hai tien trinh nay",
+            "2 tien trinh nay",
+            "hai tien trinh do",
+            "2 tien trinh do",
+            "hai tien trinh vua xem",
+            "2 tien trinh vua xem",
+            "hai tien trinh vua roi",
+            "2 tien trinh vua roi",
+            "hai tien trinh vua liet ke",
+            "2 tien trinh vua liet ke",
+            "ca hai tien trinh",
+            "ca 2 tien trinh",
+            "hai process nay",
+            "2 process nay",
             "hai cai do",
             "2 cai do",
             "ca hai",
@@ -2469,12 +2945,20 @@ def resolve_followup_reference(
                 "reason": "PRESENTED_LIST_UNDELIVERED",
                 "message": "Dạ tin nhắn danh sách trước đó chưa được gửi hoàn tất tới Sếp; Sếp vui lòng nêu rõ tên hoặc mã đối tượng cần thao tác giúp em ạ.",
             }
+        wants_proc_pair = any(k in norm for k in ("tien trinh", "process", "pid"))
+        proc_cands = [
+            it for it in vis
+            if str(getattr(it, "entity_type", "")).upper() in {"GPU_PROCESS", "PROCESS"}
+        ]
         ssh_cands = [
             it for it in vis
             if str(getattr(it, "entity_type", "")).upper() == "SSH_REQUEST" or bool(getattr(it, "actor_or_member", None))
         ]
         wants_people_or_req = any(k in norm for k in ("ban", "don", "ssh", "gpu", "cap ", "duyet", "ca hai", "ca 2"))
-        chosen = ssh_cands if (wants_people_or_req and len(ssh_cands) == 2) else (vis if len(vis) == 2 else [])
+        if wants_proc_pair:
+            chosen = proc_cands if len(proc_cands) == 2 else []
+        else:
+            chosen = ssh_cands if (wants_people_or_req and len(ssh_cands) == 2) else (vis if len(vis) == 2 else [])
         if len(chosen) == 2:
             d_items = [_item_to_dict(it) for it in chosen]
             return {
@@ -2496,14 +2980,109 @@ def resolve_followup_reference(
             + (f" trong số: {'; '.join(cand_labels)}. Sếp nêu rõ tên giúp em ạ." if cand_labels else ". Sếp nêu rõ giúp em ạ."),
         }
 
-    # 0b. Singular applicant/request pronoun references ("bạn này", "người này", "đơn này", ...)
+    # 0a. Singular process demonstrative reference ("tiến trình này", "process này", "tiến trình vừa xem")
     if (
         not is_group_ref
         and working_context is not None
-        and any(p in norm for p in ("ban nay", "ban ay", "nguoi nay", "nguoi do", "don nay", "don vua xem", "don vua roi", "ho so nay"))
+        and any(p in norm for p in ("tien trinh nay", "tien trinh do", "tien trinh vua xem", "tien trinh vua roi", "process nay", "process do"))
+    ):
+        vis = _visible_presented_items(working_context)
+        proc_vis = [it for it in vis if str(getattr(it, "entity_type", "")).upper() in {"GPU_PROCESS", "PROCESS"}]
+        focused = getattr(working_context, "focused_entity", None)
+        if isinstance(focused, dict) and focused.get("entity_id") and str(focused.get("kind") or "").upper() in {"GPU_PROCESS", "PROCESS"}:
+            return {
+                "status": "RESOLVED",
+                "resolution_type": "FOCUSED_ENTITY_REF",
+                "kind": str(focused.get("kind") or "GPU_PROCESS").upper(),
+                "target_id": str(focused["entity_id"]),
+                "actor_or_member": focused.get("actor_or_member"),
+                "host_id": focused.get("host_id"),
+                "pid": focused.get("pid"),
+                "item": dict(focused),
+            }
+        if len(proc_vis) == 1:
+            p0 = proc_vis[0]
+            return {
+                "status": "RESOLVED",
+                "resolution_type": "SINGULAR_REF",
+                "kind": str(getattr(p0, "entity_type", "GPU_PROCESS")).upper(),
+                "target_id": str(getattr(p0, "entity_id", "")),
+                "actor_or_member": getattr(p0, "actor_or_member", None),
+                "host_id": getattr(p0, "host_id", None),
+                "pid": getattr(p0, "pid", None),
+                "item": _item_to_dict(p0),
+            }
+        if len(proc_vis) > 1:
+            return {
+                "status": "CLARIFY",
+                "reason": "AMBIGUOUS_MULTIPLE_PROCESSES",
+                "kind": "GPU_PROCESS",
+                "candidates": [str(getattr(it, "entity_id", "")) for it in proc_vis],
+                "message": "Dạ danh sách vừa rồi có nhiều tiến trình. Sếp muốn chọn tiến trình thứ mấy hoặc PID nào ạ?",
+            }
+
+    # 0b. Singular applicant/member/request pronoun references ("bạn này", "bạn đó", "người đó", "đơn này", ...)
+    if (
+        not is_group_ref
+        and working_context is not None
+        and any(
+            p in norm
+            for p in (
+                "ban nay",
+                "ban ay",
+                "ban do",
+                "nguoi nay",
+                "nguoi ay",
+                "nguoi do",
+                "nguoi dung dau",
+                "ban dung dau",
+                "don nay",
+                "don vua xem",
+                "don vua roi",
+                "ho so nay",
+            )
+        )
     ):
         vis = _visible_presented_items(working_context)
         ssh_vis = [it for it in vis if str(getattr(it, "entity_type", "")).upper() == "SSH_REQUEST"]
+        focused = getattr(working_context, "focused_entity", None)
+        is_req_only = any(p in norm for p in ("don nay", "don vua xem", "don vua roi", "ho so nay"))
+        if is_req_only and len(ssh_vis) == 1:
+            return {
+                "status": "RESOLVED",
+                "resolution_type": "SINGULAR_REF",
+                "kind": "SSH_REQUEST",
+                "target_id": str(getattr(ssh_vis[0], "entity_id", "")),
+                "actor_or_member": getattr(ssh_vis[0], "actor_or_member", None),
+                "host_id": getattr(ssh_vis[0], "host_id", None),
+                "item": _item_to_dict(ssh_vis[0]),
+            }
+        if isinstance(focused, dict) and focused.get("entity_id") and not (
+            is_req_only and str(focused.get("kind") or "").upper() != "SSH_REQUEST"
+        ):
+            f_kind = str(focused.get("kind") or "MEMBER").upper()
+            f_id = str(focused.get("entity_id"))
+            return {
+                "status": "RESOLVED",
+                "resolution_type": "FOCUSED_ENTITY_REF",
+                "kind": f_kind,
+                "target_id": f_id,
+                "actor_or_member": focused.get("actor_or_member") or (f_id if f_kind == "MEMBER" else None),
+                "host_id": focused.get("host_id"),
+                "item": dict(focused),
+            }
+        if any(p in norm for p in ("nguoi dung dau", "ban dung dau")) and vis:
+            top_it = vis[0]
+            return {
+                "status": "RESOLVED",
+                "resolution_type": "TOP_RANK_REF",
+                "ordinal": 1,
+                "kind": str(getattr(top_it, "entity_type", "MEMBER")),
+                "target_id": str(getattr(top_it, "entity_id", "")),
+                "actor_or_member": getattr(top_it, "actor_or_member", None),
+                "host_id": getattr(top_it, "host_id", None),
+                "item": _item_to_dict(top_it),
+            }
         if len(ssh_vis) == 1:
             return {
                 "status": "RESOLVED",
@@ -2514,14 +3093,36 @@ def resolve_followup_reference(
                 "host_id": getattr(ssh_vis[0], "host_id", None),
                 "item": _item_to_dict(ssh_vis[0]),
             }
+        member_vis = [it for it in vis if str(getattr(it, "entity_type", "")).upper() == "MEMBER"]
         members_ref = list((getattr(working_context, "canonical_entity_refs", {}) or {}).get("members") or [])
-        if len(members_ref) == 1:
+        if len(member_vis) == 1:
+            return {
+                "status": "RESOLVED",
+                "resolution_type": "SINGULAR_REF",
+                "kind": "MEMBER",
+                "target_id": str(getattr(member_vis[0], "entity_id", "")),
+                "actor_or_member": str(getattr(member_vis[0], "actor_or_member", None) or getattr(member_vis[0], "entity_id", "")),
+                "item": _item_to_dict(member_vis[0]),
+            }
+        if len(members_ref) == 1 and len(member_vis) == 0:
             return {
                 "status": "RESOLVED",
                 "resolution_type": "SINGULAR_REF",
                 "kind": "MEMBER",
                 "target_id": str(members_ref[0]),
                 "actor_or_member": str(members_ref[0]),
+            }
+        if len(member_vis) > 1 or len(members_ref) > 1:
+            cands = [str(getattr(it, "entity_id", "")) for it in member_vis] or [str(m) for m in members_ref]
+            return {
+                "status": "CLARIFY",
+                "reason": "AMBIGUOUS_MULTIPLE_MEMBERS",
+                "kind": "MEMBER",
+                "candidates": cands,
+                "message": (
+                    f"Dạ danh sách vừa rồi có {len(cands)} thành viên ({', '.join(cands[:5])}). "
+                    "Sếp muốn hỏi cụ thể ai hoặc mục thứ mấy ạ?"
+                ),
             }
 
     # 1. Ordinal resolution against persisted WorkingContext.last_presented_items (actual displayed order)
@@ -2541,15 +3142,48 @@ def resolve_followup_reference(
                     "reason": "NO_PRESENTED_LIST",
                     "message": "Dạ Sếp, hiện em chưa có danh sách đã liệt kê nào trong ngữ cảnh gần đây để đối chiếu số thứ tự. Sếp nêu rõ mã hoặc tên đối tượng giúp em ạ.",
                 }
-            pos = (len(presented) - 1) if ord_idx == -1 else ord_idx
-            if pos < 0 or pos >= len(presented):
+            wanted_types: Optional[set[str]] = None
+            wanted_label = "mục"
+            if any(k in norm for k in ("tien trinh", "process")):
+                wanted_types = {"GPU_PROCESS", "PROCESS"}
+                wanted_label = "tiến trình"
+            elif any(k in norm for k in ("don ", "don thu", "don dau", "don cuoi", "ho so", "ssh")):
+                wanted_types = {"SSH_REQUEST"}
+                wanted_label = "đơn SSH"
+            elif "su co" in norm:
+                wanted_types = {"INCIDENT"}
+                wanted_label = "sự cố"
+            elif any(k in norm for k in ("ban ", "ban thu", "ban dau", "ban cuoi", "nguoi ", "thanh vien")):
+                wanted_types = {"MEMBER", "SSH_REQUEST"}
+                wanted_label = "thành viên"
+            elif "job" in norm:
+                wanted_types = {"JOB", "GPU_PROCESS"}
+                wanted_label = "job"
+
+            scoped_presented = (
+                [it for it in presented if str(getattr(it, "entity_type", "")).upper() in wanted_types]
+                if wanted_types is not None
+                else presented
+            )
+            if wanted_types is not None and not scoped_presented:
+                return {
+                    "status": "CLARIFY",
+                    "reason": "ORDINAL_TYPE_MISMATCH",
+                    "candidates": [getattr(it, "entity_id", "") for it in presented],
+                    "message": (
+                        f"Dạ danh sách vừa hiển thị chưa có {wanted_label} cụ thể theo số thứ tự để chọn đúng mục. "
+                        "Sếp nêu rõ tên/mã hoặc cho em liệt kê lại danh sách đó giúp em ạ."
+                    ),
+                }
+            pos = (len(scoped_presented) - 1) if ord_idx == -1 else ord_idx
+            if pos < 0 or pos >= len(scoped_presented):
                 return {
                     "status": "CLARIFY",
                     "reason": "ORDINAL_OUT_OF_RANGE",
-                    "candidates": [getattr(it, "entity_id", "") for it in presented],
-                    "message": f"Dạ Sếp, danh sách gần nhất chỉ có {len(presented)} mục ạ. Sếp chọn giúp em từ mục 1 đến {len(presented)} ạ.",
+                    "candidates": [getattr(it, "entity_id", "") for it in scoped_presented],
+                    "message": f"Dạ Sếp, danh sách {wanted_label} gần nhất chỉ có {len(scoped_presented)} mục ạ. Sếp chọn giúp em từ mục 1 đến {len(scoped_presented)} ạ.",
                 }
-            target_item = presented[pos]
+            target_item = scoped_presented[pos]
             if (
                 (not bool(getattr(target_item, "verified_delivered", True)))
                 or str(getattr(target_item, "presentation_status", "") or "").upper() == "DELIVERY_FAILED"
@@ -2708,14 +3342,19 @@ def resolve_followup_reference(
                 }
         return {"status": "CLARIFY", "reason": "NO_PREVIOUS_WORK", "message": "Em chưa lưu danh sách việc lúc nãy; Sếp nêu rõ tên hoặc nội dung giúp em ạ."}
 
-    # 4. Singular demonstrative / pronoun resolution ("bạn ấy", "đơn đó", "sự cố đó", "tiến trình đó", "job đó")
+    # 4. Singular demonstrative / pronoun fallback ("sự cố đó", "job đó", or when working_context is absent)
     pronoun_groups = [
-        (("ban ay", "nguoi do", "thanh vien do", "ban do"), "MEMBER", "members", "thành viên"),
-        (("don do", "don vua xem", "yeu cau do", "phieu do"), "SSH_REQUEST", "requests", "đơn/yêu cầu"),
         (("su co do", "canh bao do", "incident do"), "INCIDENT", "incidents", "sự cố"),
-        (("tien trinh do", "process do"), "GPU_PROCESS", "processes", "tiến trình"),
         (("job do", "tac vu do"), "JOB", "jobs", "job"),
+        (("yeu cau do", "phieu do"), "SSH_REQUEST", "requests", "đơn/yêu cầu"),
+        (("tai khoan do", "user do"), "MEMBER", "members", "thành viên"),
     ]
+    if working_context is None:
+        pronoun_groups.extend([
+            (("ban ay", "nguoi do", "thanh vien do", "ban do"), "MEMBER", "members", "thành viên"),
+            (("don do", "don vua xem"), "SSH_REQUEST", "requests", "đơn/yêu cầu"),
+            (("tien trinh do", "process do"), "GPU_PROCESS", "processes", "tiến trình"),
+        ])
     for triggers, ent_kind, bucket_key, label_vi in pronoun_groups:
         if any(p in norm for p in triggers):
             cands: List[str] = []
@@ -2731,11 +3370,7 @@ def resolve_followup_reference(
                         cands.append(r)
                 if not cands:
                     for it in _visible_presented_items(working_context):
-                        if ent_kind == "MEMBER" and getattr(it, "actor_or_member", None):
-                            v = str(it.actor_or_member)
-                            if v not in cands:
-                                cands.append(v)
-                        elif str(getattr(it, "entity_type", "")).upper() == ent_kind and getattr(it, "entity_id", None):
+                        if str(getattr(it, "entity_type", "")).upper() == ent_kind and getattr(it, "entity_id", None):
                             v = str(it.entity_id)
                             if v not in cands:
                                 cands.append(v)
@@ -2753,19 +3388,5 @@ def resolve_followup_reference(
                 "kind": ent_kind,
                 "message": f"Dạ Sếp, em chưa thấy {label_vi} cụ thể nào được nhắc gần đây để đối chiếu ạ. Sếp nêu rõ mã hoặc tên giúp em nhé.",
             }
-
-    if any(p in norm for p in ("tai khoan do", "user do", "ban do", "nguoi do")):
-        prev_users = list(dict.fromkeys(str(e.get("id")) for e in recent_entities if e.get("kind") == "MEMBER"))
-        if len(prev_users) == 1:
-            return {"status": "RESOLVED", "kind": "MEMBER", "target_id": prev_users[0]}
-        return {
-            "status": "CLARIFY",
-            "candidates": prev_users,
-            "message": (
-                f"Dạ Sếp đang nhắc tới tài khoản nào trong số `{', '.join(prev_users)}` ạ?"
-                if prev_users
-                else "Dạ Sếp vui lòng nêu rõ `@username` tài khoản giúp em nhé ạ."
-            ),
-        }
 
     return {"status": "NONE"}

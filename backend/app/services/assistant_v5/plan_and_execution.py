@@ -36,6 +36,7 @@ from app.services.assistant_v4.admin_action_catalog import (
     dispatch_confirmed_action,
     evaluate_dynamic_risk,
     find_matching_members,
+    format_action_validation_error,
     get_action_spec,
     inspect_target_preview,
     redact_sensitive_payload,
@@ -95,6 +96,9 @@ def _default_postcondition_ids(op: str) -> List[str]:
         "update_storage_quota": ["member_quota_matches_proposed"],
         "approve_ssh_request": ["ssh_request_status_approved"],
         "reject_ssh_request": ["ssh_request_status_rejected"],
+        "request_info_ssh_request": ["ssh_request_status_need_info"],
+        "stop_process": ["process_terminated_verified"],
+        "kill_process": ["process_terminated_verified"],
         "rotate_ssh_key": ["ssh_key_fingerprint_rotated"],
         "revoke_ssh_access": ["ssh_access_revoked"],
         "ack_incident": ["incident_status_acknowledged"],
@@ -154,7 +158,7 @@ def _is_protected_job(op: str, target_id: str, params: Dict[str, Any], service_c
         return False
     ctx = dict(service_context or {})
     protected_ids = {str(x) for x in (ctx.get("protected_job_ids") or [])}
-    if target_id in protected_ids or bool(params.get("protected")):
+    if target_id in protected_ids or bool(params.get("protected") or params.get("is_protected") or params.get("production_training")):
         return True
     tc = ctx.get("telemetry_collector")
     if tc is not None:
@@ -202,7 +206,7 @@ def _collect_dynamic_risk_snapshot(
             if k in live_obj and k not in snap:
                 snap[k] = live_obj[k]
     tsvc = ctx.get("telemetry_collector")
-    if op in {"stop_job", "stop_process", "release_gpu_reservation", "allocate_gpu"} and tsvc is not None:
+    if op in {"stop_job", "stop_process", "kill_process", "release_gpu_reservation", "allocate_gpu"} and tsvc is not None:
         try:
             tel = tsvc.collect_snapshot() or {}
             if op == "stop_job":
@@ -210,7 +214,7 @@ def _collect_dynamic_risk_snapshot(
                     if str(jb.get("job_id") or jb.get("id") or "") == str(target_id):
                         snap.update({k: v for k, v in jb.items() if k not in snap})
                         break
-            elif op == "stop_process":
+            elif op in {"stop_process", "kill_process"}:
                 for gp in tel.get("gpu_processes") or []:
                     if str(gp.get("pid") or "") == str(params.get("pid") or target_id):
                         snap.update({k: v for k, v in gp.items() if k not in snap})
@@ -281,6 +285,26 @@ class PlanValidatorV51:
             step_id = str(rs.get("step_id") or f"step-{idx + 1}")
             deps = [str(d) for d in (rs.get("depends_on") or [])]
 
+            if op in {"stop_process", "kill_process"}:
+                if params.get("terminate_tree") or params.get("kill_tree"):
+                    return {"status": "BLOCKED", "error_code": "PROCESS_TREE_DENIED", "message": "Chỉ được dừng đúng một PID đã xác nhận."}
+                if op == "kill_process" and not params.get("force_confirmed"):
+                    return {"status": "BLOCKED", "error_code": "FORCE_CONFIRMATION_REQUIRED", "message": "SIGKILL cần chỉ định cưỡng bức riêng; mặc định dùng SIGTERM."}
+                lsvc = self.service_context.get("labops_service")
+                if lsvc is None or not hasattr(lsvc, "resolve_process_action_identity"):
+                    return {"status": "BLOCKED", "error_code": "PROCESS_AGENT_UNAVAILABLE", "message": "Không thể xác minh tiến trình thực tế."}
+                try:
+                    identity = lsvc.resolve_process_action_identity(
+                        ref=target_id if len(str(target_id).split(":")) == 4 else "",
+                        host_id=params.get("host_id"), pid=params.get("pid") or (int(target_id) if target_id.isdigit() else None))
+                    for key, value in identity.items():
+                        if key in params and params[key] is not None and params[key] != value:
+                            raise ValueError("IDENTITY_CHANGED: process snapshot differs from requested identity")
+                    params.update(identity)
+                    target_id = identity["target_id"]
+                except Exception as exc:
+                    return {"status": "BLOCKED", "error_code": "PROCESS_IDENTITY_UNVERIFIED", "message": str(exc)}
+
             if op in V51_PROHIBITED_OPERATIONS:
                 return {
                     "status": "BLOCKED",
@@ -326,13 +350,30 @@ class PlanValidatorV51:
                     return {"status": "ERROR", "error_code": "UNKNOWN_OPERATION", "message": f"Thao tác `{op}` không tồn tại trong danh mục được cấp phép."}
                 if op == "delete_member_permanent" and not str(params.get("confirm_username") or "").strip():
                     params["confirm_username"] = target_id.lstrip("@")
+                if op in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"}:
+                    from app.services.mram_service import normalize_ssh_reason_payload
+                    dec_map = {
+                        "approve_ssh_request": "APPROVED",
+                        "reject_ssh_request": "REJECTED",
+                        "request_info_ssh_request": "NEED_INFO",
+                    }
+                    try:
+                        params["reason"] = normalize_ssh_reason_payload(decision=dec_map[op], payload=rs)
+                        for alias in ("note", "parameters", "args"):
+                            params.pop(alias, None)
+                    except Exception as exc:
+                        return {"status": "ERROR", "error_code": "INVALID_PARAMETERS", "message": str(exc)}
                 args_for_val = dict(params)
                 if "target_id" not in args_for_val and target_id:
                     args_for_val["target_id"] = target_id
                 try:
                     clean_params = validate_action_args(op, args_for_val)
                 except Exception as exc:
-                    return {"status": "ERROR", "error_code": "INVALID_PARAMETERS", "message": f"Tham số `{op}` chưa hợp lệ: {exc}"}
+                    return {
+                        "status": "ERROR",
+                        "error_code": "INVALID_PARAMETERS",
+                        "message": f"Tham số `{op}` chưa hợp lệ: {format_action_validation_error(exc)}",
+                    }
                 t_type = spec.target_type
                 ver, live_obj = _resolve_live_target_version(
                     target_id=target_id or "default",
@@ -391,7 +432,7 @@ class PlanValidatorV51:
                     step_id=step_id,
                     operation=op,
                     target_id=target_id or "default",
-                    parameters=scrub_secrets_deep(clean_params),
+                    parameters={**scrub_secrets_deep(clean_params), **({"reason": clean_params["reason"]} if op in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"} else {})},
                     depends_on=deps,
                     precondition_ids=[f"target_version_eq:{target_id or 'default'}"],
                     postcondition_ids=_default_postcondition_ids(op),
@@ -465,7 +506,12 @@ class PlanValidatorV51:
             state=state_val,
             version=1,
             idempotency_key=f"v51:{plan_id}",
-            reason=reason or plan.impact_summary,
+            reason=(
+                ordered_steps[0].parameters.get("reason", "")
+                if ordered_steps
+                and all(s.operation.lower() in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"} for s in ordered_steps)
+                else reason or plan.impact_summary
+            ),
             unit_kind="PLAN_V51",
             confirmation_mode=eff_confirm_mode,
             canonical_digest=plan_sha256,
@@ -474,7 +520,23 @@ class PlanValidatorV51:
             created_at=now,
             updated_at=now,
         )
+        is_stop_process_only = bool(ordered_steps) and all(
+            st.operation.lower() == "stop_process" for st in ordered_steps
+        )
         with self.db.session_scope() as session:
+            if is_stop_process_only and chat_id and not shadow_preview_only:
+                actor_key = principal.username or principal.zalo_user_id
+                session.execute(
+                    update(V4ActionProposalRecord)
+                    .where(
+                        V4ActionProposalRecord.unit_kind == "PLAN_V51",
+                        V4ActionProposalRecord.actor_id == actor_key,
+                        V4ActionProposalRecord.chat_id == chat_id,
+                        V4ActionProposalRecord.state == "PENDING_CONFIRMATION",
+                        V4ActionProposalRecord.action_type == "stop_process",
+                    )
+                    .values(state="CANCELLED", updated_at=now)
+                )
             session.add(rec)
 
         return {
@@ -790,6 +852,12 @@ def approve_and_execute_v51_plan(
                 raise ValueError("PLAN_HASH_REQUIRED: Phê duyệt phương án bảo vệ bắt buộc truyền `expected_plan_sha256`.")
             if not hmac.compare_digest(expected_plan_sha256.strip(), recomputed_sha):
                 raise ValueError("PLAN_HASH_MISMATCH: Hash phương án gửi lên không khớp phiên bản đang chờ duyệt.")
+            if any(
+                st.operation.lower() in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"}
+                and str(rec.reason or "") != str(st.parameters.get("reason") or "")
+                for st in plan.steps
+            ):
+                raise ValueError("REASON_MODIFIED_AFTER_CONFIRMATION: Lý do xét duyệt đã thay đổi sau khi lập phương án; phương án cũ mất hiệu lực.")
 
             # Re-check prohibited policy AND fresh dynamic risk right before execution
             requires_step_up = (
@@ -1684,7 +1752,19 @@ def try_bound_natural_confirmation(
         if _as_utc(target_rec.expires_at) <= now:
             return {"status": "EXPIRED", "error_code": "PLAN_EXPIRED", "message": f"Phương án `{target_rec.action_id}` đã hết hạn, mời Sếp yêu cầu lập lại ạ."}
 
-        if target_rec.risk_tier in {"R3", "R4"} or target_rec.confirmation_mode == "DASHBOARD_STEP_UP":
+        plan_steps = (target_rec.canonical_args_json or {}).get("steps") or []
+        is_stop_process_only = (
+            str(target_rec.action_type or "").lower() == "stop_process"
+            or (bool(plan_steps) and all(str(st.get("operation") or "").lower() == "stop_process" for st in plan_steps))
+        )
+        is_zalo_dm_stop_process = (
+            is_stop_process_only
+            and str(target_rec.risk_tier or "").upper() != "R4"
+            and str(channel or "").lower() == "zalo"
+            and bool(chat_id)
+        )
+
+        if (target_rec.risk_tier in {"R3", "R4"} or target_rec.confirmation_mode == "DASHBOARD_STEP_UP") and not is_zalo_dm_stop_process:
             return {
                 "status": "STEP_UP_REQUIRED",
                 "plan_id": target_rec.action_id,
@@ -1743,11 +1823,22 @@ def try_bound_natural_confirmation(
     eff_ctx = dict(service_context or {})
     if task_service is not None and "task_service" not in eff_ctx:
         eff_ctx["task_service"] = task_service
+    internal_step_up: Optional[str] = None
+    if is_zalo_dm_stop_process:
+        from app.core.security import issue_step_up_token
+
+        internal_step_up = issue_step_up_token(
+            principal.username,
+            "v51_approve_plan",
+            f"{plan_id}:{plan_sha[:16]}:v{unit_ver}",
+            ttl=60,
+        )
     exec_res = approve_and_execute_v51_plan(
         db_manager=db_manager,
         plan_id=plan_id,
         approver_principal=principal,
         expected_plan_sha256=plan_sha,
+        step_up_token=internal_step_up,
         service_context=eff_ctx,
         incident_engine=incident_engine,
         audit_note=f"Bounded natural confirm ({channel}): {quote_text[:120]}",

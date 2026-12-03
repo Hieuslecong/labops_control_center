@@ -192,6 +192,9 @@ func (osProcessBackend) SendSignalVerified(pid int, expectedTicks uint64, expect
 		if live.UID != expectedUID {
 			return fmt.Errorf("PERMISSION_DENIED: UID tiến trình %d thay đổi (%d != %d)", pid, live.UID, expectedUID)
 		}
+		if guardErr := CheckSafeGuard(live.toProcessInfo()); guardErr != nil {
+			return fmt.Errorf("PROTECTED_PROCESS_DENIED: %w", guardErr)
+		}
 		if sigErr := unix.PidfdSendSignal(pidfd, sig, nil, 0); sigErr != nil {
 			return fmt.Errorf("SIGNAL_FAILED: %w", sigErr)
 		}
@@ -319,6 +322,7 @@ func (ctrl *Controller) executeControl(
 	actionName string,
 	waitSeconds int,
 	includeTree bool,
+	approved ...*ApprovedIdentity,
 ) (*ControlResult, error) {
 	parsedRef, err := ParseRef(ref)
 	if err != nil {
@@ -338,6 +342,12 @@ func (ctrl *Controller) executeControl(
 	rootLive, err := ctrl.backend.InspectPID(parsedRef.PID)
 	if err != nil {
 		return nil, fmt.Errorf("PROCESS_NOT_FOUND: Tiến trình PID %d không tồn tại hoặc đã kết thúc (%w)", parsedRef.PID, err)
+	}
+
+	if len(approved) > 0 && approved[0] != nil {
+		if err := approved[0].validate(rootLive, parsedRef); err != nil {
+			return nil, err
+		}
 	}
 
 	// 2. Chống PID reuse bằng StartTimeTicks thực tế
@@ -411,9 +421,32 @@ func (ctrl *Controller) executeControl(
 
 	for i := len(targets) - 1; i >= 0; i-- {
 		t := targets[i]
-		sigErr := ctrl.backend.SendSignalVerified(t.PID, t.Ticks, t.UID, sig)
+		var sigErr error
+		if len(approved) > 0 && approved[0] != nil {
+			if exactBackend, ok := ctrl.backend.(interface {
+				SendApprovedSignal(ApprovedIdentity, *ProcessRefStruct, syscall.Signal) error
+			}); ok {
+				sigErr = exactBackend.SendApprovedSignal(*approved[0], parsedRef, sig)
+			} else {
+				// Injectable test backends implement numeric identity verification without real signals.
+				live, inspectErr := ctrl.backend.InspectPID(t.PID)
+				if inspectErr != nil {
+					sigErr = inspectErr
+				} else {
+					sigErr = approved[0].validate(live, parsedRef)
+				}
+				if sigErr == nil {
+					sigErr = ctrl.backend.SendSignalVerified(t.PID, t.Ticks, t.UID, sig)
+				}
+			}
+		} else {
+			sigErr = ctrl.backend.SendSignalVerified(t.PID, t.Ticks, t.UID, sig)
+		}
 		if sigErr != nil {
 			signalErrors[t.PID] = sigErr.Error()
+			if len(approved) > 0 && approved[0] != nil {
+				return nil, sigErr
+			}
 			if t.PID == rootLive.PID && (errors.Is(sigErr, syscall.EPERM) || strings.Contains(sigErr.Error(), "PERMISSION_DENIED") || strings.Contains(sigErr.Error(), "EPERM") || strings.Contains(sigErr.Error(), "operation not permitted")) {
 				return nil, fmt.Errorf("PERMISSION_DENIED: không có quyền gửi tín hiệu tới PID %d (%v)", rootLive.PID, sigErr)
 			}

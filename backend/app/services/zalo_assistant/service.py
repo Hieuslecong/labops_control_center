@@ -70,6 +70,8 @@ class ZaloAssistantService:
         )
         self.bot_engine.reload_persisted_config(force=True)
         from app.services.assistant_v4.facade import AssistantV4Facade
+        from app.services.labops_service import service as core_labops_service
+        from app.services.mram_service import mram_service
 
         self.v4 = AssistantV4Facade(
             data_dir=self.data_dir,
@@ -82,6 +84,8 @@ class ZaloAssistantService:
             service_context={
                 "report_generator": self.report_generator,
                 "repo_alert_monitor": self.repo_alert_monitor,
+                "labops_service": core_labops_service,
+                "mram_service": mram_service,
             },
         )
         self.bot_engine.v4_facade = self.v4

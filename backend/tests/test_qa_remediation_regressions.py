@@ -213,7 +213,7 @@ def test_p1_2_gpu_allocations_scoped_for_non_admin_and_p1_3_uuid_dedup(
     monkeypatch.setenv("LABOPS_DATA_DIR", str(tmp_path))
 
     iso = LabOpsDataService(demo_mode=False, data_dir=str(tmp_path))
-    iso.gpus = [
+    gpu_snapshot = [
         {
             "id": "workstation-gpu-01",
             "server_id": "workstation",
@@ -227,6 +227,9 @@ def test_p1_2_gpu_allocations_scoped_for_non_admin_and_p1_3_uuid_dedup(
             "active_processes": [],
         }
     ]
+    # Production-mode `gpus` reads the telemetry adapter; its setter only sets
+    # demo data. Supply the fake observation at the actual adapter boundary.
+    monkeypatch.setattr(iso.nvml_adapter, "get_live_gpu_telemetry_sync", lambda: gpu_snapshot)
     iso.members = [
         {
             "id": "mem-1",

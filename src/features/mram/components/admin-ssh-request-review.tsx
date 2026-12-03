@@ -11,6 +11,11 @@ import { Textarea } from '@/components/ui/textarea';
 import { labopsCall } from '@/features/labops/api';
 import { formatRemainingSla, ServerAccessRequestItem } from '../types';
 import { toast } from 'sonner';
+import {
+  SSH_DECISION_REASON_MAX_LENGTH,
+  validateSshDecisionReason,
+  type SshDecisionAction
+} from '../decision-reason';
 
 interface AdminSshRequestReviewProps {
   requestId: string;
@@ -73,9 +78,12 @@ export function AdminSshRequestReview({
   const [gpuUuid, setGpuUuid] = useState('');
   const [gpuVramGb, setGpuVramGb] = useState(12);
   const [durationDays, setDurationDays] = useState<string>('30');
-  const [decisionReason, setDecisionReason] = useState(
-    'Đã kiểm tra hồ sơ, GVHD và tài nguyên hợp lệ.'
-  );
+  const [selectedDecision, setSelectedDecision] = useState<SshDecisionAction>('approve');
+  const [reasonsByDecision, setReasonsByDecision] = useState<Record<SshDecisionAction, string>>({
+    approve: '',
+    reject: '',
+    'request-info': ''
+  });
   const [adminPassword, setAdminPassword] = useState('');
   const [validationResult, setValidationResult] = useState<{
     valid: boolean;
@@ -201,7 +209,20 @@ export function AdminSshRequestReview({
 
   const hasValidInvite = Boolean(hasInviteAuth && inviteStatus?.valid);
 
-  const handleDecision = async (action: 'approve' | 'reject' | 'request-info') => {
+  const currentDecisionReason = reasonsByDecision[selectedDecision] ?? '';
+
+  const handleDecision = async (action: SshDecisionAction) => {
+    if (action !== selectedDecision) {
+      setSelectedDecision(action);
+    }
+    const rawReason = reasonsByDecision[action] ?? '';
+    const reasonError = validateSshDecisionReason(action, rawReason);
+    if (reasonError) {
+      toast.error(reasonError);
+      return;
+    }
+    const effectiveReason = rawReason;
+
     const extraHeaders: Record<string, string> = {};
     if (!hasValidInvite) {
       if (!adminPassword.trim()) {
@@ -246,7 +267,7 @@ export function AdminSshRequestReview({
       method: 'POST',
       headers: extraHeaders,
       body: {
-        reason: decisionReason,
+        reason: effectiveReason,
         expected_version: reqItem?.version,
         invitation_token: inviteToken || undefined,
         config: buildConfigPayload()
@@ -772,14 +793,76 @@ export function AdminSshRequestReview({
 
             {!isFinal && (
               <form onSubmit={(e) => e.preventDefault()} className='space-y-3 border-t pt-3'>
+                <div className='space-y-1.5'>
+                  <Label>Loại quyết định xét duyệt</Label>
+                  <div className='flex flex-wrap gap-2'>
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant={selectedDecision === 'approve' ? 'default' : 'outline'}
+                      onClick={() => setSelectedDecision('approve')}
+                    >
+                      Phê duyệt &amp; Cấp phát
+                    </Button>
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant={selectedDecision === 'request-info' ? 'secondary' : 'outline'}
+                      onClick={() => setSelectedDecision('request-info')}
+                    >
+                      Yêu cầu Bổ sung
+                    </Button>
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant={selectedDecision === 'reject' ? 'destructive' : 'outline'}
+                      onClick={() => setSelectedDecision('reject')}
+                    >
+                      Từ chối
+                    </Button>
+                  </div>
+                </div>
                 <div className='space-y-1'>
-                  <Label htmlFor='ssh-decision-reason'>Lý do quyết định / Ghi chú</Label>
+                  <div className='flex items-center justify-between gap-2'>
+                    <Label htmlFor='ssh-decision-reason'>
+                      {selectedDecision === 'reject'
+                        ? 'Lý do từ chối (bắt buộc) *'
+                        : selectedDecision === 'request-info'
+                          ? 'Nội dung yêu cầu bổ sung (bắt buộc) *'
+                          : 'Ghi chú phê duyệt (tùy chọn)'}
+                    </Label>
+                    <span
+                      className={`text-xs font-mono ${
+                        Array.from(currentDecisionReason).length > SSH_DECISION_REASON_MAX_LENGTH
+                          ? 'text-rose-600 font-semibold'
+                          : 'text-muted-foreground'
+                      }`}
+                    >
+                      {Array.from(currentDecisionReason).length}/{SSH_DECISION_REASON_MAX_LENGTH}
+                    </span>
+                  </div>
                   <Textarea
                     id='ssh-decision-reason'
-                    value={decisionReason}
-                    onChange={(e) => setDecisionReason(e.target.value)}
-                    rows={2}
+                    value={currentDecisionReason}
+                    onChange={(e) =>
+                      setReasonsByDecision((prev) => ({
+                        ...prev,
+                        [selectedDecision]: e.target.value
+                      }))
+                    }
+                    placeholder={
+                      selectedDecision === 'reject'
+                        ? 'Nhập lý do từ chối cụ thể gửi nguyên văn cho sinh viên (tối thiểu 5 ký tự, tối đa 1000 ký tự)'
+                        : selectedDecision === 'request-info'
+                          ? 'Nhập nội dung sinh viên cần bổ sung (tối thiểu 5 ký tự, tối đa 1000 ký tự)'
+                          : 'Nhập ghi chú của Admin gửi sinh viên nếu có (để trống nếu không cần ghi chú thêm)'
+                    }
+                    rows={3}
                   />
+                  <p className='text-xs text-muted-foreground'>
+                    Mỗi loại quyết định có ô lý do riêng (không dùng lại ghi chú của quyết định
+                    khác). Nội dung này được lưu và gửi nguyên văn tới sinh viên.
+                  </p>
                 </div>
                 {!hasValidInvite && (
                   <div className='space-y-1'>
@@ -802,26 +885,23 @@ export function AdminSshRequestReview({
                   </Button>
                   <Button
                     type='button'
+                    variant={
+                      selectedDecision === 'reject'
+                        ? 'destructive'
+                        : selectedDecision === 'request-info'
+                          ? 'secondary'
+                          : 'default'
+                    }
                     disabled={submitting}
-                    onClick={() => void handleDecision('approve')}
+                    onClick={() => void handleDecision(selectedDecision)}
                   >
-                    {submitting ? 'Đang xử lý...' : 'Phê duyệt & Cấp phát'}
-                  </Button>
-                  <Button
-                    type='button'
-                    variant='secondary'
-                    disabled={submitting}
-                    onClick={() => void handleDecision('request-info')}
-                  >
-                    Yêu cầu Bổ sung
-                  </Button>
-                  <Button
-                    type='button'
-                    variant='destructive'
-                    disabled={submitting}
-                    onClick={() => void handleDecision('reject')}
-                  >
-                    Từ chối
+                    {submitting
+                      ? 'Đang xử lý...'
+                      : selectedDecision === 'reject'
+                        ? 'Xác nhận Từ chối'
+                        : selectedDecision === 'request-info'
+                          ? 'Gửi Yêu cầu Bổ sung'
+                          : 'Xác nhận Phê duyệt & Cấp phát'}
                   </Button>
                 </div>
               </form>
@@ -852,7 +932,8 @@ export function AdminSshRequestReview({
                 </div>
                 {reqItem.decision_reason && (
                   <div>
-                    <strong>Ghi chú quyết định:</strong> {reqItem.decision_reason}
+                    <strong>Ghi chú quyết định:</strong>{' '}
+                    <span className='whitespace-pre-wrap'>{reqItem.decision_reason}</span>
                   </div>
                 )}
               </div>

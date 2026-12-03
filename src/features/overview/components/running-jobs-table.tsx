@@ -9,6 +9,8 @@ import { Icons } from '@/components/icons';
 import { useLabOpsStore } from '@/features/labops/store';
 import { useLabOpsTelemetrySyncQuery } from '@/features/labops/queries';
 import { ProcessDetailSheet } from './process-detail-sheet';
+import { StopProcessDialog } from '@/features/jobs/components/stop-process-dialog';
+import { ForceKillDialog } from '@/features/jobs/components/force-kill-dialog';
 import { formatWorkloadMemberLabel } from '@/features/jobs/api/service';
 import { ComputeJob } from '@/types/labops';
 import Link from 'next/link';
@@ -59,9 +61,11 @@ export function RunningJobsTable() {
   const lastSyncTime = useLabOpsStore((state) => state.lastSyncTime);
   const syncError = useLabOpsStore((state) => state.syncError);
 
-  // Detail Sheet state
+  // Detail Sheet & control dialogs state
   const [selectedJob, setSelectedJob] = useState<ComputeJob | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
+  const [stopOpen, setStopOpen] = useState(false);
+  const [killOpen, setKillOpen] = useState(false);
 
   // Auto-refresh state (visibility-aware 10s sync via shared TanStack Query)
   const [isAutoRefresh, setIsAutoRefresh] = useState(true);
@@ -399,12 +403,15 @@ export function RunningJobsTable() {
                     <th className='py-2 px-3'>VRAM</th>
                     <th className='py-2 px-3'>Thời gian chạy</th>
                     <th className='py-2 px-3'>Trạng thái</th>
-                    <th className='py-2 px-3 text-right'>Chi tiết</th>
+                    <th className='py-2 px-3 text-right'>Thao tác</th>
                   </tr>
                 </thead>
                 <tbody className='divide-y divide-border/60'>
                   {filteredJobs.map((job) => {
                     const isGpuJob = job.isGpu || (job.vramUsedMb || 0) > 0;
+                    const isProtected = Boolean(
+                      job.isProtected || job.classification === 'SYSTEM_PROCESS'
+                    );
                     return (
                       <tr
                         key={job.id}
@@ -539,19 +546,61 @@ export function RunningJobsTable() {
                           </div>
                         </td>
 
-                        {/* Nút Xem chi tiết */}
+                        {/* Thao tác quản trị & Xem chi tiết */}
                         <td className='py-2.5 px-3 text-right whitespace-nowrap'>
-                          <Button
-                            size='sm'
-                            variant='ghost'
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleRowClick(job);
-                            }}
-                            className='h-7 text-xs text-primary hover:bg-primary/10'
-                          >
-                            <Icons.view className='size-3.5 mr-1' /> Chi tiết
-                          </Button>
+                          <div className='inline-flex items-center justify-end gap-1.5'>
+                            <Button
+                              type='button'
+                              size='sm'
+                              variant='ghost'
+                              aria-label='Xem chi tiết tiến trình'
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleRowClick(job);
+                              }}
+                              className='h-7 text-xs text-primary hover:bg-primary/10'
+                            >
+                              <Icons.view className='size-3.5 mr-1' /> Chi tiết
+                            </Button>
+                            <Button
+                              type='button'
+                              size='sm'
+                              variant='outline'
+                              disabled={isProtected}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedJob(job);
+                                setStopOpen(true);
+                              }}
+                              title={
+                                isProtected
+                                  ? 'Tiến trình hệ thống được bảo vệ — Không thể dừng'
+                                  : 'Dừng an toàn (SIGTERM)'
+                              }
+                              className='h-7 text-xs px-2 text-amber-600 dark:text-amber-400 border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-40'
+                            >
+                              Dừng
+                            </Button>
+                            <Button
+                              type='button'
+                              size='sm'
+                              variant='outline'
+                              disabled={isProtected}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedJob(job);
+                                setKillOpen(true);
+                              }}
+                              title={
+                                isProtected
+                                  ? 'Tiến trình hệ thống được bảo vệ — Không thể buộc dừng'
+                                  : 'Buộc dừng cưỡng chế (SIGKILL)'
+                              }
+                              className='h-7 text-xs px-2 text-rose-600 dark:text-rose-400 border-rose-300 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40'
+                            >
+                              Kill
+                            </Button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -563,8 +612,27 @@ export function RunningJobsTable() {
         </CardContent>
       </Card>
 
-      {/* Slide-over Sheet for Real Process Details */}
-      <ProcessDetailSheet job={selectedJob} open={detailOpen} onOpenChange={setDetailOpen} />
+      {/* Slide-over Sheet for Real Process Details & Control Modals */}
+      <ProcessDetailSheet
+        job={selectedJob}
+        open={detailOpen}
+        onOpenChange={setDetailOpen}
+        onRefresh={() => void fetchLiveJobs()}
+      />
+
+      <StopProcessDialog
+        job={selectedJob}
+        open={stopOpen}
+        onOpenChange={setStopOpen}
+        onSuccess={() => void fetchLiveJobs()}
+      />
+
+      <ForceKillDialog
+        job={selectedJob}
+        open={killOpen}
+        onOpenChange={setKillOpen}
+        onSuccess={() => void fetchLiveJobs()}
+      />
     </>
   );
 }

@@ -42,9 +42,9 @@ ResponseStyle = Literal[
 
 
 def _normalize_vi(text: str) -> str:
-    raw = unicodedata.normalize("NFKC", str(text or "")).strip()
-    no_acc = "".join(ch for ch in unicodedata.normalize("NFD", raw) if unicodedata.category(ch) != "Mn")
-    return " ".join(no_acc.replace("đ", "d").replace("Đ", "D").lower().split())
+    from app.services.assistant_v5.operations_intel import normalize_vi_text
+
+    return normalize_vi_text(text)
 
 
 def _parse_utc(raw: Any) -> Optional[datetime]:
@@ -1293,6 +1293,14 @@ def _convert_markdown_tables_to_bullets(lines: List[str]) -> List[str]:
     return out
 
 
+_RE_ADMIN_REASON_BLOCK = re.compile(
+    r"(?m)(^[•\-]\s*(?:Lý do\s*/\s*Phản hồi từ Admin|Lý do từ chối từ Admin|Nội dung cần bổ sung|Lý do)\s*:[ \t]*\n?)"
+    r"(.*?)"
+    r"(?=\n(?:•\s*(?:Máy chủ|Tài nguyên|SSH Endpoint|Thời gian|Hiệu lực|Lưu ý|Trên Dashboard|Phạm vi|Hiện tại|Dự kiến|Người|Tài khoản|Thành viên)|🔗\s|⚠️\s|🔐\s|Anh có đồng ý|Sếp có đồng ý)|\Z)",
+    re.DOTALL,
+)
+
+
 def format_zalo_plain_text(
     text: str,
     *,
@@ -1304,12 +1312,28 @@ def format_zalo_plain_text(
     - Converts Markdown tables into clean bullets and headings (`#`/`###`) into UPPERCASE headers.
     - Strips `*`, `**`, `` ` ``, fenced blocks, and decorative `_italic_` markers.
     - Strictly preserves `_`, `-`, `/`, `@`, `.`, `:` inside usernames, repos, paths, and URLs.
+    - Strictly preserves Admin SSH decision reason blocks verbatim (Vietnamese diacritics, punctuation,
+      paragraphs, newlines, and symbols) without rewriting.
     - At L1/L2, localizes leaked enums/timestamps/IDs (`evd-*`, `FRESH`, `IN_USE`, `today_vn`, `PARTIAL/STALE`, ISO UTC)
       and strips trailing capability boilerplate questions without adding any LLM calls.
     """
     cleaned = scrub_secret_text(str(text or "").strip())
     if not cleaned:
         return ""
+
+    # Protect Admin decision reason blocks verbatim before any markdown/enum/whitespace rewriting
+    verbatim_slots: Dict[str, str] = {}
+
+    def _hold_admin_reason(match: re.Match[str]) -> str:
+        header = match.group(1)
+        body = match.group(2)
+        if not body:
+            return match.group(0)
+        token = f"LABOPSVERBATIMREASON{len(verbatim_slots)}END"
+        verbatim_slots[token] = body
+        return f"{header}{token}"
+
+    cleaned = _RE_ADMIN_REASON_BLOCK.sub(_hold_admin_reason, cleaned)
 
     # Strip triple backtick fence lines cleanly while keeping content
     cleaned = re.sub(r"```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
@@ -1396,6 +1420,8 @@ def format_zalo_plain_text(
     cleaned = re.sub(r"\s+([,.;:)])", r"\1", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    for token, verbatim_body in verbatim_slots.items():
+        cleaned = cleaned.replace(token, verbatim_body)
     return cleaned.strip()
 
 
@@ -1420,6 +1446,18 @@ def sanitize_assistant_reply_for_channel(
     if detail_level == "L3_TECHNICAL_AUDIT":
         return cleaned
 
+    verbatim_slots: Dict[str, str] = {}
+
+    def _hold_admin_reason_web(match: re.Match[str]) -> str:
+        header = match.group(1)
+        body = match.group(2)
+        if not body:
+            return match.group(0)
+        token = f"LABOPSVERBATIMREASON{len(verbatim_slots)}END"
+        verbatim_slots[token] = body
+        return f"{header}{token}"
+
+    cleaned = _RE_ADMIN_REASON_BLOCK.sub(_hold_admin_reason_web, cleaned)
     cleaned = _RE_EVIDENCE_PARENS.sub("", cleaned)
     cleaned = _RE_OBSERVED_AT_CLAUSE.sub("", cleaned)
     cleaned = re.sub(r"[`'\"]?(?:evd|evd51)-[a-z0-9]{6,}[`'\"]?", "", cleaned, flags=re.IGNORECASE)
@@ -1441,6 +1479,8 @@ def sanitize_assistant_reply_for_channel(
     cleaned = re.sub(r"\s+([,.;:)])", r"\1", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    for token, verbatim_body in verbatim_slots.items():
+        cleaned = cleaned.replace(token, verbatim_body)
     return cleaned.strip()
 
 

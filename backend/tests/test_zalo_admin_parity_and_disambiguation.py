@@ -314,6 +314,21 @@ class _MockLabOpsService:
     ) -> Dict[str, Any]:
         return self._rec("kill_process", {"ref": ref, "status": "KILLED"})
 
+    def execute_approved_process(
+        self,
+        ref: str,
+        identity: Dict[str, Any],
+        *,
+        actor: str = "admin",
+        is_admin: bool = True,
+        force: bool = False,
+        timeout_seconds: int = 10,
+    ) -> Dict[str, Any]:
+        return self._rec(
+            "execute_approved_process",
+            {"ref": ref, "force": force, "status": "KILLED" if force else "TERMINATED", "verification": "VERIFIED", "identity": dict(identity)},
+        )
+
 
 class _MockMramService:
     def __init__(self, calls: List[tuple[str, Any]]) -> None:
@@ -813,8 +828,8 @@ def test_all_42_action_dispatchers_end_to_end(tmp_path: Path):
         ("allocate_gpu", "workstation-gpu-01", {"target_id": "workstation-gpu-01", "username": "khuongnd", "mode": "FULL_GPU_EXCLUSIVE"}, ""),
         ("release_gpu_reservation", "job-gpu-1", {"target_id": "job-gpu-1"}, ""),
         ("stop_job", "job-1", {"target_id": "job-1"}, ""),
-        ("stop_process", "proc-101", {"target_id": "proc-101", "timeout_seconds": 5}, ""),
-        ("kill_process", "proc-102", {"target_id": "proc-102", "kill_tree": True}, ""),
+        ("stop_process", "workstation:host:101:5001", {"target_id": "workstation:host:101:5001", "host_id": "workstation", "pid": 101, "expected_start_ticks": 5001, "expected_boot_id": "boot-1", "expected_uid": 1001, "expected_container_id": "host", "owner": "khuongnd", "command": "sleep 60", "timeout_seconds": 5, "terminate_tree": False}, ""),
+        ("kill_process", "workstation:host:102:5002", {"target_id": "workstation:host:102:5002", "host_id": "workstation", "pid": 102, "expected_start_ticks": 5002, "expected_boot_id": "boot-1", "expected_uid": 1001, "expected_container_id": "host", "owner": "khuongnd", "command": "sleep 60", "force_confirmed": True, "kill_tree": False}, ""),
         # Group 6 (3)
         ("decide_repository_request", "req-repo-1", {"target_id": "req-repo-1", "decision": "APPROVED", "reason": "Clean repo"}, ""),
         ("rescan_repository_request", "req-repo-1", {"target_id": "req-repo-1"}, ""),
@@ -1030,3 +1045,232 @@ def test_worker_sends_parity_release_announcement_once_to_admins_only(tmp_path: 
     assert forced["sent"] is True
     assert forced["delivered_to"] == ["zalo-adm"]
     assert len(sent_messages) >= 1
+
+
+def test_ssh_request_decision_accepts_note_blocks_extra_and_validates_draft_early(tmp_path: Path):
+    """
+    Ensure `reject_ssh_request` / `request_info_ssh_request` / `approve_ssh_request` accept `note`
+    (up to 1000 chars) as a clean alias for `reason`, still forbid injected extra fields (`extra_forbidden`),
+    forward `note` into `decide_ssh_request`, and fail early at `draft_action_candidate` without Pydantic URL leaks.
+    """
+    from pydantic import ValidationError
+    from app.services.assistant_v4.admin_action_catalog import dispatch_confirmed_action, validate_action_args
+    from app.services.assistant_v5.mcp.auth import RunBinding
+
+    long_vn_note = "Nội dung này chạy mô hình không phù hợp chính sách cấp SSH/GPU trên Lab. " + ("chi tiết bổ sung " * 25)
+    assert len(long_vn_note) > 300
+    cleaned = validate_action_args("reject_ssh_request", {"target_id": "sshreq-1", "note": long_vn_note})
+    assert cleaned["reason"] == long_vn_note
+    assert "note" not in cleaned
+
+    with pytest.raises(ValidationError) as exc_info:
+        validate_action_args("reject_ssh_request", {"target_id": "sshreq-1", "sudo": True})
+    assert "extra_forbidden" in str(exc_info.value)
+
+    seen_decisions: List[Dict[str, Any]] = []
+
+    class _MockMram:
+        def decide_ssh_request(self, **kwargs: Any) -> Dict[str, Any]:
+            seen_decisions.append(kwargs)
+            return {"request_id": kwargs["request_id"], "status": kwargs["decision"], "reason": kwargs["reason"]}
+
+    svc_mock = SimpleNamespace()
+    for op, expected_dec in (("reject_ssh_request", "REJECTED"), ("request_info_ssh_request", "NEED_INFO")):
+        note_txt = f"Từ chối hoặc bổ sung ({op}): chưa rõ GVHD"
+        out = dispatch_confirmed_action(
+            action_type=op,
+            target_id="sshreq-1",
+            args={"target_id": "sshreq-1", "note": note_txt},
+            actor="admin",
+            role="ADMIN",
+            service_context={"labops_service": svc_mock, "mram_service": _MockMram()},
+        )
+        assert out["raw_result"]["reason"] == note_txt
+        assert seen_decisions[-1]["decision"] == expected_dec
+        assert seen_decisions[-1]["reason"] == note_txt
+
+    svc, _, _ = _build_parity_service(tmp_path)
+    adm = ZaloPrincipal("z-adm", "admin", "mem-adm", "ADMIN", "Hiếu Lê", True, True)
+    router = svc.v4.v51_router
+    sess = router.broker.get_or_create_session(principal=adm, channel="zalo", chat_id="zalo-adm", mode="proposal_only")
+    binding = RunBinding(
+        run_id="run-draft-ssh",
+        session_id=sess.session_id,
+        principal=adm,
+        mcp_token="tok-draft",
+        mode="proposal_only",
+        channel="zalo",
+        chat_id="zalo-adm",
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+
+    ok_ev = router.registry.call_tool(
+        "draft_action_candidate",
+        {"operation": "reject_ssh_request", "target_id": "sshreq-1", "parameters": {"note": "Không phù hợp chính sách cấp GPU"}},
+        binding,
+    )
+    assert ok_ev["status"] == "OK"
+
+    bad_ev = router.registry.call_tool(
+        "draft_action_candidate",
+        {"operation": "reject_ssh_request", "target_id": "sshreq-1", "parameters": {"sudo": True, "reason": "Lý do kiểm thử"}},
+        binding,
+    )
+    assert bad_ev["status"] == "ERROR"
+    assert bad_ev["error_code"] == "INVALID_PARAMETERS"
+    assert "errors.pydantic.dev" not in str(bad_ev.get("data", {}).get("message", ""))
+    assert "note" in str(bad_ev.get("data", {}).get("message", ""))
+
+
+def test_ssh_decision_rest_api_note_alias_and_long_event_reason(tmp_path: Path, monkeypatch):
+    """
+    Verify REST endpoints `/admin/ssh-requests/{id}/{approve,reject,request-info}` accept `note`
+    as an alias for `reason`, and MRAM `decide_ssh_request` preserves long (>250 chars) reasons
+    inside V4EventStoreRecord without truncating at 250 characters.
+    """
+    from app.api.v1.endpoints import mram as mram_ep
+    from app.core.security import Principal
+    from app.db.models import V4EventStoreRecord
+    from app.services.mram_service import MramService
+
+    seen_calls: List[Dict[str, Any]] = []
+
+    class _FakeMramEndpointSvc:
+        def decide_ssh_request(self, **kwargs: Any) -> Dict[str, Any]:
+            seen_calls.append(kwargs)
+            return {"request_id": kwargs["request_id"], "decision": kwargs["decision"], "reason": kwargs["reason"]}
+
+    monkeypatch.setattr(mram_ep, "_authorize_admin_decision", lambda *a, **kw: None)
+    monkeypatch.setattr(mram_ep, "mram_service", _FakeMramEndpointSvc())
+    admin_p = Principal(username="admin", member_id="mem-adm", role="ADMIN")
+
+    asyncio.run(mram_ep.admin_approve_ssh_request("req-1", {"note": "Ghi chú phê duyệt qua note"}, p=admin_p, step_up_token="tok"))
+    asyncio.run(mram_ep.admin_reject_ssh_request("req-2", {"note": "Từ chối vì thiếu chữ ký GVHD"}, p=admin_p, step_up_token="tok"))
+    asyncio.run(mram_ep.admin_request_more_info("req-3", {"note": "Cần bổ sung thời lượng GPU"}, p=admin_p, step_up_token="tok"))
+
+    assert [(c["decision"], c["reason"]) for c in seen_calls] == [
+        ("APPROVED", "Ghi chú phê duyệt qua note"),
+        ("REJECTED", "Từ chối vì thiếu chữ ký GVHD"),
+        ("NEED_INFO", "Cần bổ sung thời lượng GPU"),
+    ]
+
+    svc, _, _ = _build_parity_service(tmp_path)
+    long_reason = "Từ chối cấp SSH vì lý do đề tài chưa xác nhận rõ nguồn dữ liệu và phạm vi sử dụng tài nguyên GPU trong học kỳ này. " + ("Chi tiết bổ sung thêm cho sinh viên nắm rõ yêu cầu. " * 6)
+    assert 350 < len(long_reason) <= 1000
+    now = datetime.now(timezone.utc)
+    with svc.db.session_scope() as session:
+        session.add(
+            ServerAccessRequestRecord(
+                id="req-long-1",
+                request_type="INITIAL",
+                member_id="mem-khuongnd",
+                username="khuongnd",
+                member_category="STUDENT",
+                project_title="Long Reason Test",
+                status="PENDING_APPROVAL",
+                version=1,
+                submitted_at=now,
+                review_expires_at=now + timedelta(hours=24),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    mram_real = MramService(str(tmp_path / "mram_data"), db_manager=svc.db)
+    dec_res = mram_real.decide_ssh_request(
+        request_id="req-long-1",
+        decision="REJECTED",
+        approver_username="admin",
+        reason=long_reason,
+    )
+    assert dec_res["decision"] == "REJECTED"
+    with svc.db.session_scope() as session:
+        ev = session.execute(
+            select(V4EventStoreRecord).where(
+                V4EventStoreRecord.resource_id == "req-long-1",
+                V4EventStoreRecord.event_type == "request.rejected",
+            )
+        ).scalar_one()
+        assert ev.payload_redacted_json.get("reason") == long_reason
+        assert len(str(ev.payload_redacted_json.get("reason"))) > 250
+
+
+def test_v5_proposal_prompt_includes_reason_from_note_and_validates_top_reason(tmp_path: Path):
+    """
+    Verify `propose_action_v5` renders `• Lý do:` in prompt_text even when top-level `reason=""`
+    and the note lives in `canonical_args['note']`, keeps >300 chars up to 1000 chars,
+    and `_validate_candidate_impl` propagates top-level `args.reason` into `parameters['reason']`.
+    """
+    from app.services.assistant_v5.mcp.auth import RunBinding
+
+    svc, _, _ = _build_parity_service(tmp_path)
+    adm = ZaloPrincipal("z-adm", "admin", "mem-adm", "ADMIN", "Hiếu Lê", True, True)
+    router = svc.v4.v51_router
+    sess = router.broker.get_or_create_session(principal=adm, channel="zalo", chat_id="zalo-adm", mode="proposal_only")
+    binding = RunBinding(
+        run_id="run-v5-reason-prop",
+        session_id=sess.session_id,
+        principal=adm,
+        mcp_token="tok-v5-reason",
+        mode="proposal_only",
+        channel="zalo",
+        chat_id="zalo-adm",
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+
+    # Top-level reason propagated into parameters['reason'] when parameters omits reason/note
+    val_ev = router.registry.call_tool(
+        "validate_action_candidate",
+        {
+            "operation": "reject_ssh_request",
+            "target_id": "sshreq-42",
+            "reason": "Không đạt yêu cầu bảo mật GPU trên Lab",
+            "parameters": {},
+        },
+        binding,
+    )
+    assert val_ev["status"] == "OK"
+    assert val_ev["data"]["steps"][0]["parameters"]["reason"] == "Không đạt yêu cầu bảo mật GPU trên Lab"
+
+    # Seed target SSH request in DB so commit_v5_approval_unit resolves its version & state
+    now = datetime.now(timezone.utc)
+    with svc.db.session_scope() as session:
+        session.add(
+            ServerAccessRequestRecord(
+                id="sshreq-42",
+                request_type="INITIAL",
+                member_id="mem-khuongnd",
+                username="khuongnd",
+                member_category="STUDENT",
+                project_title="V5 Note Reason Test",
+                status="PENDING_APPROVAL",
+                version=1,
+                submitted_at=now,
+                review_expires_at=now + timedelta(hours=24),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    # Empty top-level reason + >300-char canonical_args['note'] still renders on prompt & persists >300 chars
+    long_note = "Từ chối đơn SSH do chưa có xác nhận của giảng viên hướng dẫn. " + ("Cần gửi lại sau khi bổ sung. " * 11)
+    assert 310 < len(long_note) < 900
+    prop = svc.v4.approvals.commit_v5_approval_unit(
+        requester_id="admin",
+        requester_role="ADMIN",
+        origin_chat_id="zalo-adm",
+        approver_chat_id="zalo-adm",
+        session_id=sess.session_id,
+        unit_kind="MUTATION",
+        action_type="reject_ssh_request",
+        target_type="SSH_REQUEST",
+        target_id="sshreq-42",
+        canonical_args={"target_id": "sshreq-42", "note": long_note},
+        reason="",
+    )
+    assert "• Lý do:" in prop["prompt_text"]
+    assert long_note in prop["prompt_text"]
+    with svc.db.session_scope() as session:
+        rec = session.get(V4ActionProposalRecord, prop["action_id"])
+        assert rec is not None
+        assert rec.reason == long_note
+        assert len(rec.reason) > 300

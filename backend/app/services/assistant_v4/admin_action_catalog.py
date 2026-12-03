@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import copy
 import re
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, List, Literal, Optional, Sequence, Tuple, Type
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.services.assistant_v4.event_store import redact_text
 
@@ -167,7 +168,8 @@ class ClaimSecretsArgs(_BaseAdminArgs):
 
 class SshRequestDecisionArgs(_BaseAdminArgs):
     target_id: str = Field(min_length=1, max_length=128)
-    reason: str = Field(default="", max_length=300)
+    reason: Optional[str] = Field(default="", max_length=1000)
+    note: Optional[str] = Field(default=None, max_length=1000)
     expected_version: Optional[int] = Field(default=None, ge=1)
     config: Optional[Dict[str, Any]] = None
     grant_gpu: Optional[bool] = None
@@ -181,6 +183,15 @@ class SshRequestDecisionArgs(_BaseAdminArgs):
     pool_id: Optional[str] = Field(default=None, max_length=128)
     gpu_uuid: Optional[str] = Field(default=None, max_length=128)
     gpu_vram_gb: Optional[int] = Field(default=None, ge=1, le=80)
+
+    @model_validator(mode="after")
+    def _sync_reason_from_note(self) -> "SshRequestDecisionArgs":
+        from app.services.mram_service import normalize_ssh_decision_reason
+
+        unified = normalize_ssh_decision_reason(decision="APPROVED", reason=self.reason, note=self.note)
+        self.reason = unified
+        self.note = None
+        return self
 
 
 class AddVpnDeviceArgs(_BaseAdminArgs):
@@ -215,14 +226,31 @@ class AllocateGpuArgs(_BaseAdminArgs):
 class StopProcessArgs(_BaseAdminArgs):
     target_id: str = Field(min_length=1, max_length=160)
     timeout_seconds: int = Field(default=10, ge=1, le=300)
-    terminate_tree: bool = True
-    reason: str = Field(default="", max_length=300)
+    terminate_tree: bool = False
+    host_id: Optional[str] = Field(default=None, max_length=64)
+    pid: Optional[int] = Field(default=None, ge=2)
+    expected_start_ticks: Optional[int] = Field(default=None, ge=0)
+    expected_boot_id: Optional[str] = Field(default=None, max_length=128)
+    expected_uid: Optional[int] = Field(default=None, ge=0)
+    expected_container_id: Optional[str] = Field(default=None, max_length=128)
+    owner: Optional[str] = Field(default=None, max_length=64)
+    command: Optional[str] = Field(default=None, max_length=512)
+    reason: str = Field(default="", max_length=1000)
 
 
 class KillProcessArgs(_BaseAdminArgs):
+    force_confirmed: bool = False
     target_id: str = Field(min_length=1, max_length=160)
-    kill_tree: bool = True
-    reason: str = Field(default="", max_length=300)
+    kill_tree: bool = False
+    host_id: Optional[str] = Field(default=None, max_length=64)
+    pid: Optional[int] = Field(default=None, ge=2)
+    expected_start_ticks: Optional[int] = Field(default=None, ge=0)
+    expected_boot_id: Optional[str] = Field(default=None, max_length=128)
+    expected_uid: Optional[int] = Field(default=None, ge=0)
+    expected_container_id: Optional[str] = Field(default=None, max_length=128)
+    owner: Optional[str] = Field(default=None, max_length=64)
+    command: Optional[str] = Field(default=None, max_length=512)
+    reason: str = Field(default="", max_length=1000)
 
 
 class DecideRepoOrScanArgs(_BaseAdminArgs):
@@ -926,8 +954,41 @@ def validate_action_args(action_type: str, raw_args: Dict[str, Any]) -> Dict[str
     spec = get_action_spec(action_type)
     if spec is None:
         return dict(raw_args or {})
+    raw_args = dict(raw_args or {})
+    if spec.action_id in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"}:
+        from app.services.mram_service import normalize_ssh_reason_payload
+        raw_args["reason"] = normalize_ssh_reason_payload(decision="APPROVED", payload=raw_args)
+        for alias in ("note", "parameters", "args"):
+            raw_args.pop(alias, None)
     parsed = spec.args_model.model_validate(raw_args or {})
-    return parsed.model_dump()
+    dumped = parsed.model_dump()
+    norm_aid = spec.action_id
+    if norm_aid in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"}:
+        from app.services.mram_service import MramValidationError, normalize_ssh_decision_reason
+
+        dec_map = {
+            "approve_ssh_request": "APPROVED",
+            "reject_ssh_request": "REJECTED",
+            "request_info_ssh_request": "NEED_INFO",
+        }
+        try:
+            dumped["reason"] = normalize_ssh_decision_reason(
+                decision=dec_map[norm_aid],
+                reason=dumped.get("reason"),
+            )
+        except MramValidationError as mve:
+            raise ValueError(mve.message) from mve
+        dumped.pop("note", None)
+    return dumped
+
+
+def format_action_validation_error(exc: Exception, *, allowed_fields: Optional[Sequence[str]] = None) -> str:
+    """Strip external Pydantic doc URLs from validation errors and optionally list allowed parameter keys."""
+    cleaned = re.sub(r"\n?\s*For further information visit https?://\S+", "", str(exc)).strip()
+    if allowed_fields:
+        keys_str = ", ".join(str(k) for k in allowed_fields)
+        return f"{cleaned} (tham số hợp lệ: {keys_str})"
+    return cleaned
 
 
 def _get_services(service_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1608,15 +1669,15 @@ def dispatch_confirmed_action(
                 if hasattr(mram_svc, "get_request_detail"):
                     req_det = mram_svc.get_request_detail(target_id, viewer_username=actor, is_admin=True)
                     rec = dict((req_det or {}).get("recommendation") or {})
-                    if rec:
-                        base_cfg.setdefault("host_id", rec.get("recommended_host_id"))
+                    if rec or has_flat_override:
+                        base_cfg.setdefault("host_id", rec.get("recommended_host_id") or (req_det or {}).get("preferred_host") or (req_det or {}).get("recommended_host"))
                         base_cfg.setdefault("pool_id", rec.get("recommended_pool_id"))
-                        base_cfg.setdefault("cpu_cores", rec.get("cpu_cores", 4))
-                        base_cfg.setdefault("ram_gb", rec.get("ram_gb", 16))
-                        base_cfg.setdefault("storage_quota_gb", rec.get("storage_quota_gb", 50))
-                        base_cfg.setdefault("gpu_mode", rec.get("gpu_mode") or "NONE")
+                        base_cfg.setdefault("cpu_cores", rec.get("cpu_cores") or (req_det or {}).get("requested_cpu") or 4)
+                        base_cfg.setdefault("ram_gb", rec.get("ram_gb") or (req_det or {}).get("requested_ram_gb") or 16)
+                        base_cfg.setdefault("storage_quota_gb", rec.get("storage_quota_gb") or (req_det or {}).get("requested_storage_gb") or 50)
+                        base_cfg.setdefault("gpu_mode", rec.get("gpu_mode") or (req_det or {}).get("requested_gpu_mode") or "NONE")
                         base_cfg.setdefault("gpu_uuid", rec.get("gpu_uuid"))
-                        base_cfg.setdefault("gpu_vram_gb", rec.get("gpu_vram_gb"))
+                        base_cfg.setdefault("gpu_vram_gb", rec.get("gpu_vram_gb") or (req_det or {}).get("requested_vram_gb"))
                         base_cfg.setdefault("duration_days", rec.get("duration_days") or (req_det or {}).get("requested_duration_days"))
             except Exception:
                 pass
@@ -1635,32 +1696,54 @@ def dispatch_confirmed_action(
                 base_cfg["gpu_vram_gb"] = None
             elif validated.get("grant_gpu") is True and str(base_cfg.get("gpu_mode") or "NONE").upper() == "NONE":
                 base_cfg["gpu_mode"] = "SHARED"
+            if base_cfg.get("host_id") and not base_cfg.get("pool_id"):
+                try:
+                    from app.services.mram_service import storage_service as _mram_storage
+                    pools = [
+                        p for p in (_mram_storage.get_storage_pools(str(base_cfg["host_id"])) if hasattr(_mram_storage, "get_storage_pools") else [])
+                        if p.get("eligible") and p.get("mounted", True)
+                    ]
+                    if len(pools) >= 1:
+                        base_cfg["pool_id"] = pools[0].get("id") or pools[0].get("pool_id")
+                except Exception:
+                    pass
+            if str(base_cfg.get("gpu_mode") or "NONE").upper() != "NONE" and not base_cfg.get("gpu_uuid") and base_cfg.get("host_id"):
+                host_low = str(base_cfg["host_id"]).lower()
+                try:
+                    from app.services.mram_service import labops_service as _mram_labops
+                except Exception:
+                    _mram_labops = None
+                all_gpus = getattr(labops_svc, "gpus", None) or getattr(_mram_labops, "gpus", None) or []
+                host_gpus = [
+                    g for g in all_gpus
+                    if str(g.get("server_id") or g.get("host_id") or host_low).lower() == host_low
+                ]
+                if len(host_gpus) == 1:
+                    base_cfg["gpu_uuid"] = host_gpus[0].get("uuid") or host_gpus[0].get("id")
             if base_cfg.get("host_id"):
                 merged_cfg = base_cfg
         raw_res = mram_svc.decide_ssh_request(
             request_id=target_id,
             decision="APPROVED",
             approver_username=actor,
-            reason=validated.get("reason") or "Đã kiểm tra và phê duyệt cấp phát",
+            reason=validated.get("reason") or "",
             config=merged_cfg,
             expected_version=validated.get("expected_version"),
         )
     elif action_type == "reject_ssh_request":
-        note = str(validated.get("reason") or "").strip()
         raw_res = mram_svc.decide_ssh_request(
             request_id=target_id,
             decision="REJECTED",
             approver_username=actor,
-            reason=note if len(note) >= 5 else "Từ chối theo yêu cầu Admin",
+            reason=validated.get("reason") or "",
             expected_version=validated.get("expected_version"),
         )
     elif action_type == "request_info_ssh_request":
-        note = str(validated.get("reason") or "").strip()
         raw_res = mram_svc.decide_ssh_request(
             request_id=target_id,
             decision="NEED_INFO",
             approver_username=actor,
-            reason=note if len(note) >= 5 else "Vui lòng bổ sung thông tin đề tài và mục đích SSH",
+            reason=validated.get("reason") or "",
             expected_version=validated.get("expected_version"),
         )
     elif action_type == "resend_ssh_zalo_invite":
@@ -1703,21 +1786,17 @@ def dispatch_confirmed_action(
         raw_res = labops_svc.stop_job(target_id, actor=actor, is_admin=True)
         if hasattr(labops_svc, "_save_persistent_data"):
             labops_svc._save_persistent_data()
-    elif action_type == "stop_process":
-        raw_res = labops_svc.terminate_process(
-            ref=target_id,
-            timeout_seconds=int(validated.get("timeout_seconds", 10)),
-            terminate_tree=bool(validated.get("terminate_tree", True)),
-            actor=actor,
-            is_admin=True,
-        )
-    elif action_type == "kill_process":
-        raw_res = labops_svc.kill_process(
-            ref=target_id,
-            force=True,
-            kill_tree=bool(validated.get("kill_tree", True)),
-            actor=actor,
-            is_admin=True,
+    elif action_type in {"stop_process", "kill_process"}:
+        if validated.get("terminate_tree") or validated.get("kill_tree"):
+            raise ValueError("PROCESS_TREE_DENIED")
+        if action_type == "kill_process" and not validated.get("force_confirmed"):
+            raise ValueError("FORCE_CONFIRMATION_REQUIRED: explicit SIGKILL approval required")
+        identity_keys = ("host_id", "pid", "expected_start_ticks", "expected_boot_id", "expected_uid", "expected_container_id", "owner", "command")
+        identity = {key: validated.get(key) for key in identity_keys}
+        identity["target_id"] = target_id
+        raw_res = labops_svc.execute_approved_process(
+            ref=target_id, identity=identity, actor=actor, is_admin=True,
+            force=action_type == "kill_process", timeout_seconds=int(validated.get("timeout_seconds", 10)),
         )
 
     # ---- Group 6: Repository Guard & Security Scans ----
@@ -2082,7 +2161,7 @@ def evaluate_dynamic_risk(
                 warn="Job đang chạy/training trên GPU; dừng job có nguy cơ làm mất tiến trình huấn luyện chưa lưu.",
             )
 
-    elif aid == "stop_process":
+    elif aid in {"stop_process", "kill_process"}:
         owner = str(snap.get("owner") or snap.get("user") or "").lower()
         cmdline = str(snap.get("cmdline") or snap.get("command") or "").lower()
         pid_val = snap.get("pid") or arg_d.get("pid")
@@ -2091,7 +2170,7 @@ def evaluate_dynamic_risk(
             snap.get("is_system_daemon")
             or owner in {"root", "systemd", "postgres", "www-data"}
             or str(pid_val) == "1"
-            or any(d in cmdline for d in ("dockerd", "containerd", "sshd", "systemd", "postgres", "uvicorn", "wg-quick"))
+            or any(d in cmdline for d in ("dockerd", "containerd", "sshd", "systemd", "postgres", "uvicorn app.main:app", "wg-quick"))
         )
         if not snap or snap.get("impact_unknown") or (not owner and not cmdline):
             _elevate(
@@ -2389,7 +2468,11 @@ def render_v5_confirmation_prompt(
         lines.append("• Phạm vi thực hiện: Chỉ đọc thông tin từ hệ thống, không thay đổi dữ liệu hay cấu hình.")
     else:
         title_vi = spec.title_vi if spec is not None else (str(prev.get("summary_vi") or "").strip() or "Thay đổi cấu hình vận hành")
-        eff_reason = str(reason or "").strip()
+        if aid in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"}:
+            from app.services.mram_service import normalize_ssh_reason_payload
+            eff_reason = normalize_ssh_reason_payload(decision="APPROVED", payload=prev, reason=reason)
+        else:
+            eff_reason = str(reason or "").strip()
         if requester_is_admin:
             lines.append(f"Em đã chuẩn bị phương án: {title_vi} cho {t_label}.")
         else:
@@ -2401,8 +2484,11 @@ def render_v5_confirmation_prompt(
             lines.append(f"• {before_s}")
         if after_s:
             lines.append(f"• {after_s}")
-        if eff_reason and eff_reason.lower() not in title_vi.lower():
-            lines.append(f"• Lý do: {eff_reason}")
+        if eff_reason and (aid in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"} or eff_reason.lower() not in title_vi.lower()):
+            if "\n" in eff_reason:
+                lines.append(f"• Lý do:\n{eff_reason}")
+            else:
+                lines.append(f"• Lý do: {eff_reason}")
         if spec is not None and not spec.reversible:
             lines.append("• Lưu ý quan trọng: Thao tác này không thể tự động hoàn tác sau khi thực hiện.")
 
@@ -2422,7 +2508,11 @@ def render_v5_confirmation_prompt(
     else:
         lines.append("Anh có đồng ý để em thực hiện không? (Nhắn đồng ý/ừ làm đi để xác nhận, HỦY để bỏ qua, hoặc CHI TIẾT để xem đầy đủ thông số)")
 
-    return redact_v5_secret_lane("\n".join(lines))
+    text = "\n".join(lines)
+    if str(unit_kind).upper() != "OPERATIONAL_READ" and aid in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"} and eff_reason:
+        marker = f"ADMIN_REASON_{uuid.uuid4().hex}"
+        return redact_v5_secret_lane(text.replace(eff_reason, marker)).replace(marker, eff_reason)
+    return redact_v5_secret_lane(text)
 
 
 def render_v5_detail_view(proposal: Dict[str, Any]) -> str:
@@ -2681,7 +2771,9 @@ def verify_action_postconditions(
         if vkey in {"lifecycle_and_ssh_disabled", "ssh_access_revoked", "ssh_sessions_terminated", "process_terminated", "vpn_device_toggled", "vpn_device_absent", "vpn_device_present", "zalo_identity_revoked"}:
             if dr.get("container_reachable") is False or dr.get("node_reachable") is False or dr.get("wg_synced") is False or dr.get("runtime_synced") is False:
                 return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "RUNTIME_OR_NODE_UNSYNCED", "evidence": redact_sensitive_payload(dr)}
-            if vkey == "process_terminated" and dr.get("still_alive") is True:
+            if vkey == "process_terminated" and (str(dr.get("verification") or "").upper() != "VERIFIED" or str(dr.get("status") or "").upper() not in {"TERMINATED", "KILLED"}):
+                return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "PROCESS_EXIT_UNVERIFIED", "evidence": redact_sensitive_payload(dr)}
+            if vkey == "process_terminated" and (dr.get("still_alive") is True or dr.get("verified_exit") is False):
                 return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "PROCESS_STILL_ALIVE", "evidence": redact_sensitive_payload(dr)}
             if vkey == "ssh_sessions_terminated" and int(dr.get("active_sessions") or 0) > 0:
                 return {"action_type": aid, "contract": vkey, "outcome_kind": "PARTIAL", "verified": False, "reason": "ACTIVE_SSH_SESSIONS_REMAIN", "evidence": redact_sensitive_payload(dr)}

@@ -27,7 +27,7 @@ if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
 import app.core.config  # noqa: F401,E402
-from app.db.models import V4WorkerCursorRecord  # noqa: E402
+from app.db.models import V4ActionProposalRecord, V4WorkerCursorRecord  # noqa: E402
 from app.services.assistant_v4.inbox_outbox import chunk_zalo_message  # noqa: E402
 from app.services.assistant_v5.response_intelligence import format_zalo_plain_text  # noqa: E402
 from app.services.zalo_assistant.service import zalo_assistant_service  # noqa: E402
@@ -105,6 +105,10 @@ class ZaloPollingWorker:
             if c.strip() and c.strip() != "*"
         ]
         self._last_telemetry_eval_mono: float = 0.0
+        self._last_proposal_sweep_mono: float = 0.0
+        self.ingest_mode = (os.getenv("ZALO_INGEST_MODE", "polling") or "polling").strip().lower()
+        self.webhook_url = (os.getenv("ZALO_WEBHOOK_URL") or "").strip()
+        self.webhook_secret = (os.getenv("ZALO_WEBHOOK_SECRET") or "").strip()
         self.max_concurrent_chats = max(1, min(4, int(os.getenv("ZALO_WORKER_CHAT_CONCURRENCY", "2") or 2)))
         self.max_inflight_chat_tasks = max(2, int(os.getenv("ZALO_WORKER_MAX_INFLIGHT", "8") or 8))
         self._chat_concurrency_sem: Optional[asyncio.Semaphore] = None
@@ -324,6 +328,7 @@ class ZaloPollingWorker:
             suppress_v2_enqueue=v4_handles_notif,
         )
         await self._check_mram_sla_and_expiry()
+        await self._sweep_expired_proposals()
         await self._flush_notification_outbox(bot=bot)
         if not v4_handles_notif:
             await self._check_daily_report_schedule(bot=bot)
@@ -848,14 +853,53 @@ class ZaloPollingWorker:
             self._release_lease()
             return
 
+        v4 = getattr(self.service, "v4", None)
+        is_v51 = bool(v4 is not None and getattr(v4.config, "v5_1_enabled", False))
         try:
-            await self._maybe_send_parity_release_announcement(bot)
+            if not is_v51:
+                await self._maybe_send_parity_release_announcement(bot)
         except Exception as ann_err:
             logger.warning("Lỗi khi gửi thông báo tính năng mới lúc khởi động: %s", ann_err)
 
         offset: Optional[int] = None
         consecutive_errors = 0
-        v4 = getattr(self.service, "v4", None)
+        last_status_write_mono = 0.0
+        active_ingest_mode = self.ingest_mode
+
+        async def _invoke_wh(async_name: str, sync_name: str, *args: Any, **kwargs: Any) -> Any:
+            import inspect
+            fn = getattr(bot, async_name, None) or getattr(bot, sync_name, None)
+            if fn is None:
+                return None
+            if inspect.iscoroutinefunction(fn):
+                return await fn(*args, **kwargs)
+            res = await asyncio.to_thread(fn, *args, **kwargs)
+            if inspect.isawaitable(res):
+                return await res
+            return res
+
+        if active_ingest_mode == "webhook" and self.webhook_url and self.webhook_secret:
+            try:
+                wh_info = await _invoke_wh("_get_webhook_info_async", "get_webhook_info")
+                cur_wh_url = str(getattr(wh_info, "url", "") or "").strip()
+                if cur_wh_url != self.webhook_url:
+                    await _invoke_wh("_set_webhook_async", "set_webhook", url=self.webhook_url, secret_token=self.webhook_secret)
+                    logger.info("✅ Đã đăng ký Zalo Webhook: %s", self.webhook_url)
+                else:
+                    logger.info("✅ Zalo Webhook đang hoạt động tại: %s", self.webhook_url)
+            except Exception as wh_err:
+                logger.warning("Không thể cấu hình Zalo Webhook (chuyển về polling): %s", wh_err)
+                active_ingest_mode = "polling"
+        elif active_ingest_mode == "polling":
+            try:
+                wh_info = await _invoke_wh("_get_webhook_info_async", "get_webhook_info")
+                if str(getattr(wh_info, "url", "") or "").strip():
+                    await _invoke_wh("_delete_webhook_async", "delete_webhook")
+                    logger.info("🧹 Đã gỡ Zalo Webhook để chạy chế độ polling.")
+            except Exception:
+                pass
+        else:
+            active_ingest_mode = "polling"
         if v4 is not None and getattr(v4.config, "enabled", False):
             try:
                 saved_cursor = await asyncio.to_thread(v4.inbox.get_cursor, "zalo_polling_offset")
@@ -875,6 +919,16 @@ class ZaloPollingWorker:
                 if len(self._inflight_chat_tasks) >= self.max_inflight_chat_tasks:
                     # Backpressure: skip polling new updates while in-flight queue saturated; still run monitoring & outbox!
                     await self.run_periodic_monitoring_and_outbox(bot)
+                    await asyncio.sleep(0.25)
+                    continue
+
+                if active_ingest_mode == "webhook":
+                    await self.recover_pending_inbox_items(bot, limit=10)
+                    await self.run_periodic_monitoring_and_outbox(bot)
+                    now_m = time.monotonic()
+                    if (now_m - last_status_write_mono) >= 5.0:
+                        self._write_worker_status(True, bot_name=bot_name)
+                        last_status_write_mono = now_m
                     await asyncio.sleep(0.25)
                     continue
 
@@ -921,8 +975,13 @@ class ZaloPollingWorker:
         subs = {s["recipient_zalo_id"]: s for s in self.identity_rbac.list_subscriptions()}
 
         async def _send_fn(recipient_id: str, text: str) -> Optional[str]:
-            msg_ids = await self._send_zalo_chunks(bot, chat_id=recipient_id, text=text)
-            return msg_ids[0] if msg_ids else "accepted"
+            # Durable notifications are deterministic and may contain verbatim
+            # administrator feedback. Their chunks must bypass prose formatting.
+            provider_id = "accepted"
+            for part in chunk_zalo_message(text, max_chars=1800):
+                sent = await bot.send_message(chat_id=recipient_id, text=part)
+                provider_id = str(getattr(sent, "message_id", None) or provider_id)
+            return provider_id
 
         try:
             await self.dispatcher.dispatch_pending(_send_fn, limit=15, subscriptions=subs)
@@ -1236,6 +1295,33 @@ class ZaloPollingWorker:
         except Exception as exc:
             logger.debug("Lỗi kiểm tra MRAM 24h SLA / SSH expiry: %s", exc)
 
+    async def _sweep_expired_proposals(self) -> int:
+        now_mono = time.monotonic()
+        if self._last_proposal_sweep_mono > 0 and (now_mono - self._last_proposal_sweep_mono) < 60.0:
+            return 0
+        self._last_proposal_sweep_mono = now_mono
+
+        def _do_sweep() -> int:
+            from sqlalchemy import update
+            now_utc = datetime.now(timezone.utc)
+            with self.service.db.session_scope() as session:
+                res = session.execute(
+                    update(V4ActionProposalRecord)
+                    .where(
+                        V4ActionProposalRecord.state == "PENDING_CONFIRMATION",
+                        V4ActionProposalRecord.expires_at.is_not(None),
+                        V4ActionProposalRecord.expires_at <= now_utc,
+                    )
+                    .values(state="EXPIRED", updated_at=now_utc)
+                )
+                return int(getattr(res, "rowcount", 0) or 0)
+
+        try:
+            return await asyncio.to_thread(_do_sweep)
+        except Exception as exc:
+            logger.debug("Lỗi sweep phương án hết hạn: %s", exc)
+            return 0
+
     async def _run_v4_worker_step(self, v4: Any, *, bot: Optional[Any] = None) -> None:
         try:
             await asyncio.to_thread(v4.run_worker_cycle)
@@ -1246,8 +1332,9 @@ class ZaloPollingWorker:
 
         if bot is not None and resolve_notification_owner(getattr(v4, "config", None)) == "V4_ACTIVE":
             async def _v4_send(recipient_id: str, text: str, channel: str) -> Optional[str]:
-                msg_ids = await self._send_zalo_chunks(bot, chat_id=recipient_id, text=text)
-                return msg_ids[0] if msg_ids else "accepted"
+                # V4 stores provider-sized chunks, including exact Admin reason.
+                sent = await bot.send_message(chat_id=recipient_id, text=text)
+                return str(getattr(sent, "message_id", None) or "accepted")
 
             subs = {s["recipient_zalo_id"]: s for s in self.identity_rbac.list_subscriptions()}
 

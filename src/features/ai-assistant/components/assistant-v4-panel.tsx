@@ -1188,7 +1188,9 @@ export function AssistantV4Panel() {
                     by @{a.requester_id || a.actor_id}
                   </span>
                 </div>
-                {a.reason && <div className='text-muted-foreground'>Lý do: {a.reason}</div>}
+                {a.reason && (
+                  <div className='text-muted-foreground whitespace-pre-wrap'>Lý do: {a.reason}</div>
+                )}
                 {a.state === 'PENDING_CONFIRMATION' && (
                   <div className='flex flex-wrap items-center gap-2'>
                     <Input

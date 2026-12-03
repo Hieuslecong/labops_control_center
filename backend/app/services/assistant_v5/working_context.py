@@ -95,6 +95,8 @@ class WorkingContextV51(BaseModel):
     time_scope: str = "today_vn"  # today_vn | rolling_24h | 7d | custom
     recent_turns: List[Dict[str, str]] = Field(default_factory=list, max_length=10)
     bounded_summary: str = ""
+    last_admin_reason: Optional[str] = None
+    pending_admin_ssh_text: Optional[str] = None
     legacy_summary_text: Optional[str] = None
     canonical_entity_refs: Dict[str, List[str]] = Field(
         default_factory=lambda: {
@@ -120,6 +122,9 @@ class WorkingContextV51(BaseModel):
     unresolved_commitments: List[Dict[str, Any]] = Field(default_factory=list, max_length=20)
     verified_evidence_refs: List[str] = Field(default_factory=list, max_length=30)
     last_execution_ref: Optional[Dict[str, Any]] = None
+    focused_entity: Optional[Dict[str, Any]] = None
+    active_metric: Optional[str] = None
+    last_query_domain: Optional[str] = None
     active_constraints: List[str] = Field(default_factory=list, max_length=15)
     constraint_flags: Dict[str, Any] = Field(default_factory=dict)
     user_preferences: Dict[str, Any] = Field(default_factory=dict)
@@ -146,13 +151,28 @@ class WorkingContextV51(BaseModel):
         self.active_warnings = []
         self.presentation_message_ref = None
         self.presented_list_superseded = True
+        self.focused_entity = None
+        self.active_metric = None
+        self.last_query_domain = None
         self.response_version = int(self.response_version or 0) + 1
         for k in list(self.canonical_entity_refs.keys()):
             self.canonical_entity_refs[k] = []
         self.recent_turns = []
+        self.last_admin_reason = None
+        self.pending_admin_ssh_text = None
         return True
 
     def record_turn(self, *, role: str, text: str) -> None:
+        if role == "user":
+            from app.services.assistant_v5.runtime.admin_intents import extract_raw_admin_reason, ssh_decision_operation
+            reason = extract_raw_admin_reason(text, self.last_admin_reason)
+            if reason is not None and reason.strip():
+                self.last_admin_reason = reason
+            operation = ssh_decision_operation(text)
+            if operation in {"reject_ssh_request", "request_info_ssh_request"}:
+                self.pending_admin_ssh_text = text if not (reason or "").strip() else None
+            elif reason is not None:
+                self.pending_admin_ssh_text = None
         safe = redact_text(str(text or "").strip())[:300]
         if not safe:
             return
@@ -339,6 +359,9 @@ class WorkingContextStore:
         payload["hidden_presented_items"] = payload.get("hidden_presented_items", [])[:25]
         payload["active_warnings"] = payload.get("active_warnings", [])[-20:]
         safe_payload = redact_payload(payload)
+        # These server-owned raw input slices are the administrative decision record.
+        safe_payload["last_admin_reason"] = ctx.last_admin_reason
+        safe_payload["pending_admin_ssh_text"] = ctx.pending_admin_ssh_text
         return json.dumps(safe_payload, ensure_ascii=False, separators=(",", ":"))
 
     def _find_active_session_row(
@@ -507,6 +530,7 @@ class WorkingContextStore:
         chat_id: str = "",
         session_id: Optional[str] = None,
         mutator: Callable[[WorkingContextV51], None],
+        initial_context: Optional[WorkingContextV51] = None,
         refresh_conversational_ttl: bool = True,
         max_cas_retries: int = 12,
         now_override: Optional[datetime] = None,
@@ -514,32 +538,43 @@ class WorkingContextStore:
         """Optimistic CAS read-modify-write so concurrent threads/processes never overwrite each other's updates."""
         now = _as_utc(now_override)
         eff_chat = chat_id or principal_id
-        canonical_sid = self._ensure_active_session_committed(
-            principal_id=principal_id,
-            channel=channel,
-            bot_id=bot_id,
-            chat_id=eff_chat,
-            session_id=session_id,
-            now=now,
-        )
+        snapshot = initial_context
+        if snapshot and (snapshot.principal_id, snapshot.channel, snapshot.bot_id, snapshot.chat_id) != (
+            principal_id, channel, bot_id, eff_chat
+        ):
+            raise ValueError("WORKING_CONTEXT_SCOPE_MISMATCH")
+        canonical_sid = None
         for attempt in range(max(1, int(max_cas_retries))):
             try:
-                with self.db.session_scope() as session:
-                    row = session.get(V4ChatSessionRecord, canonical_sid) or self._find_active_session_row(
-                        session,
+                if snapshot is None and canonical_sid is None:
+                    canonical_sid = self._ensure_active_session_committed(
                         principal_id=principal_id,
                         channel=channel,
                         bot_id=bot_id,
                         chat_id=eff_chat,
                         session_id=session_id,
+                        now=now,
                     )
-                    assert row is not None
-                    expected_ver = int(row.version or 1)
-                    ctx = self._parse_summary_blob(
-                        row.summary_text,
-                        row=row,
-                        conversational_ttl_minutes=self.conversational_ttl_minutes,
-                    )
+                with self.db.session_scope() as session:
+                    if snapshot is not None:
+                        ctx = snapshot.model_copy(deep=True)
+                        snapshot = None
+                    else:
+                        row = session.get(V4ChatSessionRecord, canonical_sid) or self._find_active_session_row(
+                            session,
+                            principal_id=principal_id,
+                            channel=channel,
+                            bot_id=bot_id,
+                            chat_id=eff_chat,
+                            session_id=session_id,
+                        )
+                        assert row is not None
+                        ctx = self._parse_summary_blob(
+                            row.summary_text,
+                            row=row,
+                            conversational_ttl_minutes=self.conversational_ttl_minutes,
+                        )
+                    expected_ver = ctx.context_version
                     ctx.expire_conversational_refs_if_needed(now_override=now)
                     mutator(ctx)
                     ctx.updated_at = now.isoformat()
@@ -550,7 +585,7 @@ class WorkingContextStore:
                     res = session.execute(
                         update(V4ChatSessionRecord)
                         .where(
-                            V4ChatSessionRecord.session_id == row.session_id,
+                            V4ChatSessionRecord.session_id == ctx.session_id,
                             V4ChatSessionRecord.version == expected_ver,
                             V4ChatSessionRecord.status == "ACTIVE",
                         )

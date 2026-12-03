@@ -380,10 +380,18 @@ class ActionProposalService:
 
         spec = get_action_spec(LEGACY_ACTION_ALIASES.get(norm_action, norm_action))
         raw_input_args = dict(canonical_args or {"target_id": target_id, "reason": reason})
+        ssh_decision = {"approve_ssh_request": "APPROVED", "reject_ssh_request": "REJECTED", "request_info_ssh_request": "NEED_INFO"}.get(spec.action_id if spec else norm_action)
+        if ssh_decision:
+            from app.services.mram_service import normalize_ssh_reason_payload
+            eff_reason = normalize_ssh_reason_payload(decision=ssh_decision, payload=raw_input_args, reason=reason)
+            raw_input_args["reason"] = eff_reason
+            raw_input_args.pop("note", None)
+        else:
+            eff_reason = str(reason or raw_input_args.get("reason") or raw_input_args.get("note") or "").strip()
         if "target_id" not in raw_input_args and spec is not None:
             raw_input_args["target_id"] = target_id
-        if reason and "reason" not in raw_input_args and spec is not None and "reason" in spec.args_model.model_fields:
-            raw_input_args["reason"] = reason
+        if eff_reason and "reason" not in raw_input_args and spec is not None and "reason" in spec.args_model.model_fields:
+            raw_input_args["reason"] = eff_reason
         validated_clean_args = (
             validate_action_args(spec.action_id, raw_input_args)
             if spec is not None and norm_action in ADMIN_ACTION_CATALOG
@@ -466,7 +474,7 @@ class ActionProposalService:
                 state="PENDING_CONFIRMATION",
                 version=1,
                 idempotency_key=idem,
-                reason=redact_text(reason)[:300],
+                reason=eff_reason if ssh_decision else redact_text(eff_reason)[:1000],
                 created_at=now,
                 updated_at=now,
             )
@@ -1020,7 +1028,7 @@ class ActionProposalService:
             actor = snapshot["actor_id"]
             role = snapshot["actor_role"]
             args = dict(snapshot.get("args") or {})
-            if override_note:
+            if override_note and atype not in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"}:
                 args["reason"] = override_note
 
             dispatched = dispatch_confirmed_action(
@@ -1428,7 +1436,7 @@ class ActionProposalService:
             "action_type": str(action_type).lower(),
             "target_type": str(target_type).upper(),
             "target_id": str(target_id),
-            "canonical_args": redact_sensitive_payload({k: v for k, v in canonical_args.items() if k != "_meta"}),
+            "canonical_args": {k: v for k, v in canonical_args.items() if k != "_meta"},
             "read_steps": read_steps,
             "policy_revision": policy_revision,
             "confirm_scope": confirm_scope,
@@ -1472,6 +1480,14 @@ class ActionProposalService:
         r_steps = list(read_steps or [])
         args_in = dict(canonical_args or {})
         req_role_u = str(requester_role or "").strip().upper() or "RESEARCHER"
+        ssh_decision = {"approve_ssh_request": "APPROVED", "reject_ssh_request": "REJECTED", "request_info_ssh_request": "NEED_INFO"}.get(norm_action)
+        if ssh_decision:
+            from app.services.mram_service import normalize_ssh_reason_payload
+            reason = normalize_ssh_reason_payload(decision=ssh_decision, payload=args_in, reason=reason)
+            args_in["reason"] = reason
+            for alias in ("note", "parameters", "args"):
+                args_in.pop(alias, None)
+
 
         if not session_id or session_id == "tool-proposal":
             raise PermissionError("SESSION_BINDING_INVALID: V5 yêu cầu session_id hợp lệ, không chấp nhận sentinel.")
@@ -1571,12 +1587,15 @@ class ActionProposalService:
 
         # Validate schema cleanly (strips unknown non-catalog keys before hashing/saving)
         clean_args = redact_sensitive_payload({k: v for k, v in args_in.items() if k not in {"delta_gb", "delta", "quota_op", "mode", "unit"}})
+        if ssh_decision:
+            clean_args["reason"] = reason
         if spec is not None and norm_action in ADMIN_ACTION_CATALOG:
             if "target_id" not in clean_args:
                 clean_args["target_id"] = target_id
             if reason and "reason" not in clean_args and "reason" in spec.args_model.model_fields:
                 clean_args["reason"] = reason
             clean_args = validate_action_args(spec.action_id, clean_args)
+        eff_reason = reason if ssh_decision else str(reason or clean_args.get("reason") or clean_args.get("note") or "").strip()
 
         # Dynamic Risk & Constraints check (Condition §1 & §2 & P05)
         dyn = evaluate_dynamic_risk(
@@ -1611,7 +1630,7 @@ class ActionProposalService:
         typed_phrase = f"CONFIRM DELETE {target_id}" if eff_risk == "R4" and norm_action == "delete_member_permanent" else None
 
         meta_block = {
-            "parsed_intent_summary": preview.get("summary_vi") or reason or norm_action,
+            "parsed_intent_summary": preview.get("summary_vi") or eff_reason or norm_action,
             "reversible": bool(preview.get("reversible", True)) if u_kind == "MUTATION" else True,
             "typed_phrase_required": typed_phrase,
             "target_label": preview.get("target_label") or target_id,
@@ -1660,7 +1679,7 @@ class ActionProposalService:
             requester_id=requester_id,
             requester_is_admin=(req_role_u == "ADMIN"),
             read_tools=[str(s.get("tool") or "") for s in r_steps],
-            reason=reason,
+            reason=eff_reason,
             typed_phrase=typed_phrase,
             dashboard_path=dashboard_path,
         )
@@ -1712,7 +1731,7 @@ class ActionProposalService:
                 state="PENDING_CONFIRMATION",
                 version=1,
                 idempotency_key=idempotency_key or f"v5-{aid}",
-                reason=redact_v5_secret_lane(reason)[:300],
+                reason=eff_reason if ssh_decision else redact_v5_secret_lane(eff_reason)[:1000],
                 confirmation_mode=eff_mode,
                 unit_kind=u_kind,
                 canonical_digest=canon_digest,
@@ -2674,8 +2693,11 @@ class ActionProposalService:
             if getattr(cas, "rowcount", 0) != 1:
                 raise PermissionError("CAS_EXECUTION_CLAIM_CONFLICT")
 
+            if _canonical_args_hash(prop.canonical_args_json) != prop.canonical_args_hash:
+                raise PermissionError("CANONICAL_ARGS_TAMPERED")
             clean_args = {k: v for k, v in dict(prop.canonical_args_json or {}).items() if k != "_meta"}
-            if override_note and "reason" in clean_args and not clean_args.get("reason"):
+            # Confirmation metadata never changes approved business parameters.
+            if atype not in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"} and override_note and "reason" in clean_args and not clean_args.get("reason"):
                 clean_args["reason"] = override_note
             target_id = prop.target_id
             target_type = prop.target_type
@@ -2935,6 +2957,9 @@ class ActionProposalService:
                 raise RuntimeError("VERSION_CONFLICT: Phương án đã thay đổi phiên bản.")
             if prop.state != "PENDING_CONFIRMATION":
                 raise RuntimeError(f"INVALID_STATE:{prop.state}")
+            if _canonical_args_hash(prop.canonical_args_json) != prop.canonical_args_hash:
+                raise PermissionError("CANONICAL_ARGS_TAMPERED")
+
             if now > _as_utc(prop.expires_at):
                 prop.state = "EXPIRED"
                 prop.version = int(prop.version or 1) + 1

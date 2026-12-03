@@ -7,6 +7,7 @@ import unittest
 import json
 import os
 from unittest.mock import PropertyMock, patch
+from types import SimpleNamespace
 
 from pydantic import ValidationError
 
@@ -146,6 +147,30 @@ class TestMemberProvisioningSecurity(unittest.TestCase):
                 operation()
 
     def test_restore_and_delete_do_not_activate_or_destroy_workspace_data(self):
+        # Lifecycle behavior must inspect only a disposable workspace, never a
+        # discovered host storage pool or processes belonging to real accounts.
+        storage_root = os.path.join(self.data_dir.name, "storage")
+        workspace_dir = os.path.join(storage_root, "labops", "users", "secure_tester")
+        os.makedirs(workspace_dir)
+        sentinel = os.path.join(workspace_dir, "research.txt")
+        with open(sentinel, "w", encoding="utf-8") as stream:
+            stream.write("preserve this workspace data")
+        pool = {"id": "pool-test", "server_id": "workstation", "mount_point": storage_root,
+                "free_gb": 100, "eligible": True, "is_default": True}
+        fake_storage = SimpleNamespace(
+            _custom_pools={}, _reservations={},
+            get_storage_pools=lambda _host: [pool],
+            get_storage_pool_by_id=lambda _host, _pool: pool,
+            provision_member_storage=lambda **_kwargs: {
+                "host_storage_root": storage_root, "member_storage_directory": workspace_dir,
+                "quota_backend": "NONE", "verification_status": "QUOTA_NOT_ENFORCEABLE",
+            },
+        )
+        self.enterContext(patch("app.services.labops_service.storage_service", fake_storage))
+        self.enterContext(patch.object(LabOpsDataService, "storage_pools", new_callable=PropertyMock, return_value=[pool]))
+        self.enterContext(patch.object(self.svc.process_monitor, "get_real_processes", return_value={
+            "collector_status": "OK", "actual_observations": [], "total_count": 0,
+        }))
         member = self.svc.provision_member(self.payload())
         restored = self.svc.restore_member(member["id"])
         self.assertEqual(restored["status"], "PENDING_PROVISIONING")
@@ -159,6 +184,8 @@ class TestMemberProvisioningSecurity(unittest.TestCase):
         )
         self.assertTrue(res.get("success", False))
         self.assertFalse(any(m.get("id") == member["id"] for m in self.svc.members))
+        with open(sentinel, encoding="utf-8") as stream:
+            self.assertEqual(stream.read(), "preserve this workspace data")
 
 
 if __name__ == "__main__":

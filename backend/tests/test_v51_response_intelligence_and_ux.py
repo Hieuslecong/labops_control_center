@@ -2241,3 +2241,60 @@ def test_regression_9router_timeout_and_error_fallback_preserves_context_and_foc
 
 
 
+
+
+def test_fresh_ssh_count_records_domain_without_inventing_presented_targets(tmp_path: Path) -> None:
+    svc, facade, _, _, _, adm, _ = _build_env(tmp_path / 'fresh_count_context')
+    _seed_nov28_scenario(svc)
+    from app.services.assistant_v5.working_context import PresentedItemRef
+    facade.v51_router._persist_working_context(
+        principal_id='admin', channel='zalo', bot_id='default', chat_id='fresh-count',
+        user_text='GPU', assistant_text='1. Thành viên', topic='gpu_workload',
+        time_scope='current', constraint_flags={},
+        presented_items=[PresentedItemRef(ordinal=1, entity_type='MEMBER', entity_id='old-member', label='Thành viên')],
+        last_query_domain='gpu_workload', update_focus_fields=True
+    )
+    response = facade.handle_natural_message(
+        text='Có bao nhiêu đơn ssh chờ duyệt', principal=adm, channel='zalo', chat_id='fresh-count'
+    )
+    assert response['intent'] == 'PENDING_SSH_COUNT'
+    context = facade.v51_router.working_context_store.load_context(
+        principal_id='admin', channel='zalo', chat_id='fresh-count'
+    )
+    assert context.last_query_domain == 'ssh_requests'
+    assert context.last_presented_items == []  # A count does not present an ordered list.
+    assert context.focused_entity is None
+
+
+def test_ssh_detail_schema_omits_job_listing(tmp_path: Path) -> None:
+    _, facade, _, _, _, _, _ = _build_env(tmp_path / "ssh_detail_tools")
+    tools = facade.v51_router.native_adapter._build_openai_tools(
+        "read_only",
+        query_text="Cho tôi xem chi tiết",
+        scoped_context={"last_query_domain": "ssh_requests", "resolved_entity_type": "SSH_REQUEST"},
+    )
+    names = {tool["function"]["name"] for tool in tools}
+    assert {"list_access_requests", "get_access_status"} <= names
+    assert "list_jobs" not in names
+
+
+def test_explicit_empty_presented_list_clears_prior_targets(tmp_path: Path) -> None:
+    svc, facade, _, _, _, adm, _ = _build_env(tmp_path / 'empty_context')
+    _seed_nov28_scenario(svc)
+    router = facade.v51_router
+    from app.services.assistant_v5.working_context import PresentedItemRef
+    router._persist_working_context(
+        principal_id='admin', channel='zalo', bot_id='default', chat_id='empty-context',
+        user_text='Danh sách', assistant_text='1. Đơn mẫu', topic='ssh_requests',
+        time_scope='current', constraint_flags={},
+        presented_items=[PresentedItemRef(ordinal=1, entity_type='SSH_REQUEST', entity_id='sshreq-test', label='Đơn mẫu')]
+    )
+    before = router.working_context_store.load_context(principal_id='admin', channel='zalo', chat_id='empty-context')
+    assert before.last_presented_items
+    router._persist_working_context(
+        principal_id='admin', channel='zalo', bot_id='default', chat_id='empty-context',
+        user_text='Không có kết quả', assistant_text='Không có kết quả', topic='ssh_requests',
+        time_scope='current', constraint_flags={}, presented_items=[]
+    )
+    after = router.working_context_store.load_context(principal_id='admin', channel='zalo', chat_id='empty-context')
+    assert after.last_presented_items == []

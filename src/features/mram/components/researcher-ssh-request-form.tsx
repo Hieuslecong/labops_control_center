@@ -258,7 +258,7 @@ export function SshRequestHistoryCard({ requests, onReload }: SshRequestHistoryC
                       Phản hồi &amp; Lý do từ Quản trị viên
                       {r.decided_by ? ` (@${r.decided_by})` : ''}:
                     </div>
-                    <div>
+                    <div className='whitespace-pre-wrap'>
                       {r.decision_reason ||
                         (r.status === 'REJECTED'
                           ? 'Đơn đã bị từ chối.'

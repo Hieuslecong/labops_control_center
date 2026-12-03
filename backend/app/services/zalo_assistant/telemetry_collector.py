@@ -7,8 +7,10 @@ Never fabricates missing/stale hosts as ONLINE; persists periodic samples for
 """
 from __future__ import annotations
 
+import copy
 import logging
 import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -82,6 +84,9 @@ class UnifiedTelemetryCollector:
         self.db = db_manager or DatabaseManager(self.data_dir)
         self._core_service = core_service
         self._last_sample_mono: float = 0.0
+        self._snap_cache: Optional[Dict[str, Any]] = None
+        self._snap_cache_mono: float = 0.0
+        self._snap_cache_ttl_s: float = 2.5
 
     def _service(self) -> Any:
         if self._core_service is not None:
@@ -98,7 +103,26 @@ class UnifiedTelemetryCollector:
         jobs_override: Optional[List[Dict[str, Any]]] = None,
         workspaces_override: Optional[List[Dict[str, Any]]] = None,
         services_override: Optional[Dict[str, Any]] = None,
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
+        has_overrides = any(
+            x is not None
+            for x in (servers_override, gpus_override, jobs_override, workspaces_override, services_override)
+        )
+        use_ttl_cache = (
+            not force_refresh
+            and not has_overrides
+            and self._core_service is None
+            and not os.getenv("PYTEST_CURRENT_TEST")
+        )
+        now_mono = time.monotonic()
+        if (
+            use_ttl_cache
+            and self._snap_cache is not None
+            and (now_mono - self._snap_cache_mono) < self._snap_cache_ttl_s
+        ):
+            return copy.deepcopy(self._snap_cache)
+
         now = _utcnow()
         now_iso = now.isoformat()
         svc = self._service()
@@ -231,11 +255,44 @@ class UnifiedTelemetryCollector:
             power = float(raw_power) if raw_power is not None else None
 
             owners = allocations_by_gpu.get(uuid_str, []) or allocations_by_gpu.get(str(g.get("id") or ""), [])
+            gpu_uuid_val = uuid_str or str(g.get("id") or "")
+            deduped_gpu_procs: List[Dict[str, Any]] = []
+            seen_proc_pids: set[int] = set()
+            if host_online:
+                for p in g.get("active_processes") or []:
+                    if not isinstance(p, dict):
+                        continue
+                    raw_pid = p.get("pid")
+                    try:
+                        pid_int = int(raw_pid) if raw_pid is not None else 0
+                    except (TypeError, ValueError):
+                        pid_int = 0
+                    if pid_int > 0:
+                        if pid_int in seen_proc_pids:
+                            continue
+                        seen_proc_pids.add(pid_int)
+                    p_vram_mb = int(p.get("vramMb") or p.get("vram_mb") or 0)
+                    deduped_gpu_procs.append(
+                        {
+                            "pid": pid_int if pid_int > 0 else raw_pid,
+                            "name": str(p.get("name") or "").strip(),
+                            "username": str(p.get("username") or "").strip(),
+                            "uid": p.get("uid"),
+                            "container_id": p.get("container_id"),
+                            "workspace": p.get("workspace"),
+                            "vram_mb": p_vram_mb,
+                            "cpu_percent": float(p.get("cpuPercent") or p.get("cpu_percent") or 0.0),
+                            "start_time": p.get("start_time") or p.get("started_at"),
+                            "host_id": hid,
+                            "gpu_key": unique_key,
+                            "gpu_uuid": gpu_uuid_val,
+                        }
+                    )
             normalized_gpus.append(
                 {
                     "gpu_key": unique_key,
                     "host_id": hid,
-                    "gpu_uuid": uuid_str or str(g.get("id") or ""),
+                    "gpu_uuid": gpu_uuid_val,
                     "gpu_id": str(g.get("id") or unique_key),
                     "index": gpu_idx,
                     "model": str(g.get("name") or g.get("model") or "NVIDIA GPU"),
@@ -260,9 +317,16 @@ class UnifiedTelemetryCollector:
                             "status": a.get("status"),
                             "vram_quota_gb": a.get("vram_quota_gb"),
                             "vram_used_gb": a.get("vram_used_gb"),
+                            "vram_used_gib": a.get("vram_used_gib"),
+                            "vram_used_mb": (
+                                a.get("vram_used_mb")
+                                if a.get("vram_used_mb") is not None
+                                else a.get("current_vram_mb")
+                            ),
                         }
                         for a in owners
                     ],
+                    "active_processes": deduped_gpu_procs,
                 }
             )
 
@@ -344,7 +408,11 @@ class UnifiedTelemetryCollector:
             normalized_jobs.append(
                 {
                     "id": j.get("id") or j.get("job_id") or str(j.get("pid") or ""),
+                    "pid": j.get("pid"),
                     "owner": clean_owner,
+                    "uid": j.get("uid"),
+                    "container_id": j.get("container_id"),
+                    "workspace": j.get("workspace"),
                     "name": j.get("name") or j.get("script") or "compute-job",
                     "script": j.get("script"),
                     "cmdline": j.get("cmdline") or j.get("command"),
@@ -354,6 +422,7 @@ class UnifiedTelemetryCollector:
                     "status": str(j.get("status") or "UNKNOWN").upper(),
                     "host_id": j.get("server_id") or j.get("host_id") or "workstation",
                     "gpu_key": j.get("gpu_uuid") or j.get("gpu_id"),
+                    "gpu_uuid": j.get("gpu_uuid") or j.get("gpu_id"),
                     "vram_used_mb": raw_vram_mb,
                     "is_gpu": bool(
                         j.get("is_gpu")
@@ -362,6 +431,7 @@ class UnifiedTelemetryCollector:
                         or str(j.get("classification") or "").upper() == "GPU_PROCESS"
                     ),
                     "started_at": j.get("started_at"),
+                    "start_time": j.get("start_time") or j.get("started_at"),
                     "ended_at": j.get("ended_at"),
                     "duration_seconds": j.get("duration_seconds"),
                     "failure_reason": j.get("failure_reason") or j.get("error"),
@@ -404,15 +474,40 @@ class UnifiedTelemetryCollector:
         else:
             overall_health = "HEALTHY"
 
-        return {
+        gpu_processes: List[Dict[str, Any]] = []
+        seen_snap_gpu_pids: set[tuple[str, int]] = set()
+        for g in normalized_gpus:
+            g_id = str(g.get("gpu_uuid") or g.get("gpu_key") or "")
+            for gp in g.get("active_processes") or []:
+                raw_pid = gp.get("pid")
+                try:
+                    pid_int = int(raw_pid) if raw_pid is not None else 0
+                except (TypeError, ValueError):
+                    pid_int = 0
+                if pid_int > 0:
+                    key = (g_id, pid_int)
+                    if key in seen_snap_gpu_pids:
+                        continue
+                    seen_snap_gpu_pids.add(key)
+                gpu_processes.append(gp)
+
+        snapshot_out = {
             "collected_at": now_iso,
             "overall_health": overall_health,
             "hosts": normalized_hosts,
             "gpus": normalized_gpus,
+            "gpu_processes": gpu_processes,
             "workspaces": normalized_workspaces,
             "jobs": normalized_jobs,
             "services": services_health,
         }
+        if not force_refresh and not any(
+            x is not None
+            for x in (servers_override, gpus_override, jobs_override, workspaces_override, services_override)
+        ) and self._core_service is None and not os.getenv("PYTEST_CURRENT_TEST"):
+            self._snap_cache = copy.deepcopy(snapshot_out)
+            self._snap_cache_mono = time.monotonic()
+        return snapshot_out
 
     def record_sample(self, snapshot: Optional[Dict[str, Any]] = None, *, min_interval_seconds: float = 0.0) -> int:
         import time

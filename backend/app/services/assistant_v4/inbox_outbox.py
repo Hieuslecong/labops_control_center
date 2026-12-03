@@ -16,8 +16,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
-from sqlalchemy import and_, select, text, update
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, exists, select, text, update
+from sqlalchemy.orm import Session, aliased
 
 from app.db.models import (
     V4DeliveryAttemptRecord,
@@ -102,45 +102,51 @@ def _find_semantic_split_point(remaining: str, slice_limit: int) -> int:
 
 def chunk_zalo_message(text_body: str, *, max_chars: int = 1800) -> List[str]:
     """
-    Split long messages cleanly on semantic section / paragraph / line / word boundaries within max_chars.
+    Split long messages cleanly on semantic section / paragraph / line / word boundaries within max_chars
+    without losing any content.
     Guarantees every emitted chunk INCLUDING its `[Phần X/Y]\\n` prefix fits strictly <= max_chars.
     """
-    cleaned = str(text_body or "").strip()
+    cleaned = str(text_body or "")
     if not cleaned:
         return []
     limit = max(200, int(max_chars))
     if len(cleaned) <= limit:
         return [cleaned]
 
-    reserve = 22  # Safe room for `[Phần 99/99]\n` + continuation safety
-    raw_chunks: List[str] = []
-    remaining = cleaned
-    while remaining:
-        if len(remaining) <= (limit - reserve):
-            raw_chunks.append(remaining)
+    def _split_all(src: str, chunk_budget: int) -> List[str]:
+        parts_out: List[str] = []
+        rem = src
+        while rem:
+            if len(rem) <= chunk_budget:
+                parts_out.append(rem)
+                break
+            cut = _find_semantic_split_point(rem, chunk_budget)
+            if cut <= 0 or cut > chunk_budget:
+                cut = chunk_budget
+            part = rem[:cut]
+            next_rem = rem[cut:]
+            if not part.strip():
+                part = rem[:chunk_budget]
+                next_rem = rem[chunk_budget:]
+            parts_out.append(part)
+            rem = next_rem
+        return parts_out
+
+    reserve = 18  # Room for `[Phần 99/99]\n` (13 chars) with safety margin
+    raw_chunks = _split_all(cleaned, max(80, limit - reserve))
+    # Re-split cleanly if total chunk count pushed prefix length beyond reserve (never truncate!)
+    while len(raw_chunks) > 1:
+        max_prefix_len = len(f"[Phần {len(raw_chunks)}/{len(raw_chunks)}]\n")
+        strict_budget = max(40, limit - max_prefix_len)
+        if all(len(c) <= strict_budget for c in raw_chunks):
             break
-        slice_limit = max(80, limit - reserve)
-        cut = _find_semantic_split_point(remaining, slice_limit)
-        if cut <= 0:
-            cut = slice_limit
-        part = remaining[:cut].rstrip()
-        if not part:
-            part = remaining[:slice_limit]
-            cut = slice_limit
-        raw_chunks.append(part)
-        remaining = remaining[cut:].lstrip()
+        raw_chunks = _split_all(cleaned, strict_budget)
 
     if len(raw_chunks) <= 1:
-        return [raw_chunks[0][:limit]] if raw_chunks else []
+        return raw_chunks
 
     total = len(raw_chunks)
-    tagged: List[str] = []
-    for idx, c in enumerate(raw_chunks, 1):
-        prefix = f"[Phần {idx}/{total}]\n"
-        budget = max(40, limit - len(prefix))
-        body_part = c[:budget].rstrip() if len(c) > budget else c
-        tagged.append(prefix + body_part)
-    return tagged
+    return [f"[Phần {idx}/{total}]\n{c}" for idx, c in enumerate(raw_chunks, 1)]
 
 
 def chunk_zalo_message_with_item_mapping(
@@ -475,7 +481,7 @@ class OutboxV4Service:
         fallback_channel: str = "dashboard_inbox",
     ):
         self.db = db_manager
-        self.target_chars = target_chars
+        self.target_chars = min(1800, target_chars)
         self.fallback_channel = fallback_channel
 
     def enqueue_in_session(
@@ -513,7 +519,11 @@ class OutboxV4Service:
         nb = _as_utc(not_before) or now
         exp = _as_utc(expires_at)
 
-        safe_body = redact_text(body_text)
+        # Administrator feedback is verbatim; operational notifications remain redacted.
+        preserve_reason = event_type in {"request.approved", "request.rejected"} or (
+            event_type == "request.updated" and (metadata or {}).get("verbatim_decision_reason")
+        )
+        safe_body = str(body_text) if preserve_reason else redact_text(body_text)
         parts = chunk_zalo_message(safe_body, max_chars=self.target_chars) if chunk else [safe_body]
         if not parts:
             parts = [safe_body or "(empty)"]
@@ -562,7 +572,7 @@ class OutboxV4Service:
                 expires_at=exp,
                 fence=0,
                 correlation_id=correlation_id or f"corr-{uuid.uuid4().hex[:8]}",
-                metadata_json=redact_payload(metadata or {}),
+                metadata_json={**redact_payload(metadata or {}), "chunk_group_key": clean_key},
                 created_at=now,
                 updated_at=now,
             )
@@ -607,8 +617,16 @@ class OutboxV4Service:
                         """
                         WITH candidate AS (
                             SELECT notification_id
-                            FROM v4_notification_outbox
+                            FROM v4_notification_outbox current_chunk
                             WHERE status IN ('PENDING', 'FAILED_RETRYABLE')
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM v4_notification_outbox previous_chunk
+                                  WHERE previous_chunk.recipient_id = current_chunk.recipient_id
+                                    AND previous_chunk.channel = current_chunk.channel
+                                    AND previous_chunk.metadata_json->>'chunk_group_key' = current_chunk.metadata_json->>'chunk_group_key'
+                                    AND previous_chunk.chunk_index < current_chunk.chunk_index
+                                    AND previous_chunk.status <> 'SENT'
+                              )
                               AND not_before <= :now
                               AND (expires_at IS NULL OR expires_at > :now)
                             ORDER BY priority ASC, not_before ASC, created_at ASC, notification_id ASC
@@ -639,6 +657,15 @@ class OutboxV4Service:
                 ).mappings().all()
                 return [dict(r) for r in rows]
 
+            # Failed or ambiguous earlier chunks must never be overtaken.
+            previous_chunk = aliased(V4NotificationOutboxRecord)
+            has_unfinished_previous = exists(select(previous_chunk.notification_id).where(
+                previous_chunk.recipient_id == V4NotificationOutboxRecord.recipient_id,
+                previous_chunk.channel == V4NotificationOutboxRecord.channel,
+                previous_chunk.metadata_json["chunk_group_key"].as_string() == V4NotificationOutboxRecord.metadata_json["chunk_group_key"].as_string(),
+                previous_chunk.chunk_index < V4NotificationOutboxRecord.chunk_index,
+                previous_chunk.status != "SENT",
+            ))
             # SQLite / generic fallback with strict optimistic CAS per row
             candidates = (
                 session.execute(
@@ -646,6 +673,7 @@ class OutboxV4Service:
                     .where(
                         V4NotificationOutboxRecord.status.in_(["PENDING", "FAILED_RETRYABLE"]),
                         V4NotificationOutboxRecord.not_before <= now,
+                        ~has_unfinished_previous,
                         (
                             (V4NotificationOutboxRecord.expires_at.is_(None))
                             | (V4NotificationOutboxRecord.expires_at > now)
@@ -1058,7 +1086,9 @@ class OutboxV4Service:
                 dur_ms = max(0, int((_utcnow() - t0).total_seconds() * 1000))
                 msg = str(exc)
                 low = msg.lower()
-                if "timeout" in low or "timed out" in low:
+                if isinstance(exc, (ConnectionError, OSError)) or any(marker in low for marker in (
+                    "timeout", "timed out", "connection reset", "connection closed", "connection aborted", "broken pipe",
+                )):
                     if self.finalize_unknown_delivery(
                         notification_id=nid,
                         worker_id=worker_id,

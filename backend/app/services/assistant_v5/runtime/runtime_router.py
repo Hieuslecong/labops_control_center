@@ -443,6 +443,20 @@ def _detect_deterministic_intent(norm: str) -> Optional[str]:
         not has_explicit_mutation
         and not is_compound
         and not has_negated_view
+        and not any(p in norm for p in ("repo", "kho ma", "su co", "incident", "o dia", "disk", "job", "task", "watch", "hom qua", "so sanh"))
+        and bool(
+            re.search(
+                r"\b(?:co\s+(?:don\s+|ho\s+so\s+|yeu\s+cau\s+)?ssh\s+nao|don\s+ssh\s+nao|ho\s+so\s+ssh\s+nao|danh\s+sach\s+don\s+ssh|don\s+(?:xin\s+cap\s+)?ssh\s+cho\s+duyet|cac\s+don\s+ssh)\b",
+                norm,
+            )
+        )
+    ):
+        return "PENDING_SSH_OVERVIEW"
+
+    if (
+        not has_explicit_mutation
+        and not is_compound
+        and not has_negated_view
         and "phan tich" not in norm
         and "tu van" not in norm
         and any(
@@ -455,6 +469,9 @@ def _detect_deterministic_intent(norm: str) -> Optional[str]:
                 "ai dang chay training",
                 "ai dang chay gpu",
                 "kiem tra ai dang dung gpu",
+                "ai dang dung gpu nhieu nhat",
+                "ai su dung gpu nhieu nhat",
+                "ai dang dung vram nhieu nhat",
             )
         )
     ):
@@ -810,6 +827,7 @@ class OperationsRouterV51:
         t_entry_utc = datetime.now(timezone.utc)
         req_id = request_id or f"req51-{uuid.uuid4().hex[:12]}"
         now_iso = t_entry_utc.isoformat()
+        raw_admin_text = str(text or "") if principal.is_admin else scrub_secret_text(str(text or ""))
         clean = scrub_secret_text(str(text or "")).strip()
         mode = self.effective_mode()
         runtime_name = getattr(self.config, "agent_runtime", "native")
@@ -925,6 +943,7 @@ class OperationsRouterV51:
             chat_id=eff_chat_id,
             mode=mode,
         )
+        loaded_context = None
         t_ctx0 = time.monotonic()
         try:
             working_ctx = self.working_context_store.load_context(
@@ -933,6 +952,7 @@ class OperationsRouterV51:
                 bot_id=bot_id,
                 chat_id=eff_chat_id,
             )
+            loaded_context = working_ctx
         except Exception:
             working_ctx = WorkingContextV51(
                 principal_id=eff_principal_id,
@@ -1038,7 +1058,7 @@ class OperationsRouterV51:
                 channel=channel,
                 bot_id=bot_id,
                 chat_id=eff_chat_id,
-                user_text=clean,
+                user_text=raw_admin_text,
                 assistant_text=brief_reply,
                 topic="admin_briefing",
                 time_scope=turn_constraints["time_scope"],
@@ -1100,7 +1120,7 @@ class OperationsRouterV51:
                 channel=channel,
                 bot_id=bot_id,
                 chat_id=eff_chat_id,
-                user_text=clean,
+                user_text=raw_admin_text,
                 assistant_text=hist["summary_vi"],
                 topic="work_history",
                 time_scope=turn_constraints["time_scope"],
@@ -1168,6 +1188,40 @@ class OperationsRouterV51:
                 status="OK" if cnt_n else "EMPTY",
                 data={"pending_count": cnt_n, "count_only": True},
             ).to_contract_dict()
+            cnt_items = self._extract_presented_items_from_data({"requests": pending_rows})
+            for ci in cnt_items:
+                ci.presentation_status = "HIDDEN"
+            cnt_req_ids = [str(r.get("id")) for r in pending_rows if r.get("id")]
+            cnt_focus = (
+                {
+                    "kind": "SSH_REQUEST",
+                    "entity_id": cnt_items[0].entity_id,
+                    "label": cnt_items[0].label,
+                    "actor_or_member": cnt_items[0].actor_or_member,
+                    "host_id": cnt_items[0].host_id,
+                }
+                if len(cnt_items) == 1
+                else None
+            )
+            resp_ver = self._persist_working_context(
+                principal_id=eff_principal_id,
+                channel=channel,
+                bot_id=bot_id,
+                chat_id=eff_chat_id,
+                user_text=raw_admin_text,
+                assistant_text=cnt_reply,
+                topic="ssh_requests",
+                initial_context=loaded_context,
+                mentioned_requests=cnt_req_ids,
+                presented_items=[],
+                hidden_items=cnt_items,
+                time_scope=turn_constraints["time_scope"],
+                constraint_flags=turn_constraints["constraint_flags"],
+                focused_entity=cnt_focus,
+                last_query_domain="ssh_requests",
+                update_focus_fields=True,
+                evidence_refs=[ev_cnt["evidence_id"]],
+            )
             return self._build_response(
                 req_id=req_id,
                 now_iso=now_iso,
@@ -1190,6 +1244,7 @@ class OperationsRouterV51:
                 extra={
                     "evidence": [ev_cnt],
                     "evidence_refs": [ev_cnt["evidence_id"]],
+                    "response_version": resp_ver,
                     "latency_breakdown_ms": _make_latency_breakdown(context_load_ms=context_load_ms),
                 },
             )
@@ -1232,7 +1287,7 @@ class OperationsRouterV51:
                 channel=channel,
                 bot_id=bot_id,
                 chat_id=eff_chat_id,
-                user_text=clean,
+                user_text=raw_admin_text,
                 assistant_text=sys_reply,
                 topic="system_status_report",
                 time_scope=turn_constraints["time_scope"],
@@ -1288,14 +1343,21 @@ class OperationsRouterV51:
                 status="OK",
                 data=gpu_rep,
             ).to_contract_dict()
-            gpu_items = self._extract_presented_items_from_data(
-                {"incidents": gpu_rep.get("active_gpu_incidents")}
-            )
+            gpu_items = self._extract_presented_items_from_data(gpu_rep)
+            if not gpu_items:
+                gpu_items = self._extract_presented_items_from_data(
+                    {"incidents": gpu_rep.get("active_gpu_incidents")}
+                )
             gpu_users: List[str] = []
+            for mem in (gpu_rep.get("usage_summary") or {}).get("members") or []:
+                if isinstance(mem, dict) and mem.get("username") and str(mem["username"]) != "unknown":
+                    u_m = str(mem["username"]).lstrip("@").strip()
+                    if u_m and u_m not in gpu_users:
+                        gpu_users.append(u_m)
             for proc in gpu_rep.get("gpu_processes") or []:
                 if isinstance(proc, dict):
                     u_p = str(proc.get("member_id") or proc.get("username") or proc.get("user") or "").lstrip("@").strip()
-                    if u_p and u_p not in gpu_users:
+                    if u_p and u_p != "unknown" and u_p not in gpu_users:
                         gpu_users.append(u_p)
             gpu_hosts: List[str] = []
             for g_it in gpu_rep.get("gpus") or []:
@@ -1305,12 +1367,18 @@ class OperationsRouterV51:
                         gpu_hosts.append(gh)
             if not gpu_hosts:
                 gpu_hosts = ["workstation"]
+            gpu_focus, gpu_metric, gpu_domain = self._derive_turn_focus_and_domain(
+                user_text=raw_admin_text,
+                trace_items=gpu_items,
+                tool_traces=[{"tool": "inspect_gpu_workloads", "status": "OK", "data": gpu_rep}],
+                scoped_context={},
+            )
             resp_ver = self._persist_working_context(
                 principal_id=eff_principal_id,
                 channel=channel,
                 bot_id=bot_id,
                 chat_id=eff_chat_id,
-                user_text=clean,
+                user_text=raw_admin_text,
                 assistant_text=gpu_rep["summary_vi"],
                 topic="gpu_workload_inspection",
                 time_scope=turn_constraints["time_scope"],
@@ -1319,6 +1387,10 @@ class OperationsRouterV51:
                 mentioned_members=gpu_users,
                 presented_items=gpu_items if gpu_items else None,
                 evidence_refs=[ev_gpu["evidence_id"]],
+                focused_entity=gpu_focus,
+                active_metric=gpu_metric,
+                last_query_domain=gpu_domain,
+                update_focus_fields=True,
             )
             return self._build_response(
                 req_id=req_id,
@@ -1347,6 +1419,43 @@ class OperationsRouterV51:
                     "response_version": resp_ver,
                     "latency_breakdown_ms": _make_latency_breakdown(context_load_ms=context_load_ms),
                 },
+            )
+
+        if det_intent == "PENDING_SSH_OVERVIEW":
+            req_detail = detect_requested_detail_level(clean, intent_type="SSH_REQUEST_VIEW", channel=channel)
+            req_style = classify_response_style(clean)
+            pending_rows, used_req_src, mram_svc = self._load_ssh_requests(
+                include_details=True,
+                broader=False,
+                detail_level=req_detail,
+            )
+            return self._respond_with_ssh_requests_view(
+                matched_reqs=[dict(r) for r in pending_rows][:10],
+                pending_count=len(pending_rows),
+                used_req_src=used_req_src,
+                mram_svc=mram_svc,
+                req_detail=req_detail,
+                req_style=req_style,
+                intent_name="PENDING_SSH_OVERVIEW",
+                topic="ssh_requests",
+                requested_outcome="Kiểm tra danh sách đơn xin cấp SSH đang chờ duyệt",
+                empty_reply="Dạ Sếp, hiện chưa có đơn xin cấp SSH nào đang chờ xét duyệt ạ.",
+                req_id=req_id,
+                now_iso=now_iso,
+                runtime_name=runtime_name,
+                mode=mode,
+                sess=sess,
+                channel=channel,
+                eff_principal_id=eff_principal_id,
+                bot_id=bot_id,
+                eff_chat_id=eff_chat_id,
+                raw_admin_text=raw_admin_text,
+                turn_constraints=turn_constraints,
+                loaded_context=loaded_context,
+                context_load_ms=context_load_ms,
+                latency_breakdown=_make_latency_breakdown(context_load_ms=context_load_ms),
+                tool_name="list_access_requests",
+                extra_data={"query": clean, "pending_count": len(pending_rows)},
             )
 
         if det_intent == "SINGLE_APPLICANT_SSH_VIEW":
@@ -1382,113 +1491,33 @@ class OperationsRouterV51:
                 )
                 matched_reqs = [dict(r) for r in broader_rows if _matches_applicant(r)][:3]
 
-            enriched_reqs: List[Dict[str, Any]] = []
-            for mr in matched_reqs:
-                rid = str(mr.get("id") or "")
-                if rid and mram_svc is not None:
-                    detail_fn = getattr(mram_svc, "get_request_detail", None) or getattr(mram_svc, "get_request", None)
-                    if callable(detail_fn):
-                        try:
-                            full_mr = detail_fn(rid)
-                            if isinstance(full_mr, dict) and full_mr.get("id"):
-                                enriched_reqs.append(full_mr)
-                                continue
-                        except Exception:
-                            pass
-                enriched_reqs.append(mr)
-            matched_reqs = enriched_reqs
-
-            if matched_reqs:
-                snap_req: Dict[str, Any] = {}
-                if self.telemetry is not None:
-                    try:
-                        snap_req = dict(self.telemetry.collect_snapshot() or {})
-                    except Exception:
-                        snap_req = {}
-                all_incs_req: List[Dict[str, Any]] = []
-                if self.incident_engine is not None and hasattr(self.incident_engine, "list_incidents"):
-                    try:
-                        all_incs_req = list(self.incident_engine.list_incidents(limit=50) or [])
-                    except Exception:
-                        all_incs_req = []
-                lsvc_req = self.service_context.get("labops_service")
-                live_allocs_req: List[Dict[str, Any]] = []
-                if lsvc_req is not None and hasattr(lsvc_req, "get_gpu_account_allocations"):
-                    try:
-                        live_allocs_req = list(lsvc_req.get_gpu_account_allocations() or [])
-                    except Exception:
-                        live_allocs_req = []
-                support_one = build_ssh_requests_decision_support(
-                    requests=matched_reqs,
-                    fleet_snapshot=snap_req,
-                    active_incidents=all_incs_req,
-                    gpu_allocations=live_allocs_req,
-                )
-                req_reply = format_pending_ssh_requests_reply(
-                    decision_support=support_one,
-                    detail_level=req_detail,  # type: ignore[arg-type]
-                    response_style=req_style,  # type: ignore[arg-type]
-                )
-                req_items = self._extract_presented_items_from_data({"requests": matched_reqs})
-                req_members: List[str] = []
-                for mr in matched_reqs:
-                    unm = str(mr.get("username") or "").lstrip("@").strip()
-                    if unm and unm not in req_members:
-                        req_members.append(unm)
-            else:
-                req_items = []
-                req_members = []
-                req_reply = f"Dạ Sếp, hiện em không tìm thấy đơn xin cấp SSH nào khớp với '{req_cand}' (hiện có {len(pending_rows)} đơn chờ duyệt) ạ."
-
-            ev_req = build_tool_evidence_v51(
-                tool="get_access_request_profile",
-                source=used_req_src,
-                observed_at=now_iso,
-                freshness="FRESH",
-                status="OK" if matched_reqs else "EMPTY",
-                data={"query": req_cand, "matched_count": len(matched_reqs), "requests": matched_reqs},
-            ).to_contract_dict()
-            resp_ver = self._persist_working_context(
-                principal_id=eff_principal_id,
-                channel=channel,
-                bot_id=bot_id,
-                chat_id=eff_chat_id,
-                user_text=clean,
-                assistant_text=req_reply,
+            return self._respond_with_ssh_requests_view(
+                matched_reqs=matched_reqs,
+                pending_count=len(pending_rows),
+                used_req_src=used_req_src,
+                mram_svc=mram_svc,
+                req_detail=req_detail,
+                req_style=req_style,
+                intent_name="SINGLE_APPLICANT_SSH_VIEW",
                 topic="single_ssh_request_view",
-                time_scope=turn_constraints["time_scope"],
-                constraint_flags=turn_constraints["constraint_flags"],
-                mentioned_members=req_members,
-                presented_items=req_items if req_items else None,
-                evidence_refs=[ev_req["evidence_id"]],
-            )
-            return self._build_response(
+                requested_outcome=f"Tra cứu hồ sơ đơn xin SSH của {req_cand}",
+                empty_reply=f"Dạ Sếp, hiện em không tìm thấy đơn xin cấp SSH nào khớp với '{req_cand}' (hiện có {len(pending_rows)} đơn chờ duyệt) ạ.",
                 req_id=req_id,
                 now_iso=now_iso,
-                reply=req_reply,
-                intent="SINGLE_APPLICANT_SSH_VIEW",
-                status="SUCCEEDED",
-                goals=[
-                    TaskGoalV51(
-                        goal_id="g1",
-                        requested_outcome=f"Tra cứu hồ sơ đơn xin SSH của {req_cand}",
-                        status="READ_OK",
-                        evidence_refs=[ev_req["evidence_id"]],
-                    )
-                ],
                 runtime_name=runtime_name,
                 mode=mode,
-                session_id=sess.session_id,
-                ai_used=False,
+                sess=sess,
                 channel=channel,
-                detail_level=req_detail,
-                extra={
-                    "requests": matched_reqs,
-                    "evidence": [ev_req],
-                    "evidence_refs": [ev_req["evidence_id"]],
-                    "response_version": resp_ver,
-                    "latency_breakdown_ms": _make_latency_breakdown(context_load_ms=context_load_ms),
-                },
+                eff_principal_id=eff_principal_id,
+                bot_id=bot_id,
+                eff_chat_id=eff_chat_id,
+                raw_admin_text=raw_admin_text,
+                turn_constraints=turn_constraints,
+                loaded_context=loaded_context,
+                context_load_ms=context_load_ms,
+                latency_breakdown=_make_latency_breakdown(context_load_ms=context_load_ms),
+                tool_name="get_access_request_profile",
+                extra_data={"query": req_cand, "matched_count": len(matched_reqs)},
             )
 
         # 4. Out-of-Scope Rejection (`SEED-005`, `SEED-007`)
@@ -1542,7 +1571,10 @@ class OperationsRouterV51:
             )
 
         # 6. Hesitation, Modification, Bounded Natural Confirmation (`§10`) & Plain Chat Consent Block (`SEED-019`, `SEED-020`)
-        cleaned_confirm = re.sub(r"[^a-z0-9\s]", " ", norm).strip()
+        from app.services.assistant_v5.runtime.admin_intents import _decision_prefix, ssh_decision_operation
+        admin_ssh_op = ssh_decision_operation(raw_admin_text)
+        decision_prefix_norm = normalize_vi_text(_decision_prefix(clean)) if admin_ssh_op else norm
+        cleaned_confirm = re.sub(r"[^a-z0-9\s]", " ", decision_prefix_norm).strip()
         has_hesitation = (
             "plan51" not in norm
             and not re.search(r"\btai khoan\b", cleaned_confirm)
@@ -1570,7 +1602,9 @@ class OperationsRouterV51:
                     ai_used=False,
                 )
 
-        if re.search(r"\b(chi duyet|duyet rieng|chi cap)\b", cleaned_confirm):
+        if re.search(r"\b(chi duyet|duyet rieng|chi cap)\b", cleaned_confirm) and not any(
+            p in cleaned_confirm for p in ("chi cap ssh", "khong cap gpu", "khong kem gpu")
+        ):
             pending_chat = [
                 p for p in list_v51_plans(self.db, limit=15, state="PENDING_CONFIRMATION")
                 if not p.get("chat_id") or p.get("chat_id") == eff_chat_id
@@ -1665,8 +1699,9 @@ class OperationsRouterV51:
                         "step_id": "step-narrowed-1",
                         "operation": "approve_ssh_request",
                         "target_id": narrow_target_id,
-                        "parameters": {"reason": "Admin thu hẹp phạm vi duyệt còn 1 đơn (chờ xác nhận Dashboard)"},
+                        "parameters": {"reason": ""},
                     }
+                    narrow_reason = str((new_step.get("parameters") or {}).get("reason") or "")
                     new_plan = self.plan_validator.create_immutable_plan(
                         principal=principal,
                         request_id=req_id,
@@ -1674,7 +1709,7 @@ class OperationsRouterV51:
                         impact_summary=f"Thu hẹp phạm vi: chỉ phê duyệt {lbl}",
                         session_id=sess.session_id,
                         chat_id=eff_chat_id,
-                        reason=clean,
+                        reason=narrow_reason,
                         shadow_preview_only=(mode == "shadow"),
                         user_constraints=dict(turn_constraints["constraint_flags"]),
                     )
@@ -1698,7 +1733,7 @@ class OperationsRouterV51:
                             channel=channel,
                             bot_id=bot_id,
                             chat_id=eff_chat_id,
-                            user_text=clean,
+                            user_text=raw_admin_text,
                             assistant_text=scope_reply,
                             topic="approval_narrowed",
                             time_scope=turn_constraints["time_scope"],
@@ -1818,6 +1853,87 @@ class OperationsRouterV51:
             )
 
         if _is_plain_confirm_phrase(cleaned_confirm):
+            if str(channel or "").lower() == "zalo" and eff_chat_id and mode in {"active", "active_approved"}:
+                from sqlalchemy import select as _sa_select
+                from app.db.models import V4ActionProposalRecord as _V4Prop
+
+                _now_utc = datetime.now(timezone.utc)
+
+                def _to_utc(dt: Any) -> datetime:
+                    if dt is None:
+                        return _now_utc
+                    return dt.replace(tzinfo=timezone.utc) if getattr(dt, "tzinfo", None) is None else dt.astimezone(timezone.utc)
+
+                with self.db.session_scope() as _s:
+                    _all_rows = (
+                        _s.execute(
+                            _sa_select(_V4Prop)
+                            .where(
+                                _V4Prop.unit_kind == "PLAN_V51",
+                                _V4Prop.actor_id == principal.username,
+                                _V4Prop.chat_id == eff_chat_id,
+                                _V4Prop.state == "PENDING_CONFIRMATION",
+                            )
+                            .order_by(_V4Prop.created_at.desc())
+                        )
+                        .scalars()
+                        .all()
+                    )
+                _rows = [r for r in _all_rows if _to_utc(r.expires_at) > _now_utc]
+                _stop_rows = [
+                    r for r in _rows
+                    if str(r.action_type or "").lower() == "stop_process"
+                    or (
+                        bool((r.canonical_args_json or {}).get("steps"))
+                        and all(str(st.get("operation") or "").lower() == "stop_process" for st in (r.canonical_args_json or {}).get("steps") or [])
+                    )
+                ]
+                if len(_stop_rows) >= 1 and len(_rows) == len(_stop_rows):
+                    _target_stop = _stop_rows[0]
+                    nat_res = try_bound_natural_confirmation(
+                        db_manager=self.db,
+                        principal=principal,
+                        channel=channel,
+                        bot_id=bot_id,
+                        chat_id=eff_chat_id,
+                        inbound_event_id=inbound_event_id,
+                        quote_text=clean,
+                        explicit_plan_id=_target_stop.action_id,
+                        service_context=self.service_context,
+                        task_service=self.tasks,
+                        incident_engine=self.incident_engine,
+                        broker=self.broker,
+                    )
+                    nat_st = str(nat_res.get("status") or "").upper()
+                    if nat_st in {"EXECUTED", "PARTIAL"}:
+                        return self._build_response(
+                            req_id=req_id,
+                            now_iso=now_iso,
+                            reply=str(nat_res.get("summary_vi") or f"✅ Đã xác nhận và thực thi phương án `{_target_stop.action_id}`."),
+                            intent="NATURAL_CONFIRMATION_EXECUTED",
+                            status="SUCCEEDED" if nat_st == "EXECUTED" else "PARTIAL_SUCCESS",
+                            goals=[TaskGoalV51(goal_id="g1", requested_outcome=clean, status="VERIFIED" if nat_st == "EXECUTED" else "FAILED")],
+                            proposal_id=_target_stop.action_id,
+                            execution_id=nat_res.get("operation_id"),
+                            runtime_name=runtime_name,
+                            mode=mode,
+                            session_id=sess.session_id,
+                            ai_used=False,
+                            extra={"execution": nat_res},
+                        )
+                    return self._build_response(
+                        req_id=req_id,
+                        now_iso=now_iso,
+                        reply=str(nat_res.get("message") or "Không thể xác nhận phương án qua chat; mời Sếp thao tác trên Dashboard ạ."),
+                        intent="NATURAL_CONFIRMATION_BLOCKED",
+                        status="BLOCKED",
+                        goals=[TaskGoalV51(goal_id="g1", requested_outcome=clean, status="BLOCKED", blocker=str(nat_res.get("error_code") or "CONFIRM_BLOCKED"))],
+                        proposal_id=_target_stop.action_id,
+                        runtime_name=runtime_name,
+                        mode=mode,
+                        session_id=sess.session_id,
+                        ai_used=False,
+                    )
             pending = list_v51_plans(self.db, limit=5, state="PENDING_CONFIRMATION")
             ids_txt = ", ".join(f"`{p['plan_id']}`" for p in pending[:5])
             hint = f" ({ids_txt})" if ids_txt else ""
@@ -1890,13 +2006,14 @@ class OperationsRouterV51:
             mentioned_members.append(m_u)
 
         known_hosts: List[str] = ["workstation", "track"]
-        try:
-            if self.telemetry is not None:
-                snap_h = [str(h.get("host_id")) for h in (self.telemetry.collect_snapshot().get("hosts") or []) if h.get("host_id")]
-                if snap_h:
-                    known_hosts = snap_h
-        except Exception:
-            pass
+        if any(p in norm for p in ("may kia", "server kia", "host kia", "node kia", "may vua noi", "server vua noi", "node vua noi", "rack", "track", "workstation")):
+            try:
+                if self.telemetry is not None:
+                    snap_h = [str(h.get("host_id")) for h in (self.telemetry.collect_snapshot().get("hosts") or []) if h.get("host_id")]
+                    if snap_h:
+                        known_hosts = snap_h
+            except Exception:
+                pass
 
         last_op_status = sess.last_operation_status
         last_op_id = sess.last_operation_id
@@ -1923,8 +2040,9 @@ class OperationsRouterV51:
 
         turn_detail_level = detect_requested_detail_level(clean, channel=channel)
         turn_response_style = classify_response_style(clean)
+        followup_query_text = _decision_prefix(clean) if admin_ssh_op else clean
         followup = resolve_followup_reference(
-            text=clean,
+            text=followup_query_text,
             recent_entities=sess.recent_entities,
             known_hosts=known_hosts,
             last_operation_status=last_op_status,
@@ -1934,6 +2052,14 @@ class OperationsRouterV51:
             "user_constraints": dict(turn_constraints["constraint_flags"]),
             "time_scope": turn_constraints["time_scope"],
             "canonical_entity_refs": dict(working_ctx.canonical_entity_refs),
+            "focused_entity": dict(working_ctx.focused_entity) if isinstance(working_ctx.focused_entity, dict) else None,
+            "active_metric": working_ctx.active_metric,
+            "last_query_domain": working_ctx.last_query_domain,
+            "last_presented_items": [it.model_dump(mode="json") for it in (working_ctx.last_presented_items or [])[:10]],
+            "raw_admin_input": raw_admin_text,
+            "last_admin_reason": working_ctx.last_admin_reason,
+            "pending_admin_ssh_text": working_ctx.pending_admin_ssh_text,
+            "recent_turns": list(working_ctx.recent_turns or [])[-4:],
             "working_context_summary": working_ctx.bounded_summary,
             "session_summary": working_ctx.bounded_summary,
             "detail_level": turn_detail_level,
@@ -1955,7 +2081,7 @@ class OperationsRouterV51:
                     channel=channel,
                     bot_id=bot_id,
                     chat_id=eff_chat_id,
-                    user_text=clean,
+                    user_text=raw_admin_text,
                     assistant_text=rec_res["summary_vi"],
                     topic="reconcile_execution",
                     time_scope=turn_constraints["time_scope"],
@@ -1984,7 +2110,7 @@ class OperationsRouterV51:
                 channel=channel,
                 bot_id=bot_id,
                 chat_id=eff_chat_id,
-                user_text=clean,
+                user_text=raw_admin_text,
                 assistant_text=followup["message"],
                 topic="reconcile_execution",
                 time_scope=turn_constraints["time_scope"],
@@ -2012,7 +2138,7 @@ class OperationsRouterV51:
                 channel=channel,
                 bot_id=bot_id,
                 chat_id=eff_chat_id,
-                user_text=clean,
+                user_text=raw_admin_text,
                 assistant_text=followup["message"],
                 topic="followup_clarify",
                 time_scope=turn_constraints["time_scope"],
@@ -2042,9 +2168,11 @@ class OperationsRouterV51:
                 scoped_ctx["resolved_host"] = ftarget
             elif fkind == "MEMBER":
                 scoped_ctx["resolved_member"] = ftarget
-            elif fkind in {"SSH_REQUEST", "INCIDENT", "JOB", "GPU_PROCESS", "PLAN", "TASK"}:
+            elif fkind in {"SSH_REQUEST", "INCIDENT", "JOB", "GPU_PROCESS", "PROCESS", "PLAN", "TASK"}:
                 scoped_ctx["resolved_entity_id"] = ftarget
                 scoped_ctx["resolved_entity_type"] = fkind
+                if followup.get("pid") is not None:
+                    scoped_ctx["resolved_pid"] = followup.get("pid")
                 if followup.get("actor_or_member"):
                     scoped_ctx["resolved_member"] = str(followup["actor_or_member"])
                 if followup.get("host_id"):
@@ -2061,6 +2189,60 @@ class OperationsRouterV51:
                 mentioned_members.append(str(scoped_ctx["resolved_member"]))
             if scoped_ctx.get("resolved_host") and scoped_ctx["resolved_host"] not in mentioned_hosts:
                 mentioned_hosts.append(str(scoped_ctx["resolved_host"]))
+
+            # Direct fast-path for explicit SSH request detail expansion ("Cho tôi xem chi tiết")
+            if (
+                followup.get("resolution_type") in {"DETAIL_FOCUS_REF", "DETAIL_SINGULAR_REF", "GROUP"}
+                and fkind == "SSH_REQUEST"
+                and any(p in norm for p in ("chi tiet", "xem them"))
+            ):
+                wanted_ids = [str(x) for x in (followup.get("target_ids") or ([ftarget] if ftarget else [])) if x]
+                pending_rows, used_req_src, mram_svc = self._load_ssh_requests(
+                    include_details=True,
+                    broader=True,
+                    detail_level="L3_TECHNICAL_AUDIT",
+                )
+                by_id = {str(r.get("id")): dict(r) for r in pending_rows if r.get("id")}
+                matched_reqs = [by_id[rid] for rid in wanted_ids if rid in by_id]
+                if not matched_reqs and mram_svc is not None:
+                    det_fn = getattr(mram_svc, "get_request_detail", None) or getattr(mram_svc, "get_request", None)
+                    if callable(det_fn):
+                        for rid in wanted_ids:
+                            try:
+                                rec = det_fn(rid)
+                                if isinstance(rec, dict) and rec.get("id"):
+                                    matched_reqs.append(rec)
+                            except Exception:
+                                pass
+                if matched_reqs:
+                    return self._respond_with_ssh_requests_view(
+                        matched_reqs=matched_reqs,
+                        pending_count=len(pending_rows),
+                        used_req_src=used_req_src,
+                        mram_svc=mram_svc,
+                        req_detail="L2_OPERATIONAL",
+                        req_style="COMPARISON_AND_REVIEW",
+                        intent_name="SINGLE_APPLICANT_SSH_VIEW",
+                        topic="ssh_requests",
+                        requested_outcome="Xem chi tiết đơn xin cấp SSH vừa liệt kê",
+                        empty_reply="Dạ Sếp, hiện chưa tìm thấy chi tiết đơn SSH vừa nêu trên hệ thống.",
+                        req_id=req_id,
+                        now_iso=now_iso,
+                        runtime_name=runtime_name,
+                        mode=mode,
+                        sess=sess,
+                        channel=channel,
+                        eff_principal_id=eff_principal_id,
+                        bot_id=bot_id,
+                        eff_chat_id=eff_chat_id,
+                        raw_admin_text=raw_admin_text,
+                        turn_constraints=turn_constraints,
+                        loaded_context=loaded_context,
+                        context_load_ms=context_load_ms,
+                        latency_breakdown=_make_latency_breakdown(context_load_ms=context_load_ms),
+                        tool_name="get_access_status",
+                        extra_data={"query": clean, "matched_count": len(matched_reqs)},
+                    )
 
         # 8. Dispatch to Active RuntimeAdapter (Native B or ZeroClaw C)
         t_dispatch_mono = time.monotonic()
@@ -2190,11 +2372,7 @@ class OperationsRouterV51:
         created_plan: Optional[Dict[str, Any]] = None
         created_plans: List[Dict[str, Any]] = []
         routine_executions: List[Dict[str, Any]] = []
-        reply_text = sanitize_assistant_reply_for_channel(
-            turn_res.answer_draft,
-            detail_level=turn_detail_level,  # type: ignore[arg-type]
-            channel=channel,
-        )
+        reply_text = str(turn_res.answer_draft or "")
         if turn_res.plan_candidates and mode != "read_only":
             if turn_constraints["read_only_turn"]:
                 reply_text = "Dạ Sếp đã yêu cầu chỉ kiểm tra, không sửa đổi hệ thống ở lượt này nên em đã bỏ qua mọi đề xuất ghi ạ."
@@ -2203,7 +2381,20 @@ class OperationsRouterV51:
                     cand_steps = list(cand.get("steps") or [])
                     if not cand_steps:
                         continue
-                    cand_reason = str(cand.get("reason") or clean)
+                    has_ssh_step = any(
+                        str(st.get("operation") or "").strip().lower()
+                        in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"}
+                        for st in cand_steps
+                    )
+                    cand_reason = (
+                        str(
+                            cand.get("reason")
+                            if cand.get("reason") is not None
+                            else (cand_steps[0].get("parameters") or {}).get("reason") or ""
+                        )
+                        if has_ssh_step
+                        else str(cand.get("reason") or clean)
+                    )
                     all_auto_routine = all(
                         classify_autonomy_tier(str(st.get("operation") or "")) == "AUTO_ROUTINE" for st in cand_steps
                     )
@@ -2224,21 +2415,31 @@ class OperationsRouterV51:
                         continue
 
                     # Verify if cand_steps contains unrelated standalone steps without depends_on across different operations/targets
-                    has_explicit_deps = any(bool(st.get("depends_on")) for st in cand_steps)
+                    has_explicit_deps = bool(cand.get("bundle_single_approval")) or any(bool(st.get("depends_on")) for st in cand_steps)
                     # Always split independent mutations without explicit workflow dependencies into separate approvals (`§11`), even if same target_id
                     step_groups: List[List[Dict[str, Any]]] = (
                         [[st] for st in cand_steps] if (len(cand_steps) > 1 and not has_explicit_deps) else [cand_steps]
                     )
 
                     for grp_steps in step_groups:
+                        grp_ssh = bool(grp_steps) and all(
+                            str(st.get("operation") or "").strip().lower()
+                            in {"approve_ssh_request", "reject_ssh_request", "request_info_ssh_request"}
+                            for st in grp_steps
+                        )
+                        grp_reason = (
+                            str((grp_steps[0].get("parameters") or {}).get("reason") or "")
+                            if grp_ssh
+                            else cand_reason
+                        )
                         p_res = self.plan_validator.create_immutable_plan(
                             principal=principal,
                             request_id=req_id,
                             raw_steps=grp_steps,
-                            impact_summary=cand_reason,
+                            impact_summary=grp_reason or clean,
                             session_id=sess.session_id,
                             chat_id=eff_chat_id,
-                            reason=cand_reason,
+                            reason=grp_reason,
                             shadow_preview_only=(mode == "shadow"),
                             user_constraints=dict(scoped_ctx.get("user_constraints") or {}),
                         )
@@ -2247,16 +2448,26 @@ class OperationsRouterV51:
                             if created_plan is None:
                                 created_plan = p_res
                             tgt_lbl = grp_steps[0].get("target_id") if grp_steps else ""
+                            is_zalo_stop = (
+                                str(channel or "").lower() == "zalo"
+                                and bool(grp_steps)
+                                and all(str(st.get("operation") or "").lower() == "stop_process" for st in grp_steps)
+                            )
+                            confirm_suffix = (
+                                " — Trả lời `XÁC NHẬN` / `ĐỒNG Ý` ngay tại đây (hoặc duyệt trên Dashboard)."
+                                if is_zalo_stop
+                                else " — Mời Sếp xác nhận 1 lần trên Dashboard để thực thi."
+                            )
                             if f"`{p_res['plan_id']}`" not in reply_text:
                                 if turn_detail_level == "L3_TECHNICAL_AUDIT":
                                     reply_text += (
                                         f"\n🆔 Mã phương án `{tgt_lbl}`: `{p_res['plan_id']}`"
-                                        + (" (Shadow preview)" if mode == "shadow" else " — Mời Sếp xác nhận trên Dashboard.")
+                                        + (" (Shadow preview)" if mode == "shadow" else confirm_suffix)
                                     )
                                 elif len(created_plans) == 1:
                                     reply_text += (
                                         f"\n🆔 Mã phương án: `{p_res['plan_id']}`"
-                                        + (" (Shadow preview)" if mode == "shadow" else " — Mời Sếp xác nhận 1 lần trên Dashboard để thực thi.")
+                                        + (" (Shadow preview)" if mode == "shadow" else confirm_suffix)
                                     )
                         elif p_res.get("status") in {"BLOCKED", "ERROR"} and not created_plans:
                             reply_text = str(p_res.get("message") or reply_text)
@@ -2287,7 +2498,22 @@ class OperationsRouterV51:
         else:
             overall_status = "SUCCEEDED"
 
-        trace_items = self._extract_presented_items_from_traces(turn_res.tool_traces)
+        is_ssh_scoped_turn = (
+            str(scoped_ctx.get("resolved_entity_type") or "").upper() == "SSH_REQUEST"
+            or (
+                str(working_ctx.last_query_domain or "") == "ssh_requests"
+                and any(p in norm for p in ("ban nay", "ban ay", "don nay", "don do", "ho so nay", "cap gpu"))
+            )
+        ) and not any(k in norm for k in ("trong 24", "7 ngay", "tien trinh", "process", "ai dang chay"))
+        pref_procs_router = bool(
+            scoped_ctx.get("resolved_member")
+            or any(k in norm for k in ("tien trinh", "process", "dang chay gi", "chay gi"))
+        )
+        trace_items = self._extract_presented_items_from_traces(
+            turn_res.tool_traces,
+            prefer_processes=pref_procs_router,
+            prefer_ssh=is_ssh_scoped_turn,
+        )
         trace_hidden: List[PresentedItemRef] = []
         if trace_items:
             trace_items, trace_hidden = self._reconcile_presented_items_with_reply(
@@ -2307,13 +2533,25 @@ class OperationsRouterV51:
             tool_traces=turn_res.tool_traces,
             reply_text=reply_text,
         )
+        turn_focus, turn_metric, turn_domain = self._derive_turn_focus_and_domain(
+            user_text=raw_admin_text,
+            trace_items=trace_items,
+            tool_traces=turn_res.tool_traces,
+            scoped_context=scoped_ctx,
+        )
+        missing_admin_reason = (
+            admin_ssh_op in {"reject_ssh_request", "request_info_ssh_request"}
+            and any(isinstance(g, dict) and g.get("blocker") == "MISSING_REASON" for g in (turn_res.goal_ledger or []))
+        )
+        if missing_admin_reason and turn_focus is None and isinstance(working_ctx.focused_entity, dict):
+            turn_focus = dict(working_ctx.focused_entity)
         last_rtn_exec = next((r for r in reversed(routine_executions) if r.get("operation_id")), None)
         resp_ver = self._persist_working_context(
             principal_id=eff_principal_id,
             channel=channel,
             bot_id=bot_id,
             chat_id=eff_chat_id,
-            user_text=clean,
+            user_text=raw_admin_text,
             assistant_text=reply_text,
             topic="operations_turn",
             time_scope=turn_constraints["time_scope"],
@@ -2326,6 +2564,10 @@ class OperationsRouterV51:
             created_plans=created_plans,
             evidence_refs=list(turn_res.evidence_refs),
             last_execution_ref={"operation_id": last_rtn_exec["operation_id"], "status": last_rtn_exec["status"]} if last_rtn_exec else None,
+            focused_entity=turn_focus,
+            active_metric=turn_metric,
+            last_query_domain=turn_domain,
+            update_focus_fields=True,
         )
 
         return self._build_response(
@@ -2414,20 +2656,29 @@ class OperationsRouterV51:
         omitted: List[PresentedItemRef] = []
         for orig_idx, it in enumerate(items):
             needles: List[str] = []
-            fname = str((it.metadata or {}).get("full_name") or "").strip()
-            if fname:
-                needles.append(normalize_vi_text(fname))
-            if it.actor_or_member:
-                needles.append(normalize_vi_text(it.actor_or_member))
-            if it.entity_id:
-                needles.append(normalize_vi_text(it.entity_id))
-            if it.label:
-                lbl_s = str(it.label).strip()
-                needles.append(normalize_vi_text(lbl_s[:36]))
-                if "(" in lbl_s:
-                    prefix = normalize_vi_text(lbl_s.split("(", 1)[0].strip())
-                    if len(prefix) >= 4:
-                        needles.append(prefix)
+            if it.entity_type == "GPU_PROCESS":
+                if it.pid is not None:
+                    needles.extend([f"pid {it.pid}", f"pid: {it.pid}", str(it.pid)])
+                if it.entity_id:
+                    needles.append(normalize_vi_text(it.entity_id))
+                if it.label:
+                    lbl_s = str(it.label).strip()
+                    needles.append(normalize_vi_text(lbl_s[:36]))
+            else:
+                fname = str((it.metadata or {}).get("full_name") or "").strip()
+                if fname:
+                    needles.append(normalize_vi_text(fname))
+                if it.actor_or_member:
+                    needles.append(normalize_vi_text(it.actor_or_member))
+                if it.entity_id:
+                    needles.append(normalize_vi_text(it.entity_id))
+                if it.label:
+                    lbl_s = str(it.label).strip()
+                    needles.append(normalize_vi_text(lbl_s[:36]))
+                    if "(" in lbl_s:
+                        prefix = normalize_vi_text(lbl_s.split("(", 1)[0].strip())
+                        if len(prefix) >= 4:
+                            needles.append(prefix)
             positions = [low_rep.find(nd) for nd in needles if nd and low_rep.find(nd) >= 0]
             if positions:
                 positioned.append((min(positions), orig_idx, it))
@@ -2512,7 +2763,7 @@ class OperationsRouterV51:
         return bool(applied_box["ok"])
 
     @classmethod
-    def _extract_presented_items_from_data(cls, data: Any) -> List[PresentedItemRef]:
+    def _extract_presented_items_from_data(cls, data: Any, *, prefer_processes: bool = False) -> List[PresentedItemRef]:
         if not isinstance(data, dict):
             return []
         raw_pi = data.get("presented_items")
@@ -2560,6 +2811,71 @@ class OperationsRouterV51:
         )
         _append_bucket(data.get("open_incidents") or data.get("incidents"), "INCIDENT", ("incident_id", "id"))
         _append_bucket(data.get("actionable_tasks_reminders") or data.get("tasks"), "TASK", ("task_id", "id"))
+        usage_mem = (data.get("usage_summary") or {}).get("members") if isinstance(data.get("usage_summary"), dict) else None
+
+        def _append_procs() -> None:
+            proc_rows = data.get("processes") if isinstance(data.get("processes"), list) else data.get("gpu_processes")
+            if isinstance(proc_rows, list):
+                for entry in proc_rows:
+                    if len(out) >= 25 or not isinstance(entry, dict):
+                        continue
+                    pid_v = entry.get("pid")
+                    host_v = str(entry.get("host_id") or entry.get("server_id") or "").strip() or None
+                    eid = str(entry.get("ref") or (f"{host_v}:{pid_v}" if host_v and pid_v is not None else pid_v or ""))
+                    if not eid:
+                        continue
+                    uname = str(entry.get("username") or entry.get("owner") or entry.get("user") or entry.get("member_id") or "").strip()
+                    cmd = str(entry.get("command") or entry.get("cmdline") or entry.get("script") or entry.get("name") or "")
+                    lbl = f"PID {pid_v} ({cmd[:60]}) @{uname or 'unknown'}" if pid_v is not None else cmd[:80]
+                    out.append(
+                        PresentedItemRef(
+                            ordinal=len(out) + 1,
+                            display_index=len(out) + 1,
+                            entity_type="GPU_PROCESS",
+                            entity_id=eid,
+                            label=lbl[:300],
+                            actor_or_member=uname or None,
+                            host_id=host_v,
+                            pid=int(pid_v) if str(pid_v or "").isdigit() else None,
+                            status=str(entry.get("status") or "RUNNING"),
+                            verified_delivered=True,
+                        )
+                    )
+
+        if not out and prefer_processes:
+            _append_procs()
+        if not out:
+            mem_rows = data.get("members") if isinstance(data.get("members"), list) else usage_mem
+            if isinstance(mem_rows, list):
+                for entry in mem_rows:
+                    if len(out) >= 25 or not isinstance(entry, dict):
+                        continue
+                    uname = str(entry.get("username") or entry.get("entity_id") or "").lstrip("@").strip()
+                    if not uname or uname == "unknown":
+                        continue
+                    out.append(
+                        PresentedItemRef(
+                            ordinal=len(out) + 1,
+                            display_index=int(entry.get("rank") or len(out) + 1),
+                            entity_type="MEMBER",
+                            entity_id=uname,
+                            label=f"@{uname}",
+                            actor_or_member=uname,
+                            metadata={
+                                k: v
+                                for k, v in {
+                                    "wall_clock_hours": entry.get("wall_clock_hours"),
+                                    "gpu_vram_hold_hours": entry.get("gpu_vram_hold_hours"),
+                                    "actual_vram_gib": entry.get("actual_vram_gib"),
+                                    "peak_vram_gib": entry.get("peak_vram_gib"),
+                                }.items()
+                                if v is not None
+                            },
+                            verified_delivered=True,
+                        )
+                    )
+        if not out:
+            _append_procs()
         if not out and isinstance(data.get("items"), list):
             src_map = {
                 "ssh_requests": "SSH_REQUEST",
@@ -2591,18 +2907,137 @@ class OperationsRouterV51:
         return out
 
     @classmethod
-    def _extract_presented_items_from_traces(cls, tool_traces: Any) -> List[PresentedItemRef]:
+    def _extract_presented_items_from_traces(
+        cls,
+        tool_traces: Any,
+        *,
+        prefer_processes: bool = False,
+        prefer_ssh: bool = False,
+    ) -> List[PresentedItemRef]:
         if not isinstance(tool_traces, list):
             return []
         collected: List[PresentedItemRef] = []
+        primary_items: List[PresentedItemRef] = []
         for tr in tool_traces:
             if not isinstance(tr, dict):
                 continue
             payload = tr.get("data") if isinstance(tr.get("data"), dict) else (tr.get("result") if isinstance(tr.get("result"), dict) else tr)
-            items = cls._extract_presented_items_from_data(payload)
+            items = cls._extract_presented_items_from_data(payload, prefer_processes=prefer_processes)
             if items:
                 collected = items
-        return collected
+                has_ssh_now = any(it.entity_type == "SSH_REQUEST" for it in items)
+                has_ssh_prev = any(it.entity_type == "SSH_REQUEST" for it in primary_items)
+                has_procs_now = any(it.entity_type == "GPU_PROCESS" for it in items)
+                has_procs_prev = any(it.entity_type == "GPU_PROCESS" for it in primary_items)
+                if prefer_ssh and has_ssh_prev and not has_ssh_now:
+                    continue
+                if prefer_processes and has_procs_prev and not has_procs_now:
+                    continue
+                if prefer_processes and has_procs_now:
+                    primary_items = items
+                elif any(it.entity_type in {"MEMBER", "SSH_REQUEST"} for it in items):
+                    primary_items = items
+        return primary_items or collected
+
+    @staticmethod
+    def _derive_turn_focus_and_domain(
+        *,
+        user_text: str,
+        trace_items: List[PresentedItemRef],
+        tool_traces: Any,
+        scoped_context: Dict[str, Any],
+    ) -> tuple[Optional[Dict[str, Any]], Optional[str], Optional[str]]:
+        norm = normalize_vi_text(user_text)
+        tool_names = [
+            str(tr.get("tool") or "").strip()
+            for tr in (tool_traces or [])
+            if isinstance(tr, dict) and tr.get("tool")
+        ]
+        prev_domain = scoped_context.get("last_query_domain")
+        ssh_scoped = (
+            str(scoped_context.get("resolved_entity_type") or "").upper() == "SSH_REQUEST"
+            or (
+                str(prev_domain or "") == "ssh_requests"
+                and any(p in norm for p in ("ban nay", "ban ay", "don nay", "don do", "ho so nay", "cap gpu"))
+            )
+        ) and not any(k in norm for k in ("trong 24", "7 ngay", "tien trinh", "process", "ai dang chay"))
+        if "get_workload_usage_history" in tool_names:
+            domain: Optional[str] = "workload_usage_history"
+            metric: Optional[str] = "wall_clock_hours"
+        elif ssh_scoped or any(t in {"list_access_requests", "list_ssh_requests", "get_access_status", "get_ssh_request", "get_request"} for t in tool_names):
+            domain = "ssh_requests"
+            metric = None
+        elif any(t in {"inspect_gpu_workloads", "get_gpu_processes", "get_gpu_allocations", "get_gpu_metrics", "get_gpu_health"} for t in tool_names):
+            domain = "gpu_workload"
+            metric = "vram_gb"
+        else:
+            domain = str(prev_domain) if prev_domain else None
+            metric = scoped_context.get("active_metric")
+
+        is_superlative = any(
+            p in norm
+            for p in (
+                "nhieu nhat",
+                "cao nhat",
+                "lon nhat",
+                "dung dau",
+                "top 1",
+                "ai su dung gpu",
+                "ai dung gpu",
+            )
+        )
+        is_multi_member_list = any(
+            p in norm
+            for p in ("moi nguoi", "tung nguoi", "tung ban", "danh sach", "trong 24", "trong 7 ngay", "cac thanh vien", "7 ngay thi sao")
+        )
+        member_items = [it for it in trace_items if it.entity_type == "MEMBER"]
+        ssh_items = [it for it in trace_items if it.entity_type == "SSH_REQUEST"]
+        resolved_member = str(scoped_context.get("resolved_member") or "").lstrip("@").strip()
+
+        focused: Optional[Dict[str, Any]] = None
+        if len(ssh_items) == 1 and domain == "ssh_requests":
+            s0 = ssh_items[0]
+            focused = {
+                "kind": "SSH_REQUEST",
+                "entity_id": s0.entity_id,
+                "label": s0.label,
+                "actor_or_member": s0.actor_or_member,
+                "host_id": s0.host_id,
+            }
+        elif domain == "ssh_requests" and str(scoped_context.get("resolved_entity_type") or "").upper() == "SSH_REQUEST" and scoped_context.get("resolved_entity_id"):
+            eid_s = str(scoped_context["resolved_entity_id"])
+            focused = {
+                "kind": "SSH_REQUEST",
+                "entity_id": eid_s,
+                "label": eid_s,
+                "actor_or_member": resolved_member or None,
+                "host_id": scoped_context.get("resolved_host"),
+            }
+        elif resolved_member and not is_multi_member_list:
+            focused = {
+                "kind": "MEMBER",
+                "entity_id": resolved_member,
+                "label": f"@{resolved_member}",
+                "actor_or_member": resolved_member,
+            }
+        elif member_items:
+            if is_superlative or (len(member_items) == 1 and not is_multi_member_list):
+                m0 = member_items[0]
+                focused = {
+                    "kind": "MEMBER",
+                    "entity_id": m0.entity_id,
+                    "label": m0.label,
+                    "actor_or_member": m0.actor_or_member or m0.entity_id,
+                }
+            else:
+                focused = None
+        else:
+            m_explicit = re.search(r"@([a-z0-9_.-]+)", user_text.lower())
+            if m_explicit:
+                mu = m_explicit.group(1).strip()
+                focused = {"kind": "MEMBER", "entity_id": mu, "label": f"@{mu}", "actor_or_member": mu}
+
+        return focused, metric, domain
 
     def _persist_working_context(
         self,
@@ -2618,6 +3053,7 @@ class OperationsRouterV51:
         constraint_flags: Dict[str, Any],
         mentioned_hosts: Optional[List[str]] = None,
         mentioned_members: Optional[List[str]] = None,
+        mentioned_requests: Optional[List[str]] = None,
         presented_items: Optional[List[PresentedItemRef]] = None,
         hidden_items: Optional[List[PresentedItemRef]] = None,
         active_warnings: Optional[List[ActiveWarningV51]] = None,
@@ -2625,6 +3061,11 @@ class OperationsRouterV51:
         replace_pending_plans: bool = False,
         evidence_refs: Optional[List[str]] = None,
         last_execution_ref: Optional[Dict[str, Any]] = None,
+        focused_entity: Optional[Dict[str, Any]] = None,
+        active_metric: Optional[str] = None,
+        last_query_domain: Optional[str] = None,
+        update_focus_fields: bool = False,
+        initial_context: Optional[WorkingContextV51] = None,
     ) -> Optional[int]:
         ver_box: Dict[str, Optional[int]] = {"v": None}
 
@@ -2644,7 +3085,9 @@ class OperationsRouterV51:
                 ctx.add_entity_ref("hosts", h)
             for m in mentioned_members or []:
                 ctx.add_entity_ref("members", m)
-            if presented_items is not None and presented_items:
+            for req_ref in mentioned_requests or []:
+                ctx.add_entity_ref("requests", req_ref)
+            if presented_items is not None:
                 ctx.set_presented_items(
                     presented_items,
                     hidden_items=hidden_items,
@@ -2664,6 +3107,9 @@ class OperationsRouterV51:
                         ctx.add_entity_ref("tasks", it.entity_id)
             elif hidden_items:
                 ctx.hidden_presented_items = list(hidden_items)[:50]
+                for it in hidden_items:
+                    if it.entity_type == "SSH_REQUEST" and it.entity_id:
+                        ctx.add_entity_ref("requests", it.entity_id)
             if active_warnings is not None:
                 ctx.active_warnings = list(active_warnings)[:20]
             if created_plans:
@@ -2680,6 +3126,12 @@ class OperationsRouterV51:
                 ctx.verified_evidence_refs = ev_all[-30:]
             if last_execution_ref:
                 ctx.last_execution_ref = dict(last_execution_ref)
+            if update_focus_fields:
+                ctx.focused_entity = dict(focused_entity) if isinstance(focused_entity, dict) else None
+                if active_metric is not None:
+                    ctx.active_metric = str(active_metric)
+                if last_query_domain is not None:
+                    ctx.last_query_domain = str(last_query_domain)
             ver_box["v"] = int(ctx.response_version or 0)
 
         try:
@@ -2689,6 +3141,7 @@ class OperationsRouterV51:
                 bot_id=bot_id,
                 chat_id=chat_id,
                 mutator=_mutate,
+                initial_context=initial_context,
             )
         except Exception:
             pass
@@ -2870,6 +3323,162 @@ class OperationsRouterV51:
         except Exception:
             rows = []
         return rows, used_src, mram_svc
+
+    def _respond_with_ssh_requests_view(
+        self,
+        *,
+        matched_reqs: List[Dict[str, Any]],
+        pending_count: int,
+        used_req_src: str,
+        mram_svc: Any,
+        req_detail: str,
+        req_style: str,
+        intent_name: str,
+        topic: str,
+        requested_outcome: str,
+        empty_reply: str,
+        req_id: str,
+        now_iso: str,
+        runtime_name: str,
+        mode: str,
+        sess: Any,
+        channel: str,
+        eff_principal_id: str,
+        bot_id: str,
+        eff_chat_id: str,
+        raw_admin_text: str,
+        turn_constraints: Dict[str, Any],
+        loaded_context: Optional[WorkingContextV51],
+        context_load_ms: int,
+        latency_breakdown: Optional[Dict[str, Any]] = None,
+        tool_name: str,
+        extra_data: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        enriched_reqs: List[Dict[str, Any]] = []
+        for mr in matched_reqs:
+            rid = str(mr.get("id") or "")
+            if rid and mram_svc is not None:
+                detail_fn = getattr(mram_svc, "get_request_detail", None) or getattr(mram_svc, "get_request", None)
+                if callable(detail_fn):
+                    try:
+                        full_mr = detail_fn(rid)
+                        if isinstance(full_mr, dict) and full_mr.get("id"):
+                            enriched_reqs.append(full_mr)
+                            continue
+                    except Exception:
+                        pass
+            enriched_reqs.append(mr)
+        matched_reqs = enriched_reqs
+
+        if matched_reqs:
+            snap_req: Dict[str, Any] = {}
+            if self.telemetry is not None:
+                try:
+                    snap_req = dict(self.telemetry.collect_snapshot() or {})
+                except Exception:
+                    snap_req = {}
+            all_incs_req: List[Dict[str, Any]] = []
+            if self.incident_engine is not None and hasattr(self.incident_engine, "list_incidents"):
+                try:
+                    all_incs_req = list(self.incident_engine.list_incidents(limit=50) or [])
+                except Exception:
+                    all_incs_req = []
+            lsvc_req = self.service_context.get("labops_service")
+            live_allocs_req: List[Dict[str, Any]] = []
+            if lsvc_req is not None and hasattr(lsvc_req, "get_gpu_account_allocations"):
+                try:
+                    live_allocs_req = list(lsvc_req.get_gpu_account_allocations() or [])
+                except Exception:
+                    live_allocs_req = []
+            support_one = build_ssh_requests_decision_support(
+                requests=matched_reqs,
+                fleet_snapshot=snap_req,
+                active_incidents=all_incs_req,
+                gpu_allocations=live_allocs_req,
+            )
+            req_reply = format_pending_ssh_requests_reply(
+                decision_support=support_one,
+                detail_level=req_detail,  # type: ignore[arg-type]
+                response_style=req_style,  # type: ignore[arg-type]
+            )
+            req_items = self._extract_presented_items_from_data({"requests": matched_reqs})
+            req_members: List[str] = []
+            for mr in matched_reqs:
+                unm = str(mr.get("username") or "").lstrip("@").strip()
+                if unm and unm not in req_members:
+                    req_members.append(unm)
+        else:
+            req_items = []
+            req_members = []
+            req_reply = empty_reply
+
+        req_ids = [str(r.get("id")) for r in matched_reqs if r.get("id")]
+        req_focus = (
+            {
+                "kind": "SSH_REQUEST",
+                "entity_id": req_items[0].entity_id,
+                "label": req_items[0].label,
+                "actor_or_member": req_items[0].actor_or_member,
+                "host_id": req_items[0].host_id,
+            }
+            if len(req_items) == 1
+            else None
+        )
+        ev_req = build_tool_evidence_v51(
+            tool=tool_name,
+            source=used_req_src,
+            observed_at=now_iso,
+            freshness="FRESH",
+            status="OK" if matched_reqs else "EMPTY",
+            data={**(extra_data or {}), "requests": matched_reqs, "pending_count": pending_count},
+        ).to_contract_dict()
+        resp_ver = self._persist_working_context(
+            principal_id=eff_principal_id,
+            channel=channel,
+            bot_id=bot_id,
+            chat_id=eff_chat_id,
+            user_text=raw_admin_text,
+            assistant_text=req_reply,
+            topic=topic,
+            initial_context=loaded_context,
+            time_scope=turn_constraints["time_scope"],
+            constraint_flags=turn_constraints["constraint_flags"],
+            mentioned_members=req_members,
+            mentioned_requests=req_ids,
+            presented_items=req_items if req_items else None,
+            focused_entity=req_focus,
+            last_query_domain="ssh_requests",
+            update_focus_fields=True,
+            evidence_refs=[ev_req["evidence_id"]],
+        )
+        return self._build_response(
+            req_id=req_id,
+            now_iso=now_iso,
+            reply=req_reply,
+            intent=intent_name,
+            status="SUCCEEDED",
+            goals=[
+                TaskGoalV51(
+                    goal_id="g1",
+                    requested_outcome=requested_outcome,
+                    status="READ_OK",
+                    evidence_refs=[ev_req["evidence_id"]],
+                )
+            ],
+            runtime_name=runtime_name,
+            mode=mode,
+            session_id=sess.session_id,
+            ai_used=False,
+            channel=channel,
+            detail_level=req_detail,
+            extra={
+                "requests": matched_reqs,
+                "evidence": [ev_req],
+                "evidence_refs": [ev_req["evidence_id"]],
+                "response_version": resp_ver,
+                "latency_breakdown_ms": latency_breakdown or {"context_load_ms": context_load_ms},
+            },
+        )
 
     def _build_response(
         self,

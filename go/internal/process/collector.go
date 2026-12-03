@@ -276,7 +276,7 @@ func IsWorkloadCandidate(name, cmdline string, isGPU bool, vramMB uint64) (bool,
 		// Trừ các python applet hệ thống và LabOps control plane backend
 		if strings.Contains(cmdLower, "system-config-printer") || strings.Contains(cmdLower, "applet.py") ||
 			strings.Contains(cmdLower, "backend/app/main") || strings.Contains(cmdLower, "app/main.py") ||
-			strings.Contains(cmdLower, "uvicorn") || strings.Contains(cmdLower, "app.main") ||
+			strings.Contains(cmdLower, "uvicorn app.main") || strings.Contains(cmdLower, "app.main") ||
 			strings.Contains(cmdLower, "admin_labops_control_center/backend") ||
 			strings.Contains(cmdLower, "backend/.venv") ||
 			strings.Contains(cmdLower, "resource_tracker") {

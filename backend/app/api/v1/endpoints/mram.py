@@ -4,6 +4,8 @@ Provides clean REST routes under /api/v1/* for Admin and Researcher/Lecturer wor
 """
 from __future__ import annotations
 
+from app.services.mram_service import normalize_ssh_reason_payload
+
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -382,7 +384,7 @@ async def admin_approve_ssh_request(
             request_id=request_id,
             decision="APPROVED",
             approver_username=p.username,
-            reason=str(payload.get("reason") or "Đã kiểm tra và phê duyệt cấp phát"),
+            reason=normalize_ssh_reason_payload(decision="APPROVED", payload=payload),
             config=payload.get("config") or payload,
             expected_version=payload.get("expected_version"),
             invitation_token=payload.get("invitation_token"),
@@ -411,7 +413,7 @@ async def admin_reject_ssh_request(
             request_id=request_id,
             decision="REJECTED",
             approver_username=p.username,
-            reason=str(payload.get("reason") or ""),
+            reason=normalize_ssh_reason_payload(decision="REJECTED", payload=payload),
             expected_version=payload.get("expected_version"),
             invitation_token=payload.get("invitation_token"),
         )
@@ -439,7 +441,7 @@ async def admin_request_more_info(
             request_id=request_id,
             decision="NEED_INFO",
             approver_username=p.username,
-            reason=str(payload.get("reason") or ""),
+            reason=normalize_ssh_reason_payload(decision="NEED_INFO", payload=payload),
             expected_version=payload.get("expected_version"),
             invitation_token=payload.get("invitation_token"),
         )

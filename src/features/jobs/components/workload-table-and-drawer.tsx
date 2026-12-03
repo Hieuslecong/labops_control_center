@@ -33,13 +33,14 @@ import {
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 import { Icons } from '@/components/icons';
 import { ProcessTreeDialog } from '@/features/jobs/components/process-tree-dialog';
+import { StopProcessDialog } from '@/features/jobs/components/stop-process-dialog';
+import { ForceKillDialog } from '@/features/jobs/components/force-kill-dialog';
 import { useLabOpsProcessesQuery } from '@/features/labops/queries';
 import type {
   ActionKind,
   ProcessActionResultEnvelope,
   ScopeBase,
-  SnapshotWorkloadItem,
-  WorkloadDetailResponse
+  SnapshotWorkloadItem
 } from '@/features/jobs/api/types';
 import {
   buildWorkloadsCsv,
@@ -93,17 +94,70 @@ function toLegacyComputeJobShim(w: SnapshotWorkloadItem): ComputeJob {
   };
 }
 
+function getWorkloadActionTitle(w: SnapshotWorkloadItem, defaultLabel: string): string {
+  if (w.is_protected) return 'Tiến trình hệ thống được bảo vệ — Không thể dừng';
+  if (!w.actions_allowed || !w.ref) {
+    return formatActionBlockReasonLabel(w.action_block_reason) || 'Thao tác tiến trình đang khóa';
+  }
+  return defaultLabel;
+}
+
+interface WorkloadQuickActionButtonsProps {
+  workload: SnapshotWorkloadItem;
+  onQuickAction?: (workloadId: string, action: ActionKind) => void;
+}
+
+function WorkloadQuickActionButtons({ workload, onQuickAction }: WorkloadQuickActionButtonsProps) {
+  const disabled = !workload.actions_allowed || !workload.ref || workload.is_protected;
+  return (
+    <>
+      <Button
+        type='button'
+        size='sm'
+        variant='outline'
+        disabled={disabled}
+        title={getWorkloadActionTitle(workload, 'Dừng an toàn (SIGTERM)')}
+        onClick={(e) => {
+          e.stopPropagation();
+          onQuickAction?.(workload.id, 'SIGTERM');
+        }}
+        className='h-7 text-xs px-2 text-amber-600 dark:text-amber-400 border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-40'
+      >
+        Dừng
+      </Button>
+      <Button
+        type='button'
+        size='sm'
+        variant='outline'
+        disabled={disabled}
+        title={getWorkloadActionTitle(workload, 'Buộc dừng cưỡng chế (SIGKILL)')}
+        onClick={(e) => {
+          e.stopPropagation();
+          onQuickAction?.(workload.id, 'SIGKILL');
+        }}
+        className='h-7 text-xs px-2 text-rose-600 dark:text-rose-400 border-rose-300 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40'
+      >
+        Kill
+      </Button>
+    </>
+  );
+}
+
 // ---------- Overview Active Workloads Preview (up to 8 rows) ----------
 
 interface WorkloadOverviewPreviewTableProps {
   workloads: SnapshotWorkloadItem[];
+  isAdmin?: boolean;
   onSelectWorkload: (workloadId: string) => void;
+  onQuickAction?: (workloadId: string, action: ActionKind) => void;
   onViewAll: () => void;
 }
 
 export function WorkloadOverviewPreviewTable({
   workloads,
+  isAdmin = false,
   onSelectWorkload,
+  onQuickAction,
   onViewAll
 }: WorkloadOverviewPreviewTableProps) {
   const previewRows = useMemo(() => {
@@ -141,12 +195,16 @@ export function WorkloadOverviewPreviewTable({
               <TableHead className='text-xs text-right'>CPU %</TableHead>
               <TableHead className='text-xs text-right'>Thời lượng</TableHead>
               <TableHead className='text-xs'>Trạng thái</TableHead>
+              {isAdmin && <TableHead className='text-xs text-right'>Thao tác</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
             {previewRows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className='py-8 text-center text-xs text-muted-foreground'>
+                <TableCell
+                  colSpan={isAdmin ? 8 : 7}
+                  className='py-8 text-center text-xs text-muted-foreground'
+                >
                   Không có workload tính toán đang chạy trong phạm vi đã chọn.
                 </TableCell>
               </TableRow>
@@ -183,6 +241,13 @@ export function WorkloadOverviewPreviewTable({
                       {w.state}
                     </Badge>
                   </TableCell>
+                  {isAdmin && (
+                    <TableCell className='text-right whitespace-nowrap'>
+                      <div className='inline-flex items-center justify-end gap-1.5'>
+                        <WorkloadQuickActionButtons workload={w} onQuickAction={onQuickAction} />
+                      </div>
+                    </TableCell>
+                  )}
                 </TableRow>
               ))
             )}
@@ -196,7 +261,8 @@ export function WorkloadOverviewPreviewTable({
 // ---------- G6 Confirmation Dialog for V3.1 Safe Process Actions ----------
 
 interface V31ProcessActionDialogProps {
-  detail: WorkloadDetailResponse | undefined;
+  workload: SnapshotWorkloadItem | null | undefined;
+  actionsEnabledByFlag: boolean;
   action: ActionKind | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -211,7 +277,8 @@ function generateOperationKey(): string {
 }
 
 function V31ProcessActionDialog({
-  detail,
+  workload,
+  actionsEnabledByFlag,
   action,
   open,
   onOpenChange,
@@ -243,7 +310,7 @@ function V31ProcessActionDialog({
     }
   });
 
-  const w = detail?.workload;
+  const w = workload;
   const expectedKillToken = w ? `KILL ${w.host_pid}` : 'KILL';
   const requiresTypedKill = action === 'SIGKILL';
   const isReasonValid = reason.trim().length >= 3;
@@ -381,7 +448,7 @@ function V31ProcessActionDialog({
                   !w.ref ||
                   !isReasonValid ||
                   !isConfirmValid ||
-                  !detail?.actions_enabled_by_flag
+                  !actionsEnabledByFlag
                 }
               >
                 {mutation.isPending ? 'Đang gửi tín hiệu...' : `Xác nhận ${action}`}
@@ -401,6 +468,8 @@ interface WorkloadDetailDrawerProps {
   workloadId: string | null;
   snapshotWorkloads: SnapshotWorkloadItem[];
   isAdmin: boolean;
+  initialAction?: ActionKind | null;
+  onInitialActionConsumed?: () => void;
   onClose: () => void;
   onActionCompleted: () => void;
 }
@@ -410,6 +479,8 @@ export function WorkloadDetailDrawer({
   workloadId,
   snapshotWorkloads,
   isAdmin,
+  initialAction = null,
+  onInitialActionConsumed,
   onClose,
   onActionCompleted
 }: WorkloadDetailDrawerProps) {
@@ -429,13 +500,18 @@ export function WorkloadDetailDrawer({
 
   const detail = detailQuery.data;
   const w = detail?.workload ?? fallbackWorkload;
+  const effectiveActionsEnabled = detail?.actions_enabled_by_flag ?? Boolean(w?.actions_allowed);
+  const activeAction = pendingAction ?? initialAction;
 
   return (
     <>
       <Sheet
         open={Boolean(workloadId)}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen) onClose();
+          if (!nextOpen) {
+            setPendingAction(null);
+            onClose();
+          }
         }}
       >
         <SheetContent side='right' className='w-full sm:max-w-xl flex flex-col overflow-hidden p-5'>
@@ -621,7 +697,9 @@ export function WorkloadDetailDrawer({
                       type='button'
                       size='sm'
                       variant='outline'
-                      disabled={!detail?.actions_enabled_by_flag || !w.actions_allowed || !w.ref}
+                      disabled={
+                        !effectiveActionsEnabled || !w.actions_allowed || !w.ref || w.is_protected
+                      }
                       onClick={() => setPendingAction('SIGTERM')}
                     >
                       Dừng (SIGTERM)
@@ -630,7 +708,9 @@ export function WorkloadDetailDrawer({
                       type='button'
                       size='sm'
                       variant='destructive'
-                      disabled={!detail?.actions_enabled_by_flag || !w.actions_allowed || !w.ref}
+                      disabled={
+                        !effectiveActionsEnabled || !w.actions_allowed || !w.ref || w.is_protected
+                      }
                       onClick={() => setPendingAction('SIGKILL')}
                     >
                       Buộc dừng (SIGKILL)
@@ -639,7 +719,7 @@ export function WorkloadDetailDrawer({
                 )}
               </div>
 
-              {isAdmin && !detail?.actions_enabled_by_flag && (
+              {isAdmin && !effectiveActionsEnabled && (
                 <p className='text-xs text-muted-foreground'>
                   Chế độ điều khiển tiến trình đang tắt theo chính sách vận hành.
                 </p>
@@ -652,11 +732,15 @@ export function WorkloadDetailDrawer({
       <ProcessTreeDialog job={treeJob} open={treeOpen} onOpenChange={setTreeOpen} />
 
       <V31ProcessActionDialog
-        detail={detail}
-        action={pendingAction}
-        open={Boolean(pendingAction)}
+        workload={w}
+        actionsEnabledByFlag={effectiveActionsEnabled}
+        action={activeAction}
+        open={Boolean(activeAction)}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen) setPendingAction(null);
+          if (!nextOpen) {
+            setPendingAction(null);
+            onInitialActionConsumed?.();
+          }
         }}
         onCompleted={() => {
           void detailQuery.refetch();
@@ -677,6 +761,8 @@ interface WorkloadLiveTableProps {
   isAdmin: boolean;
   autoRefresh: boolean;
   onSelectWorkload: (workloadId: string) => void;
+  onQuickAction?: (workloadId: string, action: ActionKind) => void;
+  onActionCompleted?: () => void;
 }
 
 export function WorkloadLiveTable({
@@ -684,10 +770,15 @@ export function WorkloadLiveTable({
   scope,
   isAdmin,
   autoRefresh,
-  onSelectWorkload
+  onSelectWorkload,
+  onQuickAction,
+  onActionCompleted
 }: WorkloadLiveTableProps) {
   const queryClient = useQueryClient();
   const [tableMode, setTableMode] = useState<'workloads' | 'raw'>('workloads');
+  const [rawTargetJob, setRawTargetJob] = useState<ComputeJob | null>(null);
+  const [rawStopOpen, setRawStopOpen] = useState(false);
+  const [rawKillOpen, setRawKillOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<SortKey>('vram_desc');
   const [showRss, setShowRss] = useState(true);
@@ -919,35 +1010,81 @@ export function WorkloadLiveTable({
                     <TableHead className='text-xs text-right'>RAM (MB)</TableHead>
                     <TableHead className='text-xs text-right'>VRAM (MB)</TableHead>
                     <TableHead className='text-xs'>Trạng thái</TableHead>
+                    <TableHead className='text-xs text-right'>Thao tác</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {(rawProcessesQuery.data ?? []).slice(0, 100).map((proc) => (
-                    <TableRow key={`${proc.serverId}:${proc.pid}`} className='text-xs'>
-                      <TableCell className='font-mono'>
-                        {proc.serverId} • {proc.pid}
-                      </TableCell>
-                      <TableCell>
-                        {formatWorkloadMemberLabel(proc.username) ?? 'Chưa ánh xạ'}
-                      </TableCell>
-                      <TableCell
-                        className='max-w-[300px] truncate'
-                        title={proc.cmdline || proc.script}
-                      >
-                        {proc.script}
-                      </TableCell>
-                      <TableCell className='text-right tabular-nums'>
-                        {proc.cpuPercent.toFixed(1)}%
-                      </TableCell>
-                      <TableCell className='text-right tabular-nums'>{proc.ramUsedMb}</TableCell>
-                      <TableCell className='text-right tabular-nums'>{proc.vramUsedMb}</TableCell>
-                      <TableCell>
-                        <Badge variant='outline' className='text-xs'>
-                          {proc.status}
-                        </Badge>
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                  {(rawProcessesQuery.data ?? []).slice(0, 100).map((proc) => {
+                    const isRawProtected = Boolean(
+                      proc.isProtected || proc.classification === 'SYSTEM_PROCESS'
+                    );
+                    return (
+                      <TableRow key={`${proc.serverId}:${proc.pid}`} className='text-xs'>
+                        <TableCell className='font-mono'>
+                          {proc.serverId} • {proc.pid}
+                        </TableCell>
+                        <TableCell>
+                          {formatWorkloadMemberLabel(proc.username) ?? 'Chưa ánh xạ'}
+                        </TableCell>
+                        <TableCell
+                          className='max-w-[300px] truncate'
+                          title={proc.cmdline || proc.script}
+                        >
+                          {proc.script}
+                        </TableCell>
+                        <TableCell className='text-right tabular-nums'>
+                          {proc.cpuPercent.toFixed(1)}%
+                        </TableCell>
+                        <TableCell className='text-right tabular-nums'>{proc.ramUsedMb}</TableCell>
+                        <TableCell className='text-right tabular-nums'>{proc.vramUsedMb}</TableCell>
+                        <TableCell>
+                          <Badge variant='outline' className='text-xs'>
+                            {proc.status}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className='text-right whitespace-nowrap'>
+                          <div className='inline-flex items-center justify-end gap-1.5'>
+                            <Button
+                              type='button'
+                              size='sm'
+                              variant='outline'
+                              disabled={isRawProtected}
+                              title={
+                                isRawProtected
+                                  ? 'Tiến trình hệ thống được bảo vệ — Không thể dừng'
+                                  : 'Dừng an toàn (SIGTERM)'
+                              }
+                              onClick={() => {
+                                setRawTargetJob(proc);
+                                setRawStopOpen(true);
+                              }}
+                              className='h-7 text-xs px-2 text-amber-600 dark:text-amber-400 border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-40'
+                            >
+                              Dừng
+                            </Button>
+                            <Button
+                              type='button'
+                              size='sm'
+                              variant='outline'
+                              disabled={isRawProtected}
+                              title={
+                                isRawProtected
+                                  ? 'Tiến trình hệ thống được bảo vệ — Không thể buộc dừng'
+                                  : 'Buộc dừng cưỡng chế (SIGKILL)'
+                              }
+                              onClick={() => {
+                                setRawTargetJob(proc);
+                                setRawKillOpen(true);
+                              }}
+                              className='h-7 text-xs px-2 text-rose-600 dark:text-rose-400 border-rose-300 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40'
+                            >
+                              Kill
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
                 </TableBody>
               </Table>
             )}
@@ -966,7 +1103,7 @@ export function WorkloadLiveTable({
                   {showRss && <TableHead className='text-xs text-right'>RAM (RSS)</TableHead>}
                   <TableHead className='text-xs text-right'>Thời lượng</TableHead>
                   <TableHead className='text-xs'>Trạng thái</TableHead>
-                  <TableHead className='text-xs text-right'>Chi tiết</TableHead>
+                  <TableHead className='text-xs text-right'>Thao tác</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -1042,15 +1179,23 @@ export function WorkloadLiveTable({
                           {w.state}
                         </Badge>
                       </TableCell>
-                      <TableCell className='text-right'>
-                        <Button
-                          type='button'
-                          size='sm'
-                          variant='ghost'
-                          onClick={() => onSelectWorkload(w.id)}
-                        >
-                          Chi tiết
-                        </Button>
+                      <TableCell className='text-right whitespace-nowrap'>
+                        <div className='inline-flex items-center justify-end gap-1.5'>
+                          <Button
+                            type='button'
+                            size='sm'
+                            variant='ghost'
+                            onClick={() => onSelectWorkload(w.id)}
+                          >
+                            Chi tiết
+                          </Button>
+                          {isAdmin && (
+                            <WorkloadQuickActionButtons
+                              workload={w}
+                              onQuickAction={onQuickAction}
+                            />
+                          )}
+                        </div>
                       </TableCell>
                     </TableRow>
                   ))
@@ -1089,6 +1234,26 @@ export function WorkloadLiveTable({
           </div>
         )}
       </CardContent>
+
+      <StopProcessDialog
+        job={rawTargetJob}
+        open={rawStopOpen}
+        onOpenChange={setRawStopOpen}
+        onSuccess={() => {
+          void rawProcessesQuery.refetch();
+          onActionCompleted?.();
+        }}
+      />
+
+      <ForceKillDialog
+        job={rawTargetJob}
+        open={rawKillOpen}
+        onOpenChange={setRawKillOpen}
+        onSuccess={() => {
+          void rawProcessesQuery.refetch();
+          onActionCompleted?.();
+        }}
+      />
     </Card>
   );
 }

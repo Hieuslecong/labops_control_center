@@ -536,6 +536,45 @@ def is_identity_protected(ident: LiveProcIdentity) -> bool:
     return False
 
 
+MAX_HISTORY_GAP_SECONDS: float = 180.0
+
+
+def clip_interval(
+    start: datetime,
+    end: datetime,
+    win_start: datetime,
+    win_end: datetime,
+) -> Optional[Tuple[datetime, datetime]]:
+    """Clip `[start, end]` strictly to `[win_start, win_end]`; return None if disjoint or empty."""
+    s = start if start >= win_start else win_start
+    e = end if end <= win_end else win_end
+    if e <= s:
+        return None
+    return (s, e)
+
+
+def merge_time_intervals(intervals: List[Tuple[datetime, datetime]]) -> List[Tuple[datetime, datetime]]:
+    """Compute union of closed/half-open time intervals so concurrent processes do not stack."""
+    if not intervals:
+        return []
+    ordered = sorted((s, e) for s, e in intervals if e > s)
+    if not ordered:
+        return []
+    merged: List[Tuple[datetime, datetime]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            merged[-1] = (prev_s, e if e > prev_e else prev_e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def intervals_total_seconds(intervals: List[Tuple[datetime, datetime]]) -> float:
+    merged = merge_time_intervals(intervals)
+    return sum((e - s).total_seconds() for s, e in merged)
+
+
 class WorkloadIntelligenceService:
     """
     Isolated Workload Intelligence V3.1 read/analytics/security service.
@@ -819,6 +858,568 @@ class WorkloadIntelligenceService:
             "collector_status": "NOT_CONFIGURED",
             "actual_observations": [],
             "error_details": "Remote node collector is offline or not configured.",
+        }
+
+    @staticmethod
+    def _parse_usage_window(
+        *,
+        window: Optional[str] = None,
+        from_ts: Optional[str] = None,
+        to_ts: Optional[str] = None,
+        now_dt: Optional[datetime] = None,
+    ) -> Tuple[datetime, datetime, str]:
+        now = now_dt or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        if from_ts or to_ts:
+            end_dt = parse_utc_iso(to_ts) if to_ts else now
+            if end_dt is None:
+                end_dt = now
+            start_dt = parse_utc_iso(from_ts) if from_ts else (end_dt - timedelta(hours=24))
+            if start_dt is None or start_dt >= end_dt:
+                raise ValueError("INVALID_TIME_RANGE: start_dt must be strictly before end_dt")
+            lbl = str(window or "custom")
+            return start_dt, end_dt, lbl
+
+        norm = str(window or "24h").strip().lower()
+        vn_tz = timezone(timedelta(hours=7))
+        if norm in {"7d", "7_days", "week", "7ngay"}:
+            return now - timedelta(days=7), now, "7d"
+        if norm in {"30d", "30_days", "month"}:
+            return now - timedelta(days=30), now, "30d"
+        if norm in {"today", "today_vn", "hom_nay"}:
+            vn_now = now.astimezone(vn_tz)
+            vn_start = vn_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+            return vn_start, now, "today_vn"
+        if norm in {"yesterday", "yesterday_vn", "hom_qua"}:
+            vn_now = now.astimezone(vn_tz)
+            vn_today = vn_now.replace(hour=0, minute=0, second=0, microsecond=0)
+            vn_yest = vn_today - timedelta(days=1)
+            return vn_yest.astimezone(timezone.utc), vn_today.astimezone(timezone.utc), "yesterday_vn"
+        return now - timedelta(hours=24), now, "24h"
+
+    def get_usage_summary(
+        self,
+        *,
+        window: Optional[str] = "24h",
+        from_ts: Optional[str] = None,
+        to_ts: Optional[str] = None,
+        member: Optional[str] = None,
+        host_id: Optional[str] = None,
+        max_gap_seconds: float = MAX_HISTORY_GAP_SECONDS,
+        include_processes: bool = True,
+        now_dt: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Aggregate unioned member workload & GPU duration strictly from `telemetry_history_samples`:
+        - Computes mathematical union of intervals per member (`wall_clock_hours`), never stacking concurrent PIDs.
+        - Clips intervals strictly to `[window_start, window_end]` and breaks telemetry gaps `> max_gap_seconds` or explicit OFFLINE gaps.
+        - Separates wall-clock hours, GPU VRAM-hold hours, GPU-hours, single-tenant GPU compute hours
+          (marking concurrent shared GPUs unattributable), and raw process-hours.
+        """
+        start_dt, end_dt, norm_window = self._parse_usage_window(
+            window=window,
+            from_ts=from_ts,
+            to_ts=to_ts,
+            now_dt=now_dt,
+        )
+        window_seconds = max(1.0, (end_dt - start_dt).total_seconds())
+        gap_limit = max(30.0, float(max_gap_seconds or MAX_HISTORY_GAP_SECONDS))
+        query_start = start_dt - timedelta(seconds=gap_limit)
+
+        identity_idx = self._member_and_workspace_indexes()
+        target_member: Optional[str] = None
+        if member and str(member).strip():
+            resolved_filter, _ = self._resolve_workload_identity(identity_idx, raw_username=str(member).strip().lstrip("@"))
+            target_member = (resolved_filter or str(member).strip().lstrip("@")).lower()
+
+        rows: List[TelemetryHistorySampleRecord] = []
+        with self._core.db.session_scope() as session:
+            q = session.query(TelemetryHistorySampleRecord).filter(
+                TelemetryHistorySampleRecord.collected_at >= query_start,
+                TelemetryHistorySampleRecord.collected_at <= end_dt,
+            )
+            if host_id and str(host_id).strip():
+                q = q.filter(TelemetryHistorySampleRecord.host_id == str(host_id).strip())
+            rows = q.order_by(TelemetryHistorySampleRecord.collected_at.asc()).all()
+
+        # Group chronological samples by host_id so each host's freshness and steps are evaluated independently
+        rows_by_host: Dict[str, List[TelemetryHistorySampleRecord]] = {}
+        for row in rows:
+            hid = str(row.host_id or "workstation").strip() or "workstation"
+            rows_by_host.setdefault(hid, []).append(row)
+
+        monitored_intervals_all: List[Tuple[datetime, datetime]] = []
+        host_coverage: List[Dict[str, Any]] = []
+        missing_gaps: List[Dict[str, Any]] = []
+
+        member_wall_intervals: Dict[str, List[Tuple[datetime, datetime]]] = {}
+        member_vram_hold_intervals: Dict[str, List[Tuple[datetime, datetime]]] = {}
+        member_gpu_hold_by_gpu: Dict[Tuple[str, str], List[Tuple[datetime, datetime]]] = {}
+        member_compute_intervals: Dict[str, List[Tuple[datetime, datetime]]] = {}
+        member_shared_unattr_intervals: Dict[str, List[Tuple[datetime, datetime]]] = {}
+        member_proc_intervals: Dict[Tuple[str, str], List[Tuple[datetime, datetime]]] = {}
+        member_proc_meta: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        member_vram_samples: Dict[str, List[Tuple[float, float]]] = {}
+        member_sample_counts: Dict[str, int] = {}
+
+        # Per `(hid, stable_proc_key)` continuity tracker for PID reuse detection
+        prev_proc_sig_by_key: Dict[Tuple[str, str], Tuple[datetime, str, str]] = {}
+        proc_gen_counter: Dict[Tuple[str, str], int] = {}
+
+        for hid, h_rows in rows_by_host.items():
+            # Compute median positive step between online samples for safe terminal sample attribution
+            online_ts: List[datetime] = []
+            parsed_rows: List[Tuple[datetime, bool, TelemetryHistorySampleRecord]] = []
+            for r in h_rows:
+                ts = r.collected_at
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                is_on = str(r.freshness_status or "").upper() in {"ONLINE", "FRESH"}
+                parsed_rows.append((ts, is_on, r))
+                if is_on:
+                    online_ts.append(ts)
+
+            step_deltas = [
+                (online_ts[idx + 1] - online_ts[idx]).total_seconds()
+                for idx in range(len(online_ts) - 1)
+                if 0 < (online_ts[idx + 1] - online_ts[idx]).total_seconds() <= gap_limit
+            ]
+            if step_deltas:
+                s_sorted = sorted(step_deltas)
+                nominal_step = min(120.0, max(15.0, float(s_sorted[len(s_sorted) // 2])))
+            else:
+                nominal_step = 60.0
+
+            host_monitored_raw: List[Tuple[datetime, datetime]] = []
+            last_online_ts: Optional[datetime] = None
+            saw_offline_between = False
+            for i, (ts, is_on, r) in enumerate(parsed_rows):
+                next_ts = parsed_rows[i + 1][0] if i + 1 < len(parsed_rows) else None
+                next_is_on = parsed_rows[i + 1][1] if i + 1 < len(parsed_rows) else False
+
+                if not is_on:
+                    saw_offline_between = True
+                    continue
+
+                if last_online_ts is not None:
+                    online_gap_s = (ts - last_online_ts).total_seconds()
+                    if online_gap_s > gap_limit or saw_offline_between:
+                        g_clip = clip_interval(last_online_ts, ts, start_dt, end_dt)
+                        if g_clip is not None and (g_clip[1] - g_clip[0]).total_seconds() > gap_limit:
+                            missing_gaps.append(
+                                {
+                                    "host_id": hid,
+                                    "start": utc_rfc3339(g_clip[0]),
+                                    "end": utc_rfc3339(g_clip[1]),
+                                    "gap_seconds": round((g_clip[1] - g_clip[0]).total_seconds(), 1),
+                                    "reason": "OFFLINE_SAMPLE" if saw_offline_between else "TELEMETRY_GAP",
+                                }
+                            )
+                last_online_ts = ts
+                saw_offline_between = False
+
+                if next_ts is not None:
+                    delta = (next_ts - ts).total_seconds()
+                    if next_is_on and 0 < delta <= gap_limit:
+                        seg_end = next_ts
+                    else:
+                        seg_end = min(end_dt, ts + timedelta(seconds=nominal_step))
+                else:
+                    seg_end = min(end_dt, ts + timedelta(seconds=nominal_step))
+
+                clipped = clip_interval(ts, seg_end, start_dt, end_dt)
+                if clipped is None:
+                    continue
+                c_start, c_end = clipped
+                c_secs = (c_end - c_start).total_seconds()
+                if c_secs <= 0:
+                    continue
+                host_monitored_raw.append((c_start, c_end))
+                monitored_intervals_all.append((c_start, c_end))
+
+                # Reconcile GPU & Job evidence in this sample WITHOUT double-counting
+                gpus_list = list(r.gpus_json or [])
+                jobs_list = list(r.jobs_json or [])
+                default_gk = str(
+                    (gpus_list[0].get("gpu_uuid") or gpus_list[0].get("gpu_key") or gpus_list[0].get("gpu_id") or f"{hid}:gpu-0")
+                    if gpus_list
+                    else f"{hid}:gpu-0"
+                ).strip()
+                gpu_alias_to_canon: Dict[str, str] = {}
+                for g_idx_a, g_obj in enumerate(gpus_list):
+                    if not isinstance(g_obj, dict):
+                        continue
+                    c_gk = str(g_obj.get("gpu_uuid") or g_obj.get("gpu_key") or g_obj.get("gpu_id") or f"{hid}:gpu-{g_idx_a}").strip()
+                    idx_v = g_obj.get("index", g_idx_a)
+                    for al_k in (
+                        g_obj.get("gpu_uuid"),
+                        g_obj.get("uuid"),
+                        g_obj.get("gpu_key"),
+                        g_obj.get("gpu_id"),
+                        g_obj.get("id"),
+                        f"{hid}:{g_obj.get('gpu_uuid')}" if g_obj.get("gpu_uuid") else None,
+                        f"gpu-{idx_v}",
+                        str(idx_v),
+                    ):
+                        if al_k is not None and str(al_k).strip():
+                            gpu_alias_to_canon[str(al_k).strip()] = c_gk
+                if len(gpus_list) == 1:
+                    gpu_alias_to_canon.setdefault("gpu-0", default_gk)
+                    gpu_alias_to_canon.setdefault(f"{hid}:gpu-0", default_gk)
+                    gpu_alias_to_canon.setdefault("", default_gk)
+
+                def _canon_hist_gk(raw_gk: Any) -> str:
+                    s_gk = str(raw_gk or "").strip()
+                    if s_gk in gpu_alias_to_canon:
+                        return gpu_alias_to_canon[s_gk]
+                    if ":" in s_gk:
+                        tail = s_gk.split(":", 1)[1].strip()
+                        if tail in gpu_alias_to_canon:
+                            return gpu_alias_to_canon[tail]
+                    return s_gk or default_gk
+
+                gpu_util_by_key: Dict[str, float] = {}
+                alloc_mb_by_user_gpu: Dict[Tuple[str, str], float] = {}
+                proc_mb_by_user_gpu: Dict[Tuple[str, str], float] = {}
+                seen_sample_pids: set[Tuple[str, str]] = set()
+                active_members_in_sample: set[str] = set()
+                sample_proc_tracks: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+                for g in gpus_list:
+                    if not isinstance(g, dict):
+                        continue
+                    gk = _canon_hist_gk(g.get("gpu_uuid") or g.get("gpu_key") or g.get("gpu_id") or default_gk)
+                    util_v = g.get("utilization_gpu")
+                    if util_v is not None:
+                        try:
+                            gpu_util_by_key[gk] = float(util_v)
+                        except (TypeError, ValueError):
+                            pass
+                    for al in (g.get("allocations") or []):
+                        if not isinstance(al, dict):
+                            continue
+                        st_al = str(al.get("status") or "").upper()
+                        raw_u = str(al.get("username") or "").strip()
+                        uname, _ = self._resolve_workload_identity(identity_idx, raw_username=raw_u)
+                        if not uname:
+                            continue
+                        v_mb = al.get("vram_used_mb")
+                        if v_mb is None and al.get("vram_used_gb") is not None:
+                            try:
+                                v_mb = float(al.get("vram_used_gb") or 0.0) * 1024.0
+                            except (TypeError, ValueError):
+                                v_mb = 0.0
+                        try:
+                            v_mb_f = max(0.0, float(v_mb or 0.0))
+                        except (TypeError, ValueError):
+                            v_mb_f = 0.0
+                        if st_al == "IN_USE" or v_mb_f > 0:
+                            active_members_in_sample.add(uname)
+                            k_ug = (uname, gk)
+                            alloc_mb_by_user_gpu[k_ug] = max(alloc_mb_by_user_gpu.get(k_ug, 0.0), v_mb_f)
+
+                    for ap in (g.get("active_processes") or []):
+                        if not isinstance(ap, dict):
+                            continue
+                        raw_pid = ap.get("pid")
+                        pid_s = str(raw_pid).strip() if raw_pid is not None and str(raw_pid).strip() not in {"", "0"} else ""
+                        if pid_s:
+                            if (gk, pid_s) in seen_sample_pids:
+                                continue
+                            seen_sample_pids.add((gk, pid_s))
+                        uname, _ = self._resolve_workload_identity(
+                            identity_idx,
+                            raw_username=str(ap.get("username") or "").strip(),
+                            uid=ap.get("uid"),
+                            container_id=ap.get("container_id"),
+                            workspace=ap.get("workspace"),
+                        )
+                        if not uname:
+                            continue
+                        try:
+                            v_mb_f = max(0.0, float(ap.get("vram_mb") or ap.get("vram_used_mb") or 0.0))
+                        except (TypeError, ValueError):
+                            v_mb_f = 0.0
+                        active_members_in_sample.add(uname)
+                        k_ug = (uname, gk)
+                        proc_mb_by_user_gpu[k_ug] = proc_mb_by_user_gpu.get(k_ug, 0.0) + v_mb_f
+                        base_id = f"pid:{pid_s}" if pid_s else f"name:{ap.get('name') or 'gpu-proc'}"
+                        st_sig = str(ap.get("start_time") or "")
+                        cmd_sig = str(ap.get("name") or "")
+                        sample_proc_tracks[(uname, base_id)] = {
+                            "base_id": base_id,
+                            "pid": pid_s or None,
+                            "name": cmd_sig or "gpu-process",
+                            "script": cmd_sig,
+                            "gpu_key": gk,
+                            "vram_mb": v_mb_f,
+                            "start_time": st_sig,
+                            "is_gpu": True,
+                        }
+
+                for jb in jobs_list:
+                    if not isinstance(jb, dict):
+                        continue
+                    st_jb = str(jb.get("status") or "RUNNING").upper()
+                    if st_jb not in {"RUNNING", "ACTIVE", "UNKNOWN"}:
+                        continue
+                    raw_pid = jb.get("pid")
+                    pid_s = str(raw_pid).strip() if raw_pid is not None and str(raw_pid).strip() not in {"", "0"} else ""
+                    gk = _canon_hist_gk(jb.get("gpu_uuid") or jb.get("gpu_key") or default_gk)
+                    uname, _ = self._resolve_workload_identity(
+                        identity_idx,
+                        raw_username=str(jb.get("owner") or jb.get("username") or "").strip(),
+                        uid=jb.get("uid"),
+                        container_id=jb.get("container_id"),
+                        workspace=jb.get("workspace"),
+                    )
+                    if not uname:
+                        continue
+                    raw_v = jb.get("vram_used_mb")
+                    try:
+                        v_mb_f = max(0.0, float(raw_v or 0.0))
+                    except (TypeError, ValueError):
+                        v_mb_f = 0.0
+                    is_gpu_jb = bool(jb.get("is_gpu") or v_mb_f > 0 or str(jb.get("classification") or "").upper() == "GPU_PROCESS")
+                    j_name = str(jb.get("script") or jb.get("name") or jb.get("id") or "workload").strip()
+                    low_bin = j_name.rsplit("/", 1)[-1].split()[0].lower() if j_name else ""
+                    if low_bin in {"gpustat", "nvidia-smi", "nvtop", "htop", "top"} and not is_gpu_jb:
+                        continue
+
+                    active_members_in_sample.add(uname)
+                    if pid_s:
+                        if (gk, pid_s) in seen_sample_pids:
+                            # Already accounted for in `active_processes`
+                            continue
+                        seen_sample_pids.add((gk, pid_s))
+                    if is_gpu_jb and v_mb_f > 0:
+                        k_ug = (uname, gk)
+                        proc_mb_by_user_gpu[k_ug] = proc_mb_by_user_gpu.get(k_ug, 0.0) + v_mb_f
+
+                    base_id = (
+                        f"pid:{pid_s}"
+                        if pid_s
+                        else (f"jid:{jb.get('id')}" if jb.get("id") else f"name:{j_name}")
+                    )
+                    st_sig = str(jb.get("start_time") or jb.get("started_at") or "")
+                    if (uname, base_id) not in sample_proc_tracks:
+                        sample_proc_tracks[(uname, base_id)] = {
+                            "base_id": base_id,
+                            "pid": pid_s or None,
+                            "name": j_name,
+                            "script": str(jb.get("script") or ""),
+                            "gpu_key": gk if is_gpu_jb else None,
+                            "vram_mb": v_mb_f,
+                            "start_time": st_sig,
+                            "is_gpu": is_gpu_jb,
+                        }
+
+                # Determine GPU occupants per GPU in this sample for single-tenant vs shared attribution
+                gpu_occupants: Dict[str, set[str]] = {}
+                for u2, gk2 in set(alloc_mb_by_user_gpu.keys()) | set(proc_mb_by_user_gpu.keys()):
+                    gpu_occupants.setdefault(gk2, set()).add(u2)
+
+                for uname in active_members_in_sample:
+                    if target_member and uname.lower() != target_member:
+                        continue
+                    member_sample_counts[uname] = member_sample_counts.get(uname, 0) + 1
+                    member_wall_intervals.setdefault(uname, []).append((c_start, c_end))
+
+                    user_gpus = {gk2 for (u2, gk2) in (set(alloc_mb_by_user_gpu.keys()) | set(proc_mb_by_user_gpu.keys())) if u2 == uname}
+                    sample_actual_vram_mb = 0.0
+                    holds_any_vram = False
+                    for gk2 in user_gpus:
+                        av = alloc_mb_by_user_gpu.get((uname, gk2), 0.0)
+                        pv = proc_mb_by_user_gpu.get((uname, gk2), 0.0)
+                        ug_vram = max(av, pv)
+                        sample_actual_vram_mb += ug_vram
+                        if ug_vram > 0 or (uname, gk2) in alloc_mb_by_user_gpu:
+                            holds_any_vram = True
+                            member_gpu_hold_by_gpu.setdefault((uname, gk2), []).append((c_start, c_end))
+                            util_val = gpu_util_by_key.get(gk2)
+                            if util_val is not None and util_val >= 1.0:
+                                occs = gpu_occupants.get(gk2, set())
+                                if len(occs) == 1:
+                                    member_compute_intervals.setdefault(uname, []).append((c_start, c_end))
+                                else:
+                                    member_shared_unattr_intervals.setdefault(uname, []).append((c_start, c_end))
+
+                    if holds_any_vram:
+                        member_vram_hold_intervals.setdefault(uname, []).append((c_start, c_end))
+                        member_vram_samples.setdefault(uname, []).append((sample_actual_vram_mb, c_secs))
+
+                # Update PID-reuse aware process tracks
+                for (uname, base_id), p_info in sample_proc_tracks.items():
+                    if target_member and uname.lower() != target_member:
+                        continue
+                    track_raw_key = (hid, f"{uname}:{base_id}")
+                    prev = prev_proc_sig_by_key.get(track_raw_key)
+                    sig_start = str(p_info.get("start_time") or "")
+                    sig_cmd = str(p_info.get("name") or "")
+                    gen = proc_gen_counter.get(track_raw_key, 0)
+                    if prev is not None:
+                        prev_ts, prev_start, prev_cmd = prev
+                        time_jumped = (ts - prev_ts).total_seconds() > gap_limit
+                        start_changed = bool(sig_start and prev_start and sig_start != prev_start)
+                        cmd_changed = bool(p_info.get("pid") and sig_cmd and prev_cmd and sig_cmd != prev_cmd)
+                        if time_jumped or start_changed or cmd_changed:
+                            gen += 1
+                            proc_gen_counter[track_raw_key] = gen
+                    prev_proc_sig_by_key[track_raw_key] = (ts, sig_start, sig_cmd)
+                    full_proc_key = f"{hid}:{uname}:{base_id}#{gen}"
+                    member_proc_intervals.setdefault((uname, full_proc_key), []).append((c_start, c_end))
+                    meta = member_proc_meta.setdefault(
+                        (uname, full_proc_key),
+                        {
+                            "name": p_info["name"],
+                            "script": p_info["script"],
+                            "pid": p_info["pid"],
+                            "host_id": hid,
+                            "is_gpu": p_info["is_gpu"],
+                            "peak_vram_mb": 0.0,
+                            "reused_split": gen > 0,
+                        },
+                    )
+                    meta["peak_vram_mb"] = max(float(meta["peak_vram_mb"]), float(p_info["vram_mb"]))
+
+            h_mon_secs = intervals_total_seconds(host_monitored_raw)
+            host_coverage.append(
+                {
+                    "host_id": hid,
+                    "online_samples": len([1 for _, on, _ in parsed_rows if on]),
+                    "total_samples": len(parsed_rows),
+                    "monitored_hours": round(h_mon_secs / 3600.0, 2),
+                    "coverage_pct": round(min(100.0, 100.0 * h_mon_secs / window_seconds), 1),
+                }
+            )
+
+        # Union monitored time across hosts (or use primary active host coverage)
+        total_monitored_secs = intervals_total_seconds(monitored_intervals_all)
+        coverage_pct = round(min(100.0, 100.0 * total_monitored_secs / window_seconds), 1)
+
+        all_users = (
+            set(member_wall_intervals.keys())
+            | set(member_vram_hold_intervals.keys())
+            | {u for (u, _) in member_proc_intervals.keys()}
+        )
+        member_rows: List[Dict[str, Any]] = []
+        for uname in sorted(all_users):
+            wall_secs = intervals_total_seconds(member_wall_intervals.get(uname, []))
+            vram_hold_secs = intervals_total_seconds(member_vram_hold_intervals.get(uname, []))
+            gpu_hours = sum(
+                intervals_total_seconds(ivs) / 3600.0
+                for (u2, _gk), ivs in member_gpu_hold_by_gpu.items()
+                if u2 == uname
+            )
+            compute_active_secs = intervals_total_seconds(member_compute_intervals.get(uname, []))
+            shared_unattr_secs = intervals_total_seconds(member_shared_unattr_intervals.get(uname, []))
+
+            proc_list: List[Dict[str, Any]] = []
+            process_secs_total = 0.0
+            for (u2, pk), ivs in member_proc_intervals.items():
+                if u2 != uname:
+                    continue
+                p_secs = intervals_total_seconds(ivs)
+                process_secs_total += p_secs
+                if include_processes:
+                    m_meta = member_proc_meta[(u2, pk)]
+                    proc_list.append(
+                        {
+                            "name": m_meta["name"],
+                            "pid": m_meta["pid"],
+                            "host_id": m_meta["host_id"],
+                            "duration_hours": round(p_secs / 3600.0, 2),
+                            "peak_vram_gib": round(float(m_meta["peak_vram_mb"]) / 1024.0, 2),
+                            "is_gpu": bool(m_meta["is_gpu"]),
+                        }
+                    )
+            if include_processes:
+                proc_list.sort(key=lambda p: (-float(p["duration_hours"]), str(p["name"])))
+
+            v_samples = member_vram_samples.get(uname, [])
+            if v_samples:
+                peak_vram_mb = max(v for v, _ in v_samples)
+                tot_w = sum(w for _, w in v_samples)
+                avg_vram_mb = (sum(v * w for v, w in v_samples) / tot_w) if tot_w > 0 else 0.0
+            else:
+                peak_vram_mb = 0.0
+                avg_vram_mb = 0.0
+
+            member_rows.append(
+                {
+                    "username": uname,
+                    "wall_clock_hours": round(wall_secs / 3600.0, 2),
+                    "wall_clock_seconds": round(wall_secs, 1),
+                    "gpu_vram_hold_hours": round(vram_hold_secs / 3600.0, 2),
+                    "gpu_hours_vram_hold": round(gpu_hours, 2),
+                    "gpu_compute_active_hours": round(compute_active_secs / 3600.0, 2),
+                    "shared_gpu_compute_unattributable_hours": round(shared_unattr_secs / 3600.0, 2),
+                    "compute_attribution_note": (
+                        "GPU dùng chung nhiều người đồng thời — không tách riêng % compute theo từng tiến trình"
+                        if shared_unattr_secs > 0 and compute_active_secs == 0
+                        else ("Có giai đoạn dùng chung GPU không tách riêng % compute" if shared_unattr_secs > 0 else "Single-tenant verified")
+                    ),
+                    "process_hours": round(process_secs_total / 3600.0, 2),
+                    "peak_vram_gib": round(peak_vram_mb / 1024.0, 2),
+                    "avg_vram_gib": round(avg_vram_mb / 1024.0, 2),
+                    "process_count": sum(1 for (u2, _) in member_proc_intervals if u2 == uname),
+                    "sample_count": member_sample_counts.get(uname, 0),
+                    "top_processes": proc_list[:5] if include_processes else [],
+                }
+            )
+
+        member_rows.sort(
+            key=lambda m: (
+                -float(m["wall_clock_hours"]),
+                -float(m["gpu_vram_hold_hours"]),
+                -float(m["peak_vram_gib"]),
+                str(m["username"]),
+            )
+        )
+        presented_items: List[Dict[str, Any]] = []
+        for idx, m in enumerate(member_rows, start=1):
+            m["rank"] = idx
+            top_nm = m["top_processes"][0]["name"] if m.get("top_processes") else None
+            presented_items.append(
+                {
+                    "display_index": idx,
+                    "entity_type": "MEMBER",
+                    "entity_id": m["username"],
+                    "label": f"@{m['username']}",
+                    "actor_or_member": m["username"],
+                    "wall_clock_hours": m["wall_clock_hours"],
+                    "gpu_vram_hold_hours": m["gpu_vram_hold_hours"],
+                    "peak_vram_gib": m["peak_vram_gib"],
+                    "primary_process": top_nm,
+                }
+            )
+
+        warnings_out: List[str] = []
+        if total_monitored_secs <= 0:
+            warnings_out.append("Không có mẫu telemetry ONLINE nào trong cửa sổ truy vấn.")
+        elif coverage_pct < 95.0:
+            warnings_out.append(
+                f"Độ phủ dữ liệu đạt {coverage_pct}% ({round(total_monitored_secs / 3600.0, 2)}h / {round(window_seconds / 3600.0, 2)}h); không nội suy qua khoảng mất telemetry."
+            )
+        if missing_gaps:
+            warnings_out.append(f"Ghi nhận {len(missing_gaps)} khoảng ngắt quãng telemetry (> {int(gap_limit)}s).")
+
+        return {
+            "window": norm_window,
+            "from": utc_rfc3339(start_dt),
+            "to": utc_rfc3339(end_dt),
+            "window_hours": round(window_seconds / 3600.0, 2),
+            "monitored_hours": round(total_monitored_secs / 3600.0, 2),
+            "coverage_pct": coverage_pct,
+            "host_coverage": host_coverage,
+            "missing_gaps": missing_gaps[:20],
+            "missing_gaps_count": len(missing_gaps),
+            "total_samples_scanned": len(rows),
+            "members": member_rows,
+            "presented_items": presented_items,
+            "warnings": warnings_out,
+            "methodology": "unioned_wall_clock_interval_with_gap_breaking_no_interpolation",
         }
 
     def validate_scope_params(
@@ -1812,14 +2413,19 @@ class WorkloadIntelligenceService:
         # Aggregate observed workload intervals conservatively without fabricating exits on offline gaps
         tracks: Dict[str, Dict[str, Any]] = {}
         latest_online_ts_by_host: Dict[str, datetime] = {}
+        prev_start_by_track: Dict[str, str] = {}
+        pid_reuse_gen: Dict[str, int] = {}
 
         for row in rows:
             ts = row.collected_at
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
             hid = str(row.host_id)
-            if str(row.freshness_status or "").upper() in ("ONLINE", "FRESH"):
+            fresh_up = str(row.freshness_status or "").upper()
+            if fresh_up in ("ONLINE", "FRESH"):
                 latest_online_ts_by_host[hid] = max(latest_online_ts_by_host.get(hid, ts), ts)
+            if fresh_up in {"OFFLINE", "ERROR", "FAILED", "STALE", "UNAVAILABLE"}:
+                continue
             for j in list(row.jobs_json or []):
                 raw_owner = str(j.get("owner") or j.get("username") or "").strip()
                 jid = str(j.get("id") or j.get("name") or "").strip()
@@ -1834,14 +2440,25 @@ class WorkloadIntelligenceService:
                 )
                 mapped_mid = str(m_rec["id"]) if (m_rec and m_rec.get("id")) else None
                 mapped_gid = self._normalize_group_id(m_rec)
-                key_raw = f"{hid}:{jid}:{uname or raw_owner}"
-                obs_id = "hist-" + hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:18]
                 if scope.member_id and mapped_mid != scope.member_id and (uname or raw_owner) != scope.member_id:
                     continue
                 if scope.group_id and mapped_gid != scope.group_id:
                     continue
                 if scope.gpu_uuid and str(j.get("gpu_key") or "") != scope.gpu_uuid:
                     continue
+
+                base_track_k = f"{hid}:{jid}:{uname or raw_owner}"
+                start_sig = str(j.get("start_time") or j.get("started_at") or "").strip()
+                gen = pid_reuse_gen.get(base_track_k, 0)
+                if start_sig:
+                    prev_sig = prev_start_by_track.get(base_track_k)
+                    if prev_sig and prev_sig != start_sig:
+                        gen += 1
+                        pid_reuse_gen[base_track_k] = gen
+                    prev_start_by_track[base_track_k] = start_sig
+
+                key_raw = f"{base_track_k}:{gen}" if gen > 0 else base_track_k
+                obs_id = "hist-" + hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:18]
 
                 entry = tracks.get(obs_id)
                 if not entry:
@@ -1853,12 +2470,14 @@ class WorkloadIntelligenceService:
                         "group_id": None,  # Legacy JSON lacks observation-time group_id
                         "first_seen": ts,
                         "last_seen": ts,
+                        "timestamps": [ts],
                         "samples": 1,
                         "raw_id": jid,
                     }
                 else:
                     entry["first_seen"] = min(entry["first_seen"], ts)
                     entry["last_seen"] = max(entry["last_seen"], ts)
+                    entry["timestamps"].append(ts)
                     entry["samples"] += 1
 
         all_items: List[HistoryWorkloadItem] = []
@@ -1868,7 +2487,17 @@ class WorkloadIntelligenceService:
             first_dt = entry["first_seen"]
             host_latest = latest_online_ts_by_host.get(hid)
             still_observed = bool(host_latest and (host_latest - last_dt).total_seconds() <= 120.0)
-            obs_secs = max(0, int((last_dt - first_dt).total_seconds()))
+            ts_list = sorted(entry.get("timestamps") or [])
+            obs_ivs: List[Tuple[datetime, datetime]] = []
+            for idx_t in range(len(ts_list) - 1):
+                t_a = ts_list[idx_t]
+                t_b = ts_list[idx_t + 1]
+                dt_s = (t_b - t_a).total_seconds()
+                if 0 < dt_s <= MAX_HISTORY_GAP_SECONDS:
+                    clipped = clip_interval(t_a, t_b, from_dt, to_dt)
+                    if clipped is not None:
+                        obs_ivs.append(clipped)
+            obs_secs = max(0, int(round(intervals_total_seconds(obs_ivs))))
             all_items.append(
                 HistoryWorkloadItem(
                     id=entry["id"],
@@ -2109,6 +2738,30 @@ class WorkloadIntelligenceService:
                     return ProcessActionResultEnvelope.model_validate(rec.response_json)
         return None
 
+    def _delegate_signal_via_go_agent(
+        self,
+        *,
+        ref_node: str,
+        container_id: str,
+        target: LiveProcIdentity,
+        sig: int,
+    ) -> bool:
+        """Delegate signal delivery to local Go Agent only after OS pidfd EPERM."""
+        pm = getattr(self._core, "process_monitor", None)
+        query_agent = getattr(pm, "_query_go_agent", None) if pm is not None else None
+        if not callable(query_agent):
+            return False
+        t_ref = f"{ref_node}:{container_id}:{target.pid}:{target.start_ticks}"
+        is_kill = int(sig) == int(signal.SIGKILL)
+        agent_path = "/api/v1/agent/processes/kill" if is_kill else "/api/v1/agent/processes/terminate"
+        agent_payload: Dict[str, Any] = (
+            {"ref": t_ref, "force": True, "kill_tree": False}
+            if is_kill
+            else {"ref": t_ref, "timeout_seconds": 1, "terminate_tree": False}
+        )
+        res = query_agent(agent_path, method="POST", payload=agent_payload, timeout=5.0 if is_kill else 3.0)
+        return isinstance(res, dict) and "_error_status" not in res
+
     def execute_v31_process_action(
         self,
         *,
@@ -2228,9 +2881,21 @@ class WorkloadIntelligenceService:
                 except LookupError:
                     continue
                 except PermissionError as pe:
-                    if t.pid == root_live.pid:
-                        raise
-                    signal_errors[t.pid] = str(pe)
+                    delegated = False
+                    if (
+                        self._action_backend.__class__ is OSPidfdProcessBackend
+                        and "PERMISSION_DENIED" in str(pe)
+                    ):
+                        delegated = self._delegate_signal_via_go_agent(
+                            ref_node=ref_node,
+                            container_id=actual_cid,
+                            target=t,
+                            sig=int(sig),
+                        )
+                    if not delegated:
+                        if t.pid == root_live.pid:
+                            raise
+                        signal_errors[t.pid] = str(pe)
                 except Exception as exc:
                     if t.pid == root_live.pid and "PIDFD_UNSUPPORTED_FAIL_CLOSED" in str(exc):
                         raise

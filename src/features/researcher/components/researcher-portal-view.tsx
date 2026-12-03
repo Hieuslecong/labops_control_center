@@ -302,7 +302,8 @@ export function ResearcherPortalView({ initialTab = 'overview' }: ResearcherPort
                               : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
                         }`}
                       >
-                        <strong>Phản hồi từ Admin:</strong> {latestReq.decision_reason}
+                        <strong>Phản hồi từ Admin:</strong>{' '}
+                        <span className='whitespace-pre-wrap'>{latestReq.decision_reason}</span>
                       </div>
                     )}
                   </div>

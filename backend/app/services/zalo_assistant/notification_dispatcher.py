@@ -10,13 +10,14 @@ import hashlib
 import logging
 import os
 import random
+import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.db.models import NotificationDeliveryAttemptRecord, NotificationOutboxRecord
 from app.db.session import DatabaseManager
@@ -57,11 +58,13 @@ def _is_in_quiet_hours(start_hhmm: Optional[str], end_hhmm: Optional[str], now_l
 
 
 def _is_timeout_error(exc: Exception) -> bool:
-    if isinstance(exc, (TimeoutError,)):
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
         return True
     name = type(exc).__name__.lower()
     msg = str(exc).lower()
-    return "timeout" in name or "timed out" in msg or "timeout" in msg
+    return any(marker in name or marker in msg for marker in (
+        "timeout", "timed out", "connection reset", "connection closed", "connection aborted", "broken pipe",
+    ))
 
 
 class NotificationDispatcher:
@@ -203,6 +206,25 @@ class NotificationDispatcher:
             ):
                 stats["deferred_quiet"] += 1
                 continue
+
+            # One dispatcher owns the send. Persist uncertainty before external I/O
+            # so a crash or overlapping worker cannot blindly replay the message.
+            with self.db.session_scope() as session:
+                part = re.search(r":part(\d+)of(\d+)$", item["idempotency_key"])
+                if part and int(part.group(1)) > 1:
+                    previous_key = item["idempotency_key"][:part.start()] + f":part{int(part.group(1)) - 1}of{part.group(2)}"
+                    previous = session.execute(select(NotificationOutboxRecord).where(
+                        NotificationOutboxRecord.idempotency_key == previous_key,
+                        NotificationOutboxRecord.recipient_id == item["recipient_id"],
+                    )).scalar_one_or_none()
+                    if previous is None or previous.status != "SENT":
+                        continue
+                claimed = session.execute(update(NotificationOutboxRecord).where(
+                    NotificationOutboxRecord.id == item["id"],
+                    NotificationOutboxRecord.status.in_(["PENDING", "FAILED_RETRYABLE"]),
+                ).values(status="DELIVERY_UNKNOWN", last_error="Delivery claimed; awaiting provider result", updated_at=_utcnow()))
+                if claimed.rowcount != 1:
+                    continue
 
             # Reserve quota ledger atomically (each recipient + idempotency key is independent)
             q_key = f"nout:{item['idempotency_key']}:{item['recipient_id']}"

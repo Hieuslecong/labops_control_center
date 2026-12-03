@@ -404,6 +404,8 @@ class ProcessMonitorAdapter:
                 procs.append({
                     "host_id": self.server_id,
                     "server_name": self.server_name,
+                    # Agent observations require the agent's own boot identity.
+                    # A backend-local /proc value cannot verify the observed host.
                     "boot_id": p.get("boot_id") or agent_res.get("boot_id"),
                     "ref": p.get("ref", f"{self.server_id}:{container_id or 'host'}:{p.get('pid')}:{p.get('start_time_ticks', 0)}"),
                     "pid": p.get("pid"),
@@ -915,6 +917,17 @@ class ProcessMonitorAdapter:
             "children": descendants,
             "source": "local_proc",
         }
+
+    def execute_approved_process(self, ref: str, identity: Dict[str, Any], *, force: bool = False,
+                                 timeout_seconds: int = 10) -> Dict[str, Any]:
+        """Dedicated approval executor: Node Agent only, with no unsafe local fallback."""
+        res = self._query_go_agent("/api/v1/agent/processes/approved-control", method="POST",
+                                   payload={"ref": ref, "identity": identity,
+                                            "force_confirmed": force, "timeout_seconds": timeout_seconds,
+                                            "terminate_tree": False}, timeout=float(timeout_seconds + 3))
+        if not res or res.get("_error_status"):
+            raise RuntimeError(f"PROCESS_AGENT_EXECUTION_FAILED: {(res or {}).get('_error_body', 'unavailable')}")
+        return res
 
     def terminate_process(self, ref: str, timeout_seconds: int = 10, terminate_tree: bool = True) -> Dict[str, Any]:
         """Gửi SIGTERM có ân hạn qua Go Agent hoặc /proc fallback (không dùng -pgid)."""

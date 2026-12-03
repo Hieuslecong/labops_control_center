@@ -348,3 +348,127 @@ def test_p1_worker_non_blocking_monitoring_crash_recovery_and_shutdown(tmp_path:
     with svc2.db.session_scope() as s:
         row_unk = s.get(V4MessageInboxRecord, inb_unk["inbox_id"])
         assert row_unk is not None and row_unk.state == "DELIVERY_UNKNOWN"
+
+
+
+def test_zalo_webhook_ingestion_dedup_and_secret_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.api.v1.endpoints import ai_assistant as ai_ep
+
+    svc, _ = _build_worker_env(tmp_path)
+    monkeypatch.setattr(ai_ep, "zalo_assistant_service", svc)
+    monkeypatch.setenv("ZALO_WEBHOOK_SECRET", "test-zalo-wh-secret-123")
+
+    app = FastAPI()
+    app.include_router(ai_ep.router, prefix="/api/v1/ai-assistant")
+    client = TestClient(app)
+
+    payload = {
+        "update_id": 9001,
+        "message": {
+            "message_id": "zwh-msg-1",
+            "text": "aloo",
+            "chat": {"id": "adm-chat-1"},
+            "from": {"id": "adm-chat-1", "display_name": "Admin 1"},
+        },
+    }
+
+    r_bad = client.post("/api/v1/ai-assistant/zalo/webhook", json=payload, headers={"X-Bot-Api-Secret-Token": "wrong"})
+    assert r_bad.status_code == 403
+
+    r_ok = client.post("/api/v1/ai-assistant/zalo/webhook", json=payload, headers={"X-Bot-Api-Secret-Token": "test-zalo-wh-secret-123"})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["ingested"] is True
+    assert r_ok.json()["duplicate"] is False
+
+    r_dup = client.post("/api/v1/ai-assistant/zalo/webhook", json=payload, headers={"X-Bot-Api-Secret-Token": "test-zalo-wh-secret-123"})
+    assert r_dup.status_code == 200
+    assert r_dup.json()["duplicate"] is True
+
+
+def test_worker_webhook_mode_consumes_without_polling_and_sweeps_expired_proposals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    from app.db.models import V4ActionProposalRecord
+
+    svc, worker = _build_worker_env(tmp_path)
+    monkeypatch.setenv("ZALO_INGEST_MODE", "webhook")
+    monkeypatch.setenv("ZALO_WEBHOOK_URL", "https://example.invalid/api/v1/ai-assistant/zalo/webhook")
+    monkeypatch.setenv("ZALO_WEBHOOK_SECRET", "sec-123")
+    worker.ingest_mode = "webhook"
+    worker.webhook_url = "https://example.invalid/api/v1/ai-assistant/zalo/webhook"
+    worker.webhook_secret = "sec-123"
+    worker.bot_token = "fake-token"
+
+    with svc.db.session_scope() as s:
+        s.add(
+            V4ActionProposalRecord(
+                action_id="plan51-exp-sweep-1",
+                actor_id="admin",
+                actor_role="ADMIN",
+                chat_id="adm-chat-1",
+                action_type="stop_process",
+                risk_tier="R3",
+                target_type="PROCESS",
+                target_id="ws:host:123:1",
+                canonical_args_json={"steps": []},
+                canonical_args_hash="a" * 64,
+                expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+                state="PENDING_CONFIRMATION",
+                version=1,
+                idempotency_key="v51:plan51-exp-sweep-1",
+                unit_kind="PLAN_V51",
+                confirmation_mode="DASHBOARD_STEP_UP",
+                policy_revision="v5.1",
+            )
+        )
+
+    svc.v4.inbox.ingest_message(
+        channel="zalo",
+        bot_id="webhook",
+        external_message_id="wh-consumable-1",
+        chat_id="adm-chat-1",
+        sender_id="adm-chat-1",
+        text="aloo",
+        payload_meta={"sender_name": "Admin 1", "message_id": "wh-consumable-1"},
+    )
+
+    class _WebhookBot(_FakeBot):
+        def __init__(self):
+            super().__init__()
+            self.webhook_set_to = None
+
+        async def get_webhook_info(self):
+            return SimpleNamespace(url="")
+
+        async def set_webhook(self, *, url: str, secret_token: str):
+            self.webhook_set_to = (url, secret_token)
+            return True
+
+        async def get_update(self, *a, **kw):
+            raise AssertionError("get_update must NOT be called in webhook mode!")
+
+    wb = _WebhookBot()
+
+    class _FakeZaloBotMod(types.ModuleType):
+        def Bot(self, token: str):
+            return wb
+
+    monkeypatch.setitem(sys.modules, "zalo_bot", _FakeZaloBotMod("zalo_bot"))
+
+    async def _run_short():
+        async def _stop_soon():
+            for _ in range(25):
+                if wb.sent:
+                    break
+                await asyncio.sleep(0.1)
+            worker.stop()
+
+        await asyncio.gather(worker.start(), _stop_soon())
+
+    asyncio.run(_run_short())
+    assert wb.webhook_set_to == ("https://example.invalid/api/v1/ai-assistant/zalo/webhook", "sec-123")
+    assert len(wb.sent) >= 1
+    with svc.db.session_scope() as s:
+        rec = s.get(V4ActionProposalRecord, "plan51-exp-sweep-1")
+        assert rec is not None and rec.state == "EXPIRED"
